@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Host Tool API 原型</title>
+<style>
+:root{--bg:var(--background,#fafaf7);--fg:var(--foreground,#1d1d1b);--p-muted:var(--muted-foreground,#6b6b66);--p-card:var(--card,#fff);--line:var(--border,#e2e1da);--p-accent:var(--primary,#2f5d8a);--p-on-accent:var(--primary-foreground,#fff);--p-code:var(--code-background,#f1f0ea);--good:var(--success,#2e7d4f);--bad:var(--destructive,#a8432f);--warn:var(--warning,#9a6a00)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:var(--background,#17181a);--fg:var(--foreground,#e8e6e1);--p-muted:var(--muted-foreground,#9a978f);--p-card:var(--card,#1f2023);--line:var(--border,#33343a);--p-accent:var(--primary,#8db4dc);--p-on-accent:var(--primary-foreground,#17181a);--p-code:var(--code-background,#26272b);--good:var(--success,#7cc79a);--bad:var(--destructive,#e08a76);--warn:var(--warning,#e0b55a)}}
+:root[data-theme="dark"]{--bg:var(--background,#17181a);--fg:var(--foreground,#e8e6e1);--p-muted:var(--muted-foreground,#9a978f);--p-card:var(--card,#1f2023);--line:var(--border,#33343a);--p-accent:var(--primary,#8db4dc);--p-on-accent:var(--primary-foreground,#17181a);--p-code:var(--code-background,#26272b);--good:var(--success,#7cc79a);--bad:var(--destructive,#e08a76);--warn:var(--warning,#e0b55a)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 system-ui,"Noto Sans TC","Microsoft JhengHei",sans-serif}
+main{max-width:980px;margin:0 auto;padding:8px 0 40px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:18px;margin:28px 0 8px}
+h3{font-size:15px;margin:18px 0 6px}
+.banner{border:1px dashed var(--warn);color:var(--warn);padding:8px 12px;border-radius:6px;margin:10px 0 16px;font-size:14px}
+nav{display:flex;flex-wrap:wrap;gap:6px;position:sticky;top:0;background:var(--bg);padding:8px 0;border-bottom:1px solid var(--line);z-index:2}
+nav button{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--p-card);color:var(--fg);padding:5px 10px;border-radius:999px;cursor:pointer}
+nav button[aria-selected="true"]{background:var(--p-accent);color:var(--p-on-accent);border-color:var(--p-accent)}
+section{display:none}section.on{display:block}
+pre{background:var(--p-code);border:1px solid var(--line);border-radius:6px;padding:12px;overflow-x:auto;font:13px/1.5 ui-monospace,Consolas,monospace;margin:8px 0}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:700px){.cols{grid-template-columns:1fr}}
+.box{background:var(--p-card);border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+.good h3{color:var(--good)}.bad h3{color:var(--bad)}
+ul{padding-left:20px;margin:6px 0}
+table{border-collapse:collapse;width:100%;font-size:14px;background:var(--p-card)}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{background:var(--p-code)}
+.q{border-left:3px solid var(--p-accent);padding:4px 12px;margin:10px 0;background:var(--p-card)}
+.small{color:var(--p-muted);font-size:13px}
+.tablewrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>Host Tool 註冊 API：四種寫法並排</h1>
+<div class="small">Wayfinder 票 inquiry-dev/inquiry-planning#8 的原型</div>
+<div class="banner">PROTOTYPE，用完即丟。程式碼是草稿，<b>沒有編譯過</b>，用來讓人看了有反應，不是實作。<br>假設：這張票問的是「程式介面長怎樣」，所以用同一組例子，把每種寫法並排比較。</div>
+
+<nav id="tabs"></nav>
+
+<section data-tab="例子">
+<h2>共同例子：示範 Host App 是一個筆記 App</h2>
+<p>示範 Host App 還沒定，先假設是筆記 App。它已經有下面這三個函式。每種寫法都要把這三個變成 Host Tool。三個各代表一種難度：</p>
+<pre>class NoteRepository {
+    // ① 唯讀：最單純
+    suspend fun search(query: String, limit: Int = 10): List&lt;NoteSummary&gt;
+
+    // ② 會改資料：要能標示「需要使用者核准」
+    suspend fun delete(id: String)
+
+    // ③ 需要畫面：要先讓使用者挑一張圖（得有 Activity 才能開相簿）
+    //    放在 Activity 那邊的 helper，不在 repository
+}
+
+data class NoteSummary(val id: String, val title: String, val updatedAt: Instant)</pre>
+<p>所有寫法共用同一個「執行環境」（第 6 頁）和同一份「模型看到的說明」（第 5 頁）。四種寫法只差在 <b>Developer 怎麼宣告</b>。</p>
+</section>
+
+<section data-tab="A 註解">
+<h2>A. 註解（annotation）＋編譯時產生程式碼</h2>
+<p>在既有函式上貼標籤。編譯時，一個程式碼產生器（KSP——Kotlin 的編譯外掛，會讀標籤、自動寫出另一份程式碼）幫你產生註冊用的 class 和給模型看的 JSON schema（一份描述「這個工具要哪些參數、各是什麼型別」的格式說明）。</p>
+<pre>class NoteTools(
+    private val repo: NoteRepository,
+) {
+    @HostTool(description = "用關鍵字搜尋筆記，回傳標題與 id")
+    suspend fun searchNotes(
+        @Param("要搜尋的關鍵字") query: String,
+        @Param("最多回傳幾筆") limit: Int = 10,
+    ): List&lt;NoteSummary&gt; = repo.search(query, limit)
+
+    @HostTool(
+        description = "刪除一則筆記，無法復原",
+        approval = Approval.Required,
+        approvalSummary = "刪除筆記 {id}",   // 註解裡放不了程式，只能用樣板字串
+    )
+    suspend fun deleteNote(@Param("筆記 id") id: String) = repo.delete(id)
+
+    @HostTool(description = "請使用者從相簿挑一張圖，回傳圖片 URI；使用者取消則回傳 null")
+    suspend fun pickImage(ctx: ToolContext): String? =      // ToolContext 由 SDK 塞進來，不給模型看
+        ctx.withHostUi { activity -&gt; activity.pickImageAwait()?.toString() }
+}
+
+// 註冊：NoteToolsHostTools 是 KSP 產生的
+Inquiry.tools.register(NoteToolsHostTools(NoteTools(repo)))</pre>
+<div class="cols">
+<div class="box good"><h3>好處</h3><ul>
+<li>最短。原本的函式幾乎不用動。</li>
+<li>參數名、型別、預設值都從函式本身拿，schema 不會跟程式碼脫節。</li>
+<li>寫錯（例如參數型別不支援）在<b>編譯時</b>就報錯。</li>
+</ul></div>
+<div class="bad box"><h3>代價</h3><ul>
+<li>Developer 要多裝 KSP 外掛，建置設定多一步。</li>
+<li>Java 寫的 Host App 用不了 KSP，要另做一套。</li>
+<li>工具清單在編譯時就固定，不能依執行時狀態（例如使用者登入與否）動態增減，除非另外加開關。</li>
+<li>註解裡只能放常數，「核准時要顯示什麼」只能用樣板字串。</li>
+<li>出錯時，錯誤訊息常指向產生出來的程式碼，比較難懂。</li>
+</ul></div>
+</div>
+</section>
+
+<section data-tab="B DSL">
+<h2>B. Kotlin DSL（用 Kotlin 語法寫成的小型宣告語言）</h2>
+<p>不貼標籤，而是在執行時用一段「看起來像設定檔」的 Kotlin 程式碼描述工具。不用編譯外掛。</p>
+<pre>Inquiry.tools {
+    tool("searchNotes") {
+        description = "用關鍵字搜尋筆記，回傳標題與 id"
+        val query = param&lt;String&gt;("query") { description = "要搜尋的關鍵字" }
+        val limit = param&lt;Int&gt;("limit") { description = "最多回傳幾筆"; default = 10 }
+        returns&lt;List&lt;NoteSummary&gt;&gt;()
+        execute { repo.search(query(), limit()) }
+    }
+
+    tool("deleteNote") {
+        description = "刪除一則筆記，無法復原"
+        val id = param&lt;String&gt;("id") { description = "筆記 id" }
+        approval { "刪除筆記「${repo.titleOf(id())}」" }   // 可以跑程式，顯示真的標題
+        execute { repo.delete(id()) }
+    }
+
+    tool("pickImage") {
+        description = "請使用者從相簿挑一張圖，回傳圖片 URI；使用者取消則回傳 null"
+        execute { withHostUi { activity -&gt; activity.pickImageAwait()?.toString() } }
+    }
+}</pre>
+<div class="cols">
+<div class="box good"><h3>好處</h3><ul>
+<li>不用編譯外掛，加 SDK 依賴就能用。</li>
+<li>執行時註冊，可以依狀態增減工具（例如登入後才註冊）。</li>
+<li>核准訊息可以跑程式，能顯示「刪除筆記『買菜清單』」而不是 id。</li>
+</ul></div>
+<div class="bad box"><h3>代價</h3><ul>
+<li>比 A 囉唆：參數名用字串重打一次，可能打錯。</li>
+<li>型別檢查只做一半：<code>param&lt;Int&gt;</code> 跟實際用法對不上要到執行時才知道。</li>
+<li>Java 寫起來很醜（DSL 靠 Kotlin 的 lambda 語法）。</li>
+</ul></div>
+</div>
+</section>
+
+<section data-tab="C 手寫 schema">
+<h2>C. 手寫 JSON schema ＋ 處理函式</h2>
+<p>完全照模型 API 的原樣：Developer 自己寫 JSON schema，自己解析模型傳來的參數。</p>
+<pre>Inquiry.tools.register(
+    name = "searchNotes",
+    description = "用關鍵字搜尋筆記，回傳標題與 id",
+    parameters = """
+      { "type": "object",
+        "properties": {
+          "query": { "type": "string",  "description": "要搜尋的關鍵字" },
+          "limit": { "type": "integer", "description": "最多回傳幾筆", "default": 10 }
+        },
+        "required": ["query"] }
+    """,
+) { args: JsonObject, ctx: ToolContext -&gt;
+    val query = args["query"]!!.jsonPrimitive.content
+    val limit = args["limit"]?.jsonPrimitive?.int ?: 10
+    Json.encodeToJsonElement(repo.search(query, limit))      // 回傳也要自己轉 JSON
+}
+// deleteNote、pickImage 同理，各寫一份 schema 和解析</pre>
+<div class="cols">
+<div class="box good"><h3>好處</h3><ul>
+<li>沒有任何魔法，看得到模型實際收到什麼。</li>
+<li>什麼 schema 都寫得出來（巢狀、enum、oneOf）。</li>
+<li>Java 也能用，SDK 本身最簡單。</li>
+<li>適合從伺服器下載的工具定義（工具清單是資料，不是程式碼）。</li>
+</ul></div>
+<div class="bad box"><h3>代價</h3><ul>
+<li>最長，而且 schema 和解析程式寫在兩處，很容易改了一邊忘了另一邊。</li>
+<li>型別錯誤全部到執行時才爆。</li>
+<li>Developer 要懂 JSON Schema。</li>
+</ul></div>
+</div>
+</section>
+
+<section data-tab="D 混合">
+<h2>D. 混合：用一個資料類別當參數，執行時自動推出 schema</h2>
+<p>每個工具的參數寫成一個 <code>@Serializable</code> 資料類別（kotlinx.serialization——Kotlin 官方的序列化套件，負責把物件和 JSON 互轉）。SDK 在執行時讀這個類別的結構，自動產生 schema。處理函式是一般 lambda（一段可以當參數傳的程式）。另外保留 C 當「逃生門」。</p>
+<pre>@Serializable
+data class SearchNotesArgs(
+    @Desc("要搜尋的關鍵字") val query: String,
+    @Desc("最多回傳幾筆") val limit: Int = 10,
+)
+
+@Serializable
+data class DeleteNoteArgs(@Desc("筆記 id") val id: String)
+
+Inquiry.tools.register(
+    hostTool&lt;SearchNotesArgs, List&lt;NoteSummary&gt;&gt;(
+        name = "searchNotes",
+        description = "用關鍵字搜尋筆記，回傳標題與 id",
+    ) { args -&gt; repo.search(args.query, args.limit) },
+
+    hostTool&lt;DeleteNoteArgs, Unit&gt;(
+        name = "deleteNote",
+        description = "刪除一則筆記，無法復原",
+        approval = Approval.Required { args -&gt; "刪除筆記「${repo.titleOf(args.id)}」" },
+    ) { args -&gt; repo.delete(args.id) },
+
+    hostTool&lt;NoArgs, String?&gt;(
+        name = "pickImage",
+        description = "請使用者從相簿挑一張圖，回傳圖片 URI；使用者取消則回傳 null",
+    ) { withHostUi { activity -&gt; activity.pickImageAwait()?.toString() } },
+)
+
+// 逃生門：就是 C
+Inquiry.tools.registerRaw(name = ..., parameters = "{...}") { json, ctx -&gt; ... }</pre>
+<div class="cols">
+<div class="box good"><h3>好處</h3><ul>
+<li>不用編譯外掛；kotlinx.serialization 的外掛 Android 專案多半已經裝了。</li>
+<li>參數名、型別、必填從資料類別來，schema 跟解析不會脫節；解析由序列化套件做。</li>
+<li>執行時註冊，可以動態增減；核准訊息可以跑程式。</li>
+<li>複雜 schema 走逃生門。</li>
+</ul></div>
+<div class="bad box"><h3>代價</h3><ul>
+<li>每個工具多一個參數類別，有點儀式感。</li>
+<li>序列化套件只知道「這欄可省略」，<b>不知道預設值是多少</b>，所以 schema 裡寫不出 <code>"default": 10</code>，要另外補或寫進說明文字。</li>
+<li>Java 仍然不順。</li>
+</ul></div>
+</div>
+</section>
+
+<section data-tab="模型看到的">
+<h2>模型看到的東西（四種寫法都一樣）</h2>
+<p>不管 Developer 怎麼寫，最後送給模型的都是這種格式。差別只在「誰負責寫出它」：A 編譯時產生，B、D 執行時產生，C 是 Developer 手寫。</p>
+<pre>{
+  "name": "searchNotes",
+  "description": "用關鍵字搜尋筆記，回傳標題與 id",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string",  "description": "要搜尋的關鍵字" },
+      "limit": { "type": "integer", "description": "最多回傳幾筆" }
+    },
+    "required": ["query"]
+  }
+}</pre>
+<h3>回傳值怎麼給模型</h3>
+<p>工具的回傳值（例如 <code>List&lt;NoteSummary&gt;</code>）由 SDK 轉成 JSON 文字塞回給模型。所以回傳型別要能序列化（A、D 都要求 <code>@Serializable</code>）。<code>Unit</code>（沒有回傳值）轉成「完成」。</p>
+<h3>不給模型看的東西</h3>
+<ul>
+<li><code>ToolContext</code> 參數（執行環境，見下一頁）。</li>
+<li>是否需要核准：模型不需要知道；Harness 自己攔下來問使用者。模型只會在被拒絕時收到「使用者拒絕了這個動作」。</li>
+</ul>
+</section>
+
+<section data-tab="執行環境">
+<h2>執行環境（四種寫法共用）</h2>
+<pre>interface ToolContext {
+    val taskId: TaskId
+
+    /** 回報進度，給 Host App 的 UI 或通知顯示 */
+    fun progress(message: String)
+
+    /**
+     * 需要畫面時呼叫。Host App 不在前景時，Task 暫停並發通知，
+     * 等使用者點通知、Host App 回到前景，才把 Activity 交給你。
+     * 跟 Screen Takeover 的「背景時暫停等使用者」是同一套規則。
+     */
+    suspend fun &lt;R&gt; withHostUi(block: suspend (ComponentActivity) -&gt; R): R
+}
+
+/** 想讓模型讀到具體原因時丟這個 */
+class ToolFailure(val modelMessage: String, cause: Throwable? = null) : Exception(modelMessage, cause)</pre>
+<div class="tablewrap"><table>
+<tr><th>情況</th><th>草案行為</th></tr>
+<tr><td>在哪條執行緒跑</td><td>工具都是 <code>suspend</code> 函式（Kotlin 協程——可以暫停等待、不佔住執行緒的函式）。SDK 在 Task 自己的協程裡呼叫它，預設 <code>Dispatchers.Default</code>（背景執行緒池），<b>不會</b>在主執行緒（負責畫面的那條線）上。要做 I/O 由工具自己 <code>withContext(Dispatchers.IO)</code>。只有 <code>withHostUi</code> 的區塊在主執行緒上跑。</td></tr>
+<tr><td>丟 <code>ToolFailure</code></td><td>模型收到 <code>modelMessage</code>，Task 繼續，模型可以換方法。</td></tr>
+<tr><td>丟其他例外</td><td>模型只收到「工具內部錯誤」，不含細節（避免把內部資訊或堆疊交給模型）；完整例外記到給 Developer 看的紀錄。Task 繼續。</td></tr>
+<tr><td>Task 被取消</td><td>協程取消一路傳進工具（<code>CancellationException</code> 不會被當成工具錯誤）。</td></tr>
+<tr><td>需要核准</td><td>Harness 在呼叫工具<b>之前</b>攔下，用核准訊息問使用者。誰核准、怎麼記住，留給「使用者授權模型」那張票。這裡只留 <code>Approval.None</code> / <code>Approval.Required { 訊息 }</code> 這個接口，之後可以擴成風險分級。</td></tr>
+<tr><td>需要畫面</td><td>呼叫 <code>withHostUi</code>。注意：Android 的 <code>registerForActivityResult</code> 必須在 Activity 啟動前註冊；臨時開相簿要改用 <code>activityResultRegistry.register(key, contract, callback)</code> 這個不綁生命週期的版本，用完自己 <code>unregister</code>。SDK 可以幫忙包一個 <code>awaitActivityResult(contract, input)</code>。</td></tr>
+</table></div>
+</section>
+
+<section data-tab="比較與問題">
+<h2>總表</h2>
+<div class="tablewrap"><table>
+<tr><th></th><th>A 註解</th><th>B DSL</th><th>C 手寫</th><th>D 混合</th></tr>
+<tr><td>Developer 要寫多少</td><td>最少</td><td>中</td><td>最多</td><td>中少</td></tr>
+<tr><td>schema 跟程式脫節的風險</td><td>無</td><td>低（名稱字串）</td><td>高</td><td>無</td></tr>
+<tr><td>型別錯誤何時發現</td><td>編譯</td><td>部分執行時</td><td>執行時</td><td>編譯</td></tr>
+<tr><td>額外建置設定</td><td>KSP</td><td>無</td><td>無</td><td>序列化外掛（通常已有）</td></tr>
+<tr><td>執行時動態增減</td><td>難</td><td>可</td><td>可</td><td>可</td></tr>
+<tr><td>核准訊息能跑程式</td><td>否（樣板字串）</td><td>可</td><td>可</td><td>可</td></tr>
+<tr><td>Java 可用</td><td>否</td><td>勉強</td><td>可</td><td>勉強</td></tr>
+<tr><td>schema 裡有預設值</td><td>有</td><td>有</td><td>有</td><td>沒有</td></tr>
+</table></div>
+<p class="small">我的傾向：<b>D 當主要寫法，C 當逃生門</b>。理由：不必裝 KSP、核准訊息能顯示真實內容、可動態註冊，schema 也不會脫節。A 可以日後當語法糖（包裝在外層、讓寫法更短的便利寫法）加在 D 上面。這只是讓你反應的起點，不是結論。</p>
+
+<h2>想聽你的反應</h2>
+<div class="q">1. 看完四種寫法，哪一種你一看就覺得「對，Developer 會想這樣寫」？哪一種讓你皺眉？</div>
+<div class="q">2. 要不要支援 Java 寫的 Host App？如果要，C 就不能只是逃生門。</div>
+<div class="q">3. 工具清單需要在執行時增減嗎（例如登入前後不同）？還是 Task 交辦時逐個關閉就夠了？</div>
+<div class="q">4. <code>withHostUi</code>「背景時暫停、等使用者點通知」跟 Screen Takeover 用同一套規則，你同意嗎？</div>
+<div class="q">5. 未預期的例外只給模型「工具內部錯誤」、不給細節，可以嗎？</div>
+</section>
+</main>
+<script>
+const secs=[...document.querySelectorAll('section')],nav=document.getElementById('tabs');
+function show(name){secs.forEach(s=>s.classList.toggle('on',s.dataset.tab===name));[...nav.children].forEach(b=>b.setAttribute('aria-selected',b.textContent===name));try{history.replaceState(null,'','?tab='+encodeURIComponent(name))}catch(e){}}
+secs.forEach(s=>{const b=document.createElement('button');b.textContent=s.dataset.tab;b.onclick=()=>show(s.dataset.tab);nav.appendChild(b)});
+let start=secs[0].dataset.tab;try{const t=new URLSearchParams(location.search).get('tab');if(t&&secs.some(s=>s.dataset.tab===t))start=t}catch(e){}
+show(start);
+</script>
+</body>
+</html>
