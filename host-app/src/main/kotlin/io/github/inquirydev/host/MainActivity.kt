@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : Activity() {
     private val screen = MainScope()
+    private var taskId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,19 +57,20 @@ class MainActivity : Activity() {
             addView(form)
         })
 
-        submit.setOnClickListener {
-            val input = instruction.text.toString().trim()
-            if (input.isEmpty()) {
-                instruction.error = "Enter an instruction"
-                return@setOnClickListener
-            }
+        val inquiry = (application as HostApplication).inquiry
+        fun showTask(id: String) {
+            taskId = id
             submit.isEnabled = false
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
-            val inquiry = (application as HostApplication).inquiry
-            val task = inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED))
             screen.launch {
+                val task = inquiry.get(id)
+                if (task == null) {
+                    progress.text = "Task unavailable"
+                    submit.isEnabled = true
+                    return@launch
+                }
                 task.observe().collect { event ->
                     when (event) {
                         is TaskEvent.Snapshot -> {
@@ -76,13 +78,30 @@ class MainActivity : Activity() {
                             reply.text = event.text
                         }
                         is TaskEvent.Step -> progress.text = "Step ${event.number}"
+                        is TaskEvent.Tool -> progress.text = "Step ${event.stepId}"
                         is TaskEvent.TextDelta -> reply.append(event.text)
                         is TaskEvent.Finished -> result.text = summary(event.result)
                     }
                 }
+                if (task.state.value.isInterrupted) result.text = "Interrupted"
                 submit.isEnabled = true
             }
         }
+
+        savedInstanceState?.getString("taskId")?.let(::showTask)
+        submit.setOnClickListener {
+            val input = instruction.text.toString().trim()
+            if (input.isEmpty()) {
+                instruction.error = "Enter an instruction"
+                return@setOnClickListener
+            }
+            showTask(inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED)).id)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("taskId", taskId)
+        super.onSaveInstanceState(outState)
     }
 
     private fun summary(result: TaskResult): String = when (result) {

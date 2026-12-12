@@ -14,7 +14,7 @@ class HostApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        inquiry = Inquiry(mapOf(SCRIPTED to ::ScriptedModelClient))
+        inquiry = Inquiry(mapOf(SCRIPTED to ::ScriptedModelClient), noBackupFilesDir.resolve("tasks"))
     }
 }
 
