@@ -37,7 +37,12 @@ class MainActivity : Activity() {
             text = "Inquiry"
             setTypeface(typeface, Typeface.BOLD)
         }
-        label(16f).text = "Try an offline task. The local model echoes your instruction."
+        label(16f).text = "Search the demo week (Dec 7–13, 2026) or run an offline echo."
+        val find = Button(this).apply {
+            id = R.id.find_meetings
+            text = FIND_MEETINGS
+            form.addView(this)
+        }
         val instruction = EditText(this).apply {
             id = R.id.instruction
             hint = "Enter an instruction"
@@ -52,6 +57,9 @@ class MainActivity : Activity() {
         val progress = label(14f, R.id.progress)
         val reply = label(20f, R.id.reply)
         val result = label(14f, R.id.result)
+        label(22f).text = "Notes"
+        label(16f).text = "Add a note or tap one below to edit. Search matches the word “meeting”."
+        form.addNoteEditor((application as HostApplication).notes)
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
@@ -61,6 +69,7 @@ class MainActivity : Activity() {
         fun showTask(id: String) {
             taskId = id
             submit.isEnabled = false
+            find.isEnabled = false
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
@@ -69,6 +78,7 @@ class MainActivity : Activity() {
                 if (task == null) {
                     progress.text = "Task unavailable"
                     submit.isEnabled = true
+                    find.isEnabled = true
                     return@launch
                 }
                 task.observe().collect { event ->
@@ -85,10 +95,15 @@ class MainActivity : Activity() {
                 }
                 if (task.state.value.isInterrupted) result.text = "Interrupted"
                 submit.isEnabled = true
+                find.isEnabled = true
             }
         }
 
         savedInstanceState?.getString("taskId")?.let(::showTask)
+        find.setOnClickListener {
+            instruction.setText(FIND_MEETINGS)
+            submit.performClick()
+        }
         submit.setOnClickListener {
             val input = instruction.text.toString().trim()
             if (input.isEmpty()) {
@@ -105,7 +120,8 @@ class MainActivity : Activity() {
     }
 
     private fun summary(result: TaskResult): String = when (result) {
-        is TaskResult.Completed -> "Completed · ${result.steps} step · " +
+        TaskResult.LimitReached -> "Step limit reached"
+        is TaskResult.Completed -> "Completed · ${result.steps} ${if (result.steps == 1) "step" else "steps"} · " +
             "${result.usage.inputTokens} input tokens · ${result.usage.outputTokens} output tokens"
         is TaskResult.Failed -> "Failed · ${result.reason}"
     }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
+    val tools = HostTools()
     private val factories = modelClients.toMap()
     private val records = TaskRecords(recordDirectory)
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
@@ -26,13 +27,14 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     suspend fun record(id: String): TaskRecord? = records.read(id)
 
     fun submit(request: TaskRequest): TaskHandle {
-        val initial = TaskRecord(UUID.randomUUID().toString(), request)
+        val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
+        val initial = TaskRecord(UUID.randomUUID().toString(), submitted)
         val task = TaskHandle(initial, records)
         tasks[task.id] = task
         scope.launch {
             try {
                 records.save(initial)
-                task.publish(TaskEvent.Finished(runTask(request, task)))
+                task.publish(TaskEvent.Finished(runTask(submitted, task)))
                 tasks.remove(task.id)
             } catch (_: TaskRecords.WriteFailure) {
                 // Keep this terminal handle accessible even when its record could not be written.
@@ -47,9 +49,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
         return try {
             val client = factory()
-            task.publish(TaskEvent.Step(1))
-            val usage = client.generate(request.instruction) { task.publish(TaskEvent.TextDelta(it)) }
-            task.completed(usage)
+            runModelLoop(client, request, tools, task)
         } catch (error: TaskRecords.WriteFailure) {
             throw error
         } catch (_: Exception) {

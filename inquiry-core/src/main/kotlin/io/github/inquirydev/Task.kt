@@ -12,13 +12,21 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class TaskRequest(val instruction: String, val modelClientId: String)
+data class TaskRequest @JvmOverloads constructor(
+    val instruction: String,
+    val modelClientId: String,
+    val disabledHostTools: Set<String> = emptySet(),
+)
 
 @Serializable
 data class TokenUsage(val inputTokens: Long, val outputTokens: Long)
 
 @Serializable
 sealed interface TaskResult {
+    @Serializable
+    @SerialName("limitReached")
+    data object LimitReached : TaskResult
+
     @Serializable
     @SerialName("completed")
     data class Completed(
@@ -57,6 +65,12 @@ sealed interface TaskEvent {
     /** Events for the same call share this ID, including its eventual result. */
     interface Tool : TaskEvent {
         val toolCallId: String
+
+        data class Call(override val stepId: Int, val call: ToolCall) : Tool {
+            override val toolCallId: String get() = call.id
+        }
+
+        data class Result(override val stepId: Int, override val toolCallId: String, val result: ToolResult) : Tool
     }
 
     data class Finished(
