@@ -2,10 +2,15 @@ package io.github.inquirydev
 
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -17,14 +22,69 @@ internal class TaskRecords(private val directory: File?) {
     private val memory = ConcurrentHashMap<String, TaskRecord>()
     private val json = Json { ignoreUnknownKeys = true }
 
+    // The child record itself is the commit point. A deterministic successor ID avoids
+    // a second write to a head index that could be lost between saves.
+    private fun successor(id: String) = UUID.nameUUIDFromBytes("follow-up/$id".toByteArray()).toString()
+
+    suspend fun append(id: String, request: TaskRequest, start: (TaskRecord) -> TaskHandle): FollowUpResult =
+        withContext(Dispatchers.IO) {
+            val parent = read(id) ?: return@withContext FollowUpResult.Unavailable
+            if (parent.result == null) return@withContext FollowUpResult.Unfinished
+            // File locks coordinate processes. The mutex prevents overlapping locks in one JVM.
+            appendLock.withLock {
+                if (directory == null) return@withLock appendLocked(parent, request, start)
+                RandomAccessFile(directory.resolve("conversation.lock"), "rw").use { file ->
+                    file.channel.lock().use { appendLocked(parent, request, start) }
+                }
+            }
+        }
+
+    private suspend fun appendLocked(
+        parent: TaskRecord,
+        request: TaskRequest,
+        start: (TaskRecord) -> TaskHandle,
+    ): FollowUpResult {
+        var latest = parent
+        while (true) {
+            val next = successor(latest.id)
+            val missing = if (directory == null) !memory.containsKey(next)
+                else Files.notExists(directory.resolve("$next.json").toPath())
+            if (missing) break
+            val child = read(next) ?: return FollowUpResult.Unavailable
+            if (child.previousTaskId != latest.id || child.conversationId != parent.conversationId) {
+                return FollowUpResult.Unavailable
+            }
+            latest = child
+        }
+        if (latest.id != parent.id) return FollowUpResult.NotLatest(latest.id)
+        val child = TaskRecord(
+            successor(parent.id), request,
+            conversationId = parent.conversationId, previousTaskId = parent.id,
+        )
+        return withContext(NonCancellable) {
+            save(child)
+            FollowUpResult.Started(start(child))
+        }
+    }
+
+    private companion object {
+        val appendLock = Mutex()
+        // Windows cannot always replace an open record. Serialize only the read and rename,
+        // across all Inquiry instances, leaving encoding and temporary writes outside.
+        val fileAccess = Any()
+    }
+
     suspend fun read(id: String): TaskRecord? {
         if (directory == null) return memory[id]
         if (!id.matches(Regex("[0-9a-f-]{36}"))) return null
         return withContext(Dispatchers.IO) {
             val file = directory.resolve("$id.json")
             try {
-                if (!file.isFile) return@withContext null
-                json.decodeFromString<TaskRecord>(file.readText()).takeIf { it.id == id }
+                val contents = synchronized(fileAccess) {
+                    if (!file.isFile) return@withContext null
+                    file.readText()
+                }
+                json.decodeFromString<TaskRecord>(contents).takeIf { it.id == id }
             } catch (_: IOException) {
                 null
             } catch (_: SerializationException) {
@@ -44,7 +104,7 @@ internal class TaskRecords(private val directory: File?) {
             val pending = directory.resolve("${record.id}.tmp")
             try {
                 pending.writeText(json.encodeToString(record))
-                Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE)
+                synchronized(fileAccess) { Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE) }
             } catch (error: IOException) {
                 throw WriteFailure(error)
             } finally {

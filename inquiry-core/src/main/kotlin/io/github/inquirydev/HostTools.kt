@@ -17,12 +17,22 @@ enum class Approval { None, Required }
 class ToolFailure(val publicReason: String) : Exception(publicReason)
 
 class HostTools {
+    /** Register a screen observation. Only its latest successful value belongs in model context. */
+    fun registerScreen(
+        name: String,
+        description: String,
+        schema: String,
+        approval: Approval = Approval.None,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, schema, approval, true, handler)
+
     @Synchronized
     fun remove(name: String): Boolean = entries.remove(name) != null
 
     internal class Entry(
         val definition: ToolDefinition,
         val approval: Approval,
+        val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
     )
 
@@ -59,17 +69,26 @@ class HostTools {
         }
     }
 
-    @Synchronized
     fun register(
         name: String,
         description: String,
         schema: String,
         approval: Approval = Approval.None,
         handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, schema, approval, false, handler)
+
+    @Synchronized
+    private fun add(
+        name: String,
+        description: String,
+        schema: String,
+        approval: Approval,
+        screen: Boolean,
+        handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(name.isNotBlank() && name !in entries) { "Invalid or duplicate Host Tool name" }
         require(Json.parseToJsonElement(schema) is JsonObject)
-        entries[name] = Entry(ToolDefinition(name, description, schema), approval, handler)
+        entries[name] = Entry(ToolDefinition(name, description, schema), approval, screen, handler)
     }
 
     @Synchronized
@@ -82,7 +101,7 @@ class HostTools {
         if (entry.approval == Approval.Required) return ToolResult(error = "Approval required")
         currentCoroutineContext().ensureActive()
         return try {
-            ToolResult(entry.handler(arguments))
+            ToolResult(entry.handler(arguments), screen = entry.screen)
         } catch (failure: ToolFailure) {
             ToolResult(error = failure.publicReason)
         } catch (_: Exception) {

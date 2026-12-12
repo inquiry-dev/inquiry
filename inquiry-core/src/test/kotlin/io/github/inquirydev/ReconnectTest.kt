@@ -67,7 +67,8 @@ class ReconnectTest {
         val first = TaskStep(1, "Searching. ", listOf("lookup"))
         assertEquals(TaskEvent.Snapshot(1, first.text, listOf(first)), snapshot)
         assertEquals(TaskRecord(task.id, request, listOf(first)), progress)
-        val steps = listOf(first, TaskStep(2, "Found one."))
+        val finished = first.copy(exchanges = listOf(ToolExchange(call, ToolResult(answer))))
+        val steps = listOf(finished, TaskStep(2, "Found one."))
         val text = "Searching. Found one."
         assertEquals(TaskResult.Completed(text, emptyList(), emptyList(), 2, TokenUsage(4, 6)), result)
         assertEquals(TaskState(steps, result), task.state.value)

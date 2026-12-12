@@ -3,11 +3,13 @@ package io.github.inquirydev.host
 import android.app.Activity
 import android.graphics.Typeface
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
@@ -37,10 +39,15 @@ class MainActivity : Activity() {
             text = "Inquiry"
             setTypeface(typeface, Typeface.BOLD)
         }
-        label(16f).text = "Search the demo week (Dec 7–13, 2026) or run an offline echo."
+        label(16f).text = "Search or summarize the demo week (Dec 7–13, 2026), or run an offline echo."
         val find = Button(this).apply {
             id = R.id.find_meetings
             text = FIND_MEETINGS
+            form.addView(this)
+        }
+        val summarize = Button(this).apply {
+            id = R.id.summarize_meetings
+            text = SUMMARIZE_MEETINGS
             form.addView(this)
         }
         val instruction = EditText(this).apply {
@@ -54,9 +61,17 @@ class MainActivity : Activity() {
             text = "Run task"
             form.addView(this)
         }
+        val previous = label(16f, R.id.previous_reply).apply { visibility = View.GONE }
         val progress = label(14f, R.id.progress)
         val reply = label(20f, R.id.reply)
         val result = label(14f, R.id.result)
+        val follow = Button(this).apply {
+            id = R.id.follow_up
+            text = LAST_MEETING
+            visibility = View.GONE
+            isEnabled = false
+            form.addView(this)
+        }
         label(22f).text = "Notes"
         label(16f).text = "Add a note or tap one below to edit. Search matches the word “meeting”."
         form.addNoteEditor((application as HostApplication).notes)
@@ -66,10 +81,17 @@ class MainActivity : Activity() {
         })
 
         val inquiry = (application as HostApplication).inquiry
+        fun allowSubmission(allow: Boolean) {
+            submit.isEnabled = allow
+            find.isEnabled = allow
+            summarize.isEnabled = allow
+        }
         fun showTask(id: String) {
             taskId = id
-            submit.isEnabled = false
-            find.isEnabled = false
+            allowSubmission(false)
+            follow.visibility = View.GONE
+            follow.isEnabled = false
+            previous.visibility = View.GONE
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
@@ -77,9 +99,14 @@ class MainActivity : Activity() {
                 val task = inquiry.get(id)
                 if (task == null) {
                     progress.text = "Task unavailable"
-                    submit.isEnabled = true
-                    find.isEnabled = true
+                    allowSubmission(true)
                     return@launch
+                }
+                task.previousTaskId?.let { parent ->
+                    val summary = inquiry.record(parent)?.result as? TaskResult.Completed
+                    previous.text = summary?.text
+                    previous.visibility = View.VISIBLE
+                    instruction.setText(task.instruction)
                 }
                 task.observe().collect { event ->
                     when (event) {
@@ -90,16 +117,44 @@ class MainActivity : Activity() {
                         is TaskEvent.Step -> progress.text = "Step ${event.number}"
                         is TaskEvent.Tool -> progress.text = "Step ${event.stepId}"
                         is TaskEvent.TextDelta -> reply.append(event.text)
-                        is TaskEvent.Finished -> result.text = summary(event.result)
+                        is TaskEvent.Finished -> {
+                            if (event.result is TaskResult.Completed &&
+                                task.instruction.equals(SUMMARIZE_MEETINGS, ignoreCase = true)
+                            ) {
+                                follow.visibility = View.VISIBLE
+                                follow.isEnabled = true
+                            }
+                            result.text = summary(event.result)
+                        }
                     }
                 }
                 if (task.state.value.isInterrupted) result.text = "Interrupted"
-                submit.isEnabled = true
-                find.isEnabled = true
+                allowSubmission(true)
             }
         }
 
         savedInstanceState?.getString("taskId")?.let(::showTask)
+        summarize.setOnClickListener {
+            instruction.setText(SUMMARIZE_MEETINGS)
+            submit.performClick()
+        }
+        follow.setOnClickListener {
+            val parent = taskId ?: return@setOnClickListener
+            follow.isEnabled = false
+            allowSubmission(false)
+            result.text = ""
+            screen.launch {
+                val request = TaskRequest(LAST_MEETING, SCRIPTED, disabledHostTools = setOf("search_notes"))
+                val outcome = inquiry.followUp(parent, request)
+                when (outcome) {
+                    is FollowUpResult.Started -> showTask(outcome.task.id)
+                    is FollowUpResult.NotLatest -> result.text = "Already continued. Latest Task ${outcome.latestTaskId}"
+                    FollowUpResult.Unfinished -> result.text = "Wait for this Task to finish."
+                    FollowUpResult.Unavailable -> result.text = "Task unavailable"
+                }
+                if (outcome !is FollowUpResult.Started) allowSubmission(true)
+            }
+        }
         find.setOnClickListener {
             instruction.setText(FIND_MEETINGS)
             submit.performClick()

@@ -91,7 +91,21 @@ data class TaskState(
 
 /** Step IDs are one-based within a Task. */
 @Serializable
-data class TaskStep(val stepId: Int, val text: String, val toolCallIds: List<String> = emptyList())
+data class TaskStep(
+    val stepId: Int,
+    val text: String,
+    val toolCallIds: List<String> = emptyList(),
+    val exchanges: List<ToolExchange> = emptyList(),
+    val summarized: Boolean = false,
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(stepId: Int, text: String, toolCallIds: List<String> = emptyList()) :
+        this(stepId, text, toolCallIds, emptyList())
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds) =
+        TaskStep(stepId, text, toolCallIds, exchanges, summarized)
+}
 
 @Serializable
 data class TaskRecord(
@@ -99,17 +113,50 @@ data class TaskRecord(
     val request: TaskRequest,
     val steps: List<TaskStep> = emptyList(),
     val result: TaskResult? = null,
-)
+    val conversationId: String = id,
+    val previousTaskId: String? = null,
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
+        this(id, request, steps, result, id)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+    ) = TaskRecord(id, request, steps, result, conversationId, previousTaskId)
+}
 
 class TaskHandle internal constructor(
     private val initial: TaskRecord,
     private val records: TaskRecords? = null,
 ) {
     val id: String = initial.id
+    val conversationId: String = initial.conversationId
+    val previousTaskId: String? = initial.previousTaskId
+    val instruction: String = initial.request.instruction
+
+    internal suspend fun conversation(): List<ConversationTurn> {
+        val turns = mutableListOf<ConversationTurn>()
+        val seen = mutableSetOf(id)
+        var previous = initial.previousTaskId
+        while (previous != null) {
+            check(seen.add(previous))
+            val record = checkNotNull(records?.read(previous))
+            check(record.conversationId == conversationId && record.result != null)
+            turns += ConversationTurn(record.id, record.request.instruction, record.steps)
+            previous = record.previousTaskId
+        }
+        return turns.asReversed()
+    }
+
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(initial.steps, initial.result, records == null && initial.result == null)
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
+    private val calls = mutableMapOf<String, ToolCall>()
 
     /** Latest progress and result, even if no screen was collecting. */
     val state: StateFlow<TaskState> = latest.asStateFlow()
@@ -157,7 +204,17 @@ class TaskHandle internal constructor(
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
             is TaskEvent.Tool -> updateStep(event.stepId) {
-                if (event.toolCallId in toolCallIds) this else copy(toolCallIds = toolCallIds + event.toolCallId)
+                when (event) {
+                    is TaskEvent.Tool.Call -> {
+                        calls[event.toolCallId] = event.call
+                        copy(toolCallIds = toolCallIds + event.toolCallId)
+                    }
+                    is TaskEvent.Tool.Result -> {
+                        val call = checkNotNull(calls.remove(event.toolCallId))
+                        copy(exchanges = exchanges + ToolExchange(call, event.result))
+                    }
+                    else -> this
+                }
             }
             is TaskEvent.Finished -> current.copy(result = event.result)
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")

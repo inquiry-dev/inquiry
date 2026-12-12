@@ -26,6 +26,39 @@ import org.robolectric.annotation.Config
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class HostAppTest {
     @Test
+    fun weeklySummaryAndFollowUpUseTheOriginalMatchesAcrossRecreation() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            fun text(id: Int) = controller.get().findViewById<TextView>(id).text.toString()
+            fun button(id: Int) = controller.get().findViewById<Button>(id)
+            val summarize = button(R.id.summarize_meetings)
+            assertTrue("A weekly summary action is available", summarize != null)
+            assertEquals("Summarize this week's meeting notes", summarize.text.toString())
+            summarize.performClick()
+            awaitUi { text(R.id.result).isNotEmpty() }
+            assertTrue(text(R.id.result), text(R.id.result).startsWith("Completed"))
+            val summary = "2 meeting notes this week\n" +
+                "2026-12-07 · review sketches\n2026-12-13 · confirm delivery"
+            assertEquals(summary, text(R.id.reply))
+            assertEquals("Step 2", text(R.id.progress))
+            controller.recreate()
+            awaitUi { button(R.id.follow_up).isEnabled }
+            assertEquals("What was the last meeting about?", text(R.id.follow_up))
+            // Add a later match after the summary. A second search would change the answer.
+            controller.get().findViewById<EditText>(R.id.note_date).setText("2026-12-13")
+            controller.get().findViewById<EditText>(R.id.note_text).setText("New meeting — change destination")
+            button(R.id.save_note).performClick()
+            button(R.id.follow_up).performClick()
+            awaitUi { text(R.id.result).startsWith("Completed · 1 step") }
+            val answer = "2026-12-13 · Team meeting — confirm delivery"
+            assertEquals(answer, text(R.id.reply))
+            controller.recreate()
+            awaitUi { text(R.id.result).startsWith("Completed") }
+            assertEquals(summary, text(R.id.previous_reply))
+            assertEquals(answer, text(R.id.reply))
+        }
+    }
+
+    @Test
     fun recreatingTheScreenReattachesDuringStreamingAndAfterCompletion() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
             fun text(id: Int) = controller.get().findViewById<TextView>(id).text.toString()

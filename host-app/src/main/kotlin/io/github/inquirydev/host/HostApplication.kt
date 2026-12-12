@@ -7,12 +7,15 @@ import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.ToolResult
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 
 internal const val SCRIPTED = "scripted"
 internal const val FIND_MEETINGS = "Find this week's meeting notes"
+internal const val SUMMARIZE_MEETINGS = "Summarize this week's meeting notes"
+internal const val LAST_MEETING = "What was the last meeting about?"
 
 class HostApplication : Application() {
     val notes = Notes()
@@ -29,7 +32,19 @@ class HostApplication : Application() {
 class ScriptedModelClient : ToolModelClient {
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
         val instruction = request.instruction
-        if (instruction.equals(FIND_MEETINGS, ignoreCase = true)) return search(request, emit)
+        if (instruction.equals(FIND_MEETINGS, ignoreCase = true) ||
+            instruction.equals(SUMMARIZE_MEETINGS, ignoreCase = true)
+        ) return search(request, emit)
+        if (instruction.equals(LAST_MEETING, ignoreCase = true)) {
+            val previous = request.conversation.lastOrNull()
+            val data = previous?.steps?.flatMap { it.exchanges }
+                ?.lastOrNull { it.call.name == "search_notes" }?.result
+                ?.takeIf { it.format == ToolResult.Format.Full }?.value
+            val last = data?.let { Json.decodeFromJsonElement<List<Note>>(it).lastOrNull() }
+            val answer = last?.let { "${it.date} · ${it.text}" } ?: "No earlier meeting found."
+            emit(ModelOutput.Text(answer))
+            return TokenUsage(tokens(instruction) + tokens(data?.toString().orEmpty()), tokens(answer))
+        }
         val prefix = "Offline reply: "
         emit(ModelOutput.Text(prefix))
         delay(600)
@@ -45,11 +60,21 @@ class ScriptedModelClient : ToolModelClient {
             return TokenUsage(tokens(request.instruction), tokens(arguments))
         }
         val result = request.history.lastOrNull()?.result
-        val answer = when (val value = result?.value) {
-            null -> result?.error ?: "Note search is unavailable."
-            else -> Json.decodeFromJsonElement<List<Note>>(value)
-                .joinToString("\n") { "${it.date} · ${it.text}" }
-                .ifEmpty { "No meetings found this week." }
+        val answer = when (val value = result?.value?.takeIf { result.format == ToolResult.Format.Full }) {
+            null -> result?.error ?: "The complete note search is unavailable."
+            else -> {
+                val notes = Json.decodeFromJsonElement<List<Note>>(value)
+                when {
+                    notes.isEmpty() -> "No meetings found this week."
+                    request.instruction.equals(SUMMARIZE_MEETINGS, ignoreCase = true) -> {
+                        val count = if (notes.size == 1) "1 meeting note" else "${notes.size} meeting notes"
+                        notes.joinToString("\n", prefix = "$count this week\n") {
+                            "${it.date} · ${it.text.substringAfter(" — ")}"
+                        }
+                    }
+                    else -> notes.joinToString("\n") { "${it.date} · ${it.text}" }
+                }
+            }
         }
         emit(ModelOutput.Text(answer))
         return TokenUsage(tokens(request.instruction) + tokens(result?.value?.toString().orEmpty()), tokens(answer))
