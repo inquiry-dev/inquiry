@@ -1,6 +1,6 @@
 # Inquiry
 
-The Android sample runs a local, scripted Model Client. It can search meeting notes or echo an instruction. The screen shows steps and usage, counting whitespace-separated words as tokens. Running the app requires no network or credentials.
+The Android sample runs local, scripted Model Clients. They can search meeting notes, ask a question or echo an instruction. The screen shows steps and usage, counting whitespace-separated words as tokens. Running the app requires no network or credentials.
 
 ## Build
 
@@ -14,6 +14,8 @@ Use JDK 21, Android SDK Platform 37 and Build Tools 36.0.0. Set `ANDROID_HOME` t
 On Windows use `gradlew.bat`. To redirect build output, set `INQUIRY_BUILD_DIR` to an absolute directory. Each project writes to its own subdirectory. Gradle's project cache can be redirected separately with `--project-cache-dir`.
 
 Run `./gradlew :host-app:installCoreDebug` with a connected Android 8.0 (API 26) or newer device. Open **Inquiry**, enter an instruction and tap **Run task**.
+
+Tap **Run question demo** to try a Task that pauses for an answer. Rotate or recreate the screen while the question is visible, then enter a week and tap **Send answer** to finish the same Task.
 
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 
@@ -52,6 +54,18 @@ The Host App registers its factory in `HostApplication.onCreate`. Call `inquiry.
 - `inquiry.record(id)` reads saved progress, including the request, steps and any terminal result. Use `stepId` to match events to a step within a Task. Each step lists the distinct `toolCallId` values from its tool events.
 - `awaitResult()` waits for a live Task or returns an existing result. If `state.value.isInterrupted` is true, the saved Task has no live execution. Observation ends after its snapshot and there is no result to await.
 
+### Answer a User question
+
+Every `ToolModelClient` receives the built-in `ask_user` tool alongside visible Host Tools. Its name is reserved. Pass one nonblank string as the prompt, for example `ToolCall("week-1", "ask_user", """{"prompt":"Which week?"}""")`. The Harness waits for a complete model response, then runs the calls in order. Later calls and the next model step wait for the answer.
+
+Read the current question from `TaskState.pendingQuestion` or the snapshot from `observe()`. The Harness saves the wait before sending `TaskEvent.Tool.Call` and `TaskEvent.QuestionAsked`. Capture the independent question ID when wiring up the answer button. Use the step and tool call IDs together to correlate events.
+
+Call `task.answer(question.id, text)` with a nonblank reply. The first valid reply returns `Applied`, is saved as a direct `UserAnswer`, and lets the Task continue. A stale ID, an expired question, a cancelled Task or an interrupted record returns `NoLongerPending`. A `QuestionAnswered` event shares the original tool call ID. The question and answer are also retained in the saved step.
+
+On the next model step, read `ToolExchange.userAnswer` in `ModelRequest.history`. Keep that direct User reply separate from untrusted Host Tool output. The question's `ToolResult` is an empty acknowledgment. An answer never grants Approval or authorizes an action.
+
+Questions wait indefinitely by default (`Long.MAX_VALUE` in `questionTimeoutMillis` and `expiresAtEpochMillis`). To set a per-question deadline, pass a positive duration such as `TaskRequest("Prepare notes", "local", questionTimeoutMillis = 60_000)`. Expiry ends the Task with `Failed(QuestionExpired)`. Call `inquiry.cancel(task.id)` to cancel a live Task. Both outcomes discard remaining calls.
+
 ## Keep records across launches
 
 Pass a dedicated app-private directory to `Inquiry` to keep records across launches. Omitting it keeps records in memory for the lifetime of the instance. The sample uses the following setup in its Application.
@@ -63,4 +77,4 @@ val inquiry = Inquiry(
 )
 ```
 
-The SDK writes the instruction, Model Client ID, disabled Host Tool names, step text, tool call IDs and terminal result to this directory as plain JSON. Tool arguments and results are available in live events. Keep credentials in the Model Client and out of instructions and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.
+The SDK writes the instruction, Model Client ID, disabled Host Tool names, step text, tool call IDs, questions, answers and terminal result to this directory as plain JSON. Tool arguments and results are available in live events. Keep credentials in the Model Client and out of Task content. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.

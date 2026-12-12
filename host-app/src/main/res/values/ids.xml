@@ -6,6 +6,10 @@
     <item type="id" name="find_meetings" />
     <item type="id" name="instruction" />
     <item type="id" name="submit" />
+    <item type="id" name="question_demo" />
+    <item type="id" name="question" />
+    <item type="id" name="answer" />
+    <item type="id" name="send_answer" />
     <item type="id" name="progress" />
     <item type="id" name="reply" />
     <item type="id" name="result" />
