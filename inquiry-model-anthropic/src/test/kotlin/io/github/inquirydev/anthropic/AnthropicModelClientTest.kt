@@ -10,8 +10,12 @@ import io.github.inquirydev.PartialModelResponseException
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolDefinition
+import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.ToolResult
+import io.github.inquirydev.UserAnswer
 import java.net.InetSocketAddress
 import java.time.Instant
 import java.time.ZoneOffset
@@ -107,7 +111,9 @@ class AnthropicModelClientTest {
                 assertFalse("cache_control" in request.body)
                 assertEquals(
                     json("""{"name":"search_notes","description":"Search an inclusive date range","input_schema":$NOTE_SCHEMA}"""),
-                    request.body.getValue("tools").jsonArray.single(),
+                    request.body.getValue("tools").jsonArray.single {
+                        it.jsonObject["name"] == JsonPrimitive("search_notes")
+                    },
                 )
             }
             assertEquals(
@@ -117,6 +123,21 @@ class AnthropicModelClientTest {
             assertEquals(
                 json("""{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-notes","content":[{"type":"text","text":${JsonPrimitive(matches)}}]}]}"""),
                 second.body.getValue("messages").jsonArray[2],
+            )
+        }
+    }
+
+    @Test
+    fun aDirectUserAnswerFollowsTheToolAcknowledgmentAsUserText() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("I'll search Friday.")) }
+            val call = ToolCall("question-call", "ask_user", """{"prompt":"Which day?"}""")
+            val history = listOf(ToolExchange(call, ToolResult(), UserAnswer("question-1", "Friday")))
+
+            assertEquals(TokenUsage(18, 7), endpoint.client().generate(ModelRequest("Find notes", emptyList(), history)) {})
+            assertEquals(
+                json("""{"role":"user","content":[{"type":"tool_result","tool_use_id":"question-call"},{"type":"text","text":"Friday"}]}"""),
+                endpoint.request().body.getValue("messages").jsonArray.last(),
             )
         }
     }

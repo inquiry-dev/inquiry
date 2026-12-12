@@ -9,7 +9,14 @@ data class ModelRequest @JvmOverloads constructor(
     val tools: List<ToolDefinition>,
     val history: List<ToolExchange>,
     val images: List<ModelImage> = emptyList(),
-)
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        tools: List<ToolDefinition> = this.tools,
+        history: List<ToolExchange> = this.history,
+    ) = ModelRequest(instruction, tools, history, images)
+}
 
 /** The ID must be nonblank and unique within the response. Arguments are a JSON object. */
 data class ToolCall(val id: String, val name: String, val arguments: String)

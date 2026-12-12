@@ -43,18 +43,22 @@ internal fun messagesRequest(settings: AnthropicSettings, request: ModelRequest)
                 if (request.instruction.isNotEmpty()) add(textBlock(request.instruction))
                 for (image in request.images) add(image.wireBlock())
             }))
-            for ((call, result) in request.history) {
+            for (exchange in request.history) {
+                val (call, result) = exchange
                 add(message("assistant", buildJsonObject {
                     put("type", "tool_use")
                     put("id", call.id)
                     put("name", call.name)
                     put("input", requestObject(call.arguments))
                 }))
-                add(message("user", buildJsonObject {
-                    put("type", "tool_result")
-                    put("tool_use_id", call.id)
-                    if (result.error != null) put("is_error", true)
-                    result.wireContent()?.let { put("content", it) }
+                add(message("user", buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "tool_result")
+                        put("tool_use_id", call.id)
+                        if (result.error != null) put("is_error", true)
+                        result.wireContent()?.let { put("content", it) }
+                    })
+                    exchange.userAnswer?.let { add(textBlock(it.text)) }
                 }))
             }
         })
