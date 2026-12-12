@@ -6,7 +6,7 @@ import android.widget.LinearLayout
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
 
-internal fun LinearLayout.addNoteEditor(notes: Notes) {
+internal fun LinearLayout.addNoteEditor(notes: Notes): () -> Unit {
     val date = EditText(context).apply {
         id = R.id.note_date
         hint = "Date (YYYY-MM-DD)"
@@ -67,4 +67,5 @@ internal fun LinearLayout.addNoteEditor(notes: Notes) {
         showNotes()
     }
     showNotes()
+    return ::showNotes
 }

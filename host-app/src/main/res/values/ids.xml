@@ -6,6 +6,8 @@
     <item type="id" name="find_meetings" />
     <item type="id" name="instruction" />
     <item type="id" name="submit" />
+    <item type="id" name="forget_edit" />
+    <item type="id" name="approval_demo" />
     <item type="id" name="question_demo" />
     <item type="id" name="question" />
     <item type="id" name="answer" />

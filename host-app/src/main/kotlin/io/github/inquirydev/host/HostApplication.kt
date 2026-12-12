@@ -13,6 +13,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 internal const val SCRIPTED = "scripted"
 internal const val FIND_MEETINGS = "Find this week's meeting notes"
+internal const val EDIT_DEMO = "edit-demo"
 internal const val SCRIPTED_QUESTION = "scripted-question"
 internal const val QUESTION_DEMO_INSTRUCTION = "Prepare notes for a week"
 
@@ -24,7 +25,11 @@ class HostApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         inquiry = Inquiry(
-            mapOf(SCRIPTED to ::ScriptedModelClient, SCRIPTED_QUESTION to ::scriptedQuestionModel),
+            mapOf(
+                SCRIPTED to ::ScriptedModelClient,
+                SCRIPTED_QUESTION to ::scriptedQuestionModel,
+                EDIT_DEMO to { editModel(notes) },
+            ),
             noBackupFilesDir.resolve("tasks"),
         )
         notes.register(inquiry)
@@ -59,6 +64,35 @@ class ScriptedModelClient : ToolModelClient {
         emit(ModelOutput.Text(answer))
         return TokenUsage(tokens(request.instruction) + tokens(result?.value?.toString().orEmpty()), tokens(answer))
     }
+}
+
+private fun editModel(notes: Notes) = ToolModelClient { request, emit ->
+    val output = if (request.history.isEmpty()) {
+        val original = notes.all().singleOrNull { it.date == "2026-12-10" }
+        if (original == null) {
+            emit(ModelOutput.Text("Expected one note for December 10."))
+            return@ToolModelClient TokenUsage(tokens(request.instruction), 6)
+        }
+        val replacement = if (original.text.endsWith(" at 4 PM")) {
+            original.text.removeSuffix(" at 4 PM")
+        } else {
+            original.text + " at 4 PM"
+        }
+        val edit = EditNote(original, replacement)
+        val arguments = Json.encodeToString(edit)
+        emit(ModelOutput.Call(ToolCall("edit-1", "edit_note", arguments)))
+        arguments
+    } else {
+        val result = request.history.single().result
+        val text = when {
+            result.rejected -> "Edit rejected. The note is unchanged."
+            result.error != null -> "Could not edit the note. Check its current text."
+            else -> "Updated the December 10 note."
+        }
+        emit(ModelOutput.Text(text))
+        text
+    }
+    TokenUsage(tokens(request.instruction), tokens(output))
 }
 
 private fun scriptedQuestionModel() = ToolModelClient { request, emit ->

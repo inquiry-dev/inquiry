@@ -22,6 +22,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class TaskRequest(
@@ -30,6 +31,7 @@ data class TaskRequest(
     val disabledHostTools: Set<String> = emptySet(),
     /** A positive timeout per question. Long.MAX_VALUE waits until answered or cancelled. */
     val questionTimeoutMillis: Long = Long.MAX_VALUE,
+    val approvalTimeoutMillis: Long = Long.MAX_VALUE,
 ) {
     // Preserve the original constructors and copy defaults for already compiled callers.
     @JvmOverloads
@@ -47,6 +49,7 @@ data class TaskRequest(
     ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis)
 
     init {
+        require(approvalTimeoutMillis > 0) { "The approval timeout must be positive" }
         require(questionTimeoutMillis > 0) { "The question timeout must be positive" }
     }
 }
@@ -90,6 +93,7 @@ sealed interface TaskEvent {
         val text: String,
         val steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
         val pendingQuestion: UserQuestion? = null,
+        val pendingApproval: ApprovalRequest? = null,
     ) : TaskEvent {
         constructor(
             step: Int,
@@ -121,6 +125,17 @@ sealed interface TaskEvent {
         data class Result(override val stepId: Int, override val toolCallId: String, val result: ToolResult) : Tool
     }
 
+    data class ApprovalRequested(val request: ApprovalRequest, override val stepId: Int) : Tool {
+        override val toolCallId: String get() = request.toolCallId
+    }
+
+    data class ApprovalResolved(
+        val requestId: String,
+        val decision: ApprovalDecision,
+        override val toolCallId: String,
+        override val stepId: Int,
+    ) : Tool
+
     data class QuestionAsked(val question: UserQuestion, override val stepId: Int) : Tool {
         override val toolCallId: String get() = question.toolCallId
     }
@@ -143,6 +158,7 @@ data class TaskState(
     /** This handle was opened from an unfinished record with no live execution. */
     val isInterrupted: Boolean = false,
     val pendingQuestion: UserQuestion? = null,
+    val pendingApproval: ApprovalRequest? = null,
 ) {
     constructor(steps: List<TaskStep>, result: TaskResult?, isInterrupted: Boolean = false) :
         this(steps, result, isInterrupted, null)
@@ -182,6 +198,7 @@ data class TaskRecord(
     val steps: List<TaskStep> = emptyList(),
     val result: TaskResult? = null,
     val pendingQuestion: UserQuestion? = null,
+    val pendingApproval: ApprovalRequest? = null,
 ) {
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
         this(id, request, steps, result, null)
@@ -198,11 +215,12 @@ data class TaskRecord(
 class TaskHandle internal constructor(
     private val initial: TaskRecord,
     private val records: TaskRecords? = null,
+    internal val authorizations: Authorizations = Authorizations(null),
 ) {
     val id: String = initial.id
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
-        initial.steps, initial.result, records == null && initial.result == null, initial.pendingQuestion,
+        initial.steps, initial.result, records == null && initial.result == null, initial.pendingQuestion, initial.pendingApproval,
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
@@ -226,6 +244,81 @@ class TaskHandle internal constructor(
     suspend fun awaitResult(): TaskResult {
         check(!state.value.isInterrupted) { "An interrupted Task has no result" }
         return result.await()
+    }
+
+    // The loop dispatches serially. JSON object equality ignores key order and whitespace.
+    internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
+
+    private class WaitingApproval(
+        val request: ApprovalRequest,
+        val deadline: TimeMark?,
+        val entry: HostTools.Entry,
+        val stillRegistered: () -> Boolean,
+    ) {
+        val reply = CompletableDeferred<ApprovalDecision>()
+    }
+
+    private var waitingApproval: WaitingApproval? = null
+
+    suspend fun respond(requestId: String, decision: ApprovalDecision): AnswerResult = mutate {
+        val request = current.pendingApproval
+        val wait = waitingApproval
+        if (request == null || request.id != requestId || wait == null || wait.deadline?.hasPassedNow() == true) {
+            return@mutate AnswerResult.NoLongerPending
+        }
+        require(decision !is ApprovalDecision.Allow || decision.scope <= request.maximum)
+        if (!wait.stillRegistered()) {
+            resolve(wait, ApprovalDecision.Reject)
+            return@mutate AnswerResult.NoLongerPending
+        }
+        resolve(wait, decision)
+        AnswerResult.Applied
+    }
+
+    private suspend fun resolve(wait: WaitingApproval, decision: ApprovalDecision) {
+        val request = wait.request
+        persist(
+            current.copy(pendingApproval = null),
+            TaskEvent.ApprovalResolved(request.id, decision, request.toolCallId, current.step),
+        )
+        waitingApproval = null
+        if (decision is ApprovalDecision.Allow) {
+            try {
+                authorizations.remember(request, decision.scope, id, wait.entry)
+            } catch (error: Exception) {
+                wait.reply.completeExceptionally(error)
+                throw error
+            }
+        }
+        wait.reply.complete(decision)
+    }
+
+    internal suspend fun requestApproval(
+        call: ToolCall,
+        message: String,
+        entry: HostTools.Entry,
+        stillRegistered: () -> Boolean,
+    ): ApprovalDecision {
+        val wait = mutate {
+            check(current.result == null && waitingApproval == null && waitingAnswer == null)
+            val timeout = initial.request.approvalTimeoutMillis
+            val now = System.currentTimeMillis()
+            val expiresAt = if (now > Long.MAX_VALUE - timeout) Long.MAX_VALUE else now + timeout
+            val deadline = if (timeout == Long.MAX_VALUE) null else TimeSource.Monotonic.markNow() + timeout.milliseconds
+            val request = ApprovalRequest(
+                UUID.randomUUID().toString(), call.id, call.name, message, entry.approval.maximum, expiresAt,
+            )
+            persist(current.copy(pendingApproval = request), TaskEvent.ApprovalRequested(request, current.step))
+            WaitingApproval(request, deadline, entry, stillRegistered).also { waitingApproval = it }
+        }
+        val deadline = wait.deadline ?: return wait.reply.await()
+        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutate {
+            // A reply accepted before expiry may still have been saving when the timer fired.
+            if (wait.reply.isCompleted) return@mutate wait.reply.await()
+            if (waitingApproval !== wait) throw CancellationException("The Task has finished")
+            resolve(wait, ApprovalDecision.Reject)
+            ApprovalDecision.Reject
+        }
     }
 
     /** Accept one nonblank reply to the current live question. */
@@ -282,7 +375,7 @@ class TaskHandle internal constructor(
         val inbox = Channel<TaskEvent>(Channel.UNLIMITED)
         synchronized(observers) {
             if (includeSnapshot) {
-                inbox.trySend(TaskEvent.Snapshot(current.step, current.text, current.steps, current.pendingQuestion))
+                inbox.trySend(TaskEvent.Snapshot(current.step, current.text, current.steps, current.pendingQuestion, current.pendingApproval))
             }
             val end = current.result
             if (end == null && !current.isInterrupted) {
@@ -323,8 +416,9 @@ class TaskHandle internal constructor(
 
     internal suspend fun finish(result: TaskResult): Boolean = mutate {
         if (current.result != null) return@mutate false
-        persist(current.copy(result = result, pendingQuestion = null), TaskEvent.Finished(result, current.step))
+        persist(current.copy(result = result, pendingQuestion = null, pendingApproval = null), TaskEvent.Finished(result, current.step))
         waitingAnswer = null
+        waitingApproval = null
         true
     }
 
@@ -336,8 +430,9 @@ class TaskHandle internal constructor(
         }
 
     private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
-        val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion)
+        val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion, pendingApproval = next.pendingApproval)
         checkNotNull(records).save(record)
+        if (next.result != null) authorizations.endTask(id)
         deliver(next, event, following)
     }
 
@@ -351,7 +446,9 @@ class TaskHandle internal constructor(
         if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
         waitingAnswer = null
-        deliver(current.copy(result = failure, pendingQuestion = null), TaskEvent.Finished(failure, current.step))
+        waitingApproval = null
+        authorizations.endTask(id)
+        deliver(current.copy(result = failure, pendingQuestion = null, pendingApproval = null), TaskEvent.Finished(failure, current.step))
     }
 
     private fun deliver(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {

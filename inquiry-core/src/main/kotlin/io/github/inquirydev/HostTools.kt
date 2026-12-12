@@ -1,5 +1,7 @@
 package io.github.inquirydev
 
+import java.security.MessageDigest
+import java.util.Base64
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.KSerializer
@@ -10,8 +12,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.serializer
 
 data class ToolDefinition(val name: String, val description: String, val schema: String)
-
-enum class Approval { None, Required }
 
 /** Only include text that may be disclosed to the model. */
 class ToolFailure(val publicReason: String) : Exception(publicReason)
@@ -24,7 +24,15 @@ class HostTools {
         val definition: ToolDefinition,
         val approval: Approval,
         val handler: suspend (JsonObject) -> JsonElement?,
-    )
+    ) {
+        // Changes to the advertised contract or fixed consequence require a fresh choice.
+        val approvalKey by lazy {
+            val contract = Json.encodeToString(
+                listOf(definition.name, definition.description, definition.schema, approval.fixed),
+            )
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(contract.toByteArray()))
+        }
+    }
 
     private val entries = mutableMapOf<String, Entry>()
 
@@ -77,11 +85,39 @@ class HostTools {
     @Synchronized
     internal fun snapshot(disabled: Set<String>) = entries.filterKeys { it !in disabled }
 
-    internal suspend fun execute(name: String, arguments: JsonObject, entry: Entry?): ToolResult {
+    internal suspend fun dispatch(
+        task: TaskHandle,
+        call: ToolCall,
+        arguments: JsonObject,
+        entry: Entry?,
+    ): ToolResult {
+        val name = call.name
         if (entry == null || synchronized(this) { entries[name] !== entry }) {
             return ToolResult(error = "Tool not found")
         }
-        if (entry.approval == Approval.Required) return ToolResult(error = "Approval required")
+        val action = name to arguments
+        if (action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
+        val approval = entry.approval
+        if (approval !== Approval.None && !task.authorizations.allows(entry, task.id)) {
+            val message = try {
+                approval.fixed ?: approval.message?.invoke(arguments) ?: entry.definition.description
+            } catch (_: Exception) {
+                return ToolResult(error = "Invalid arguments")
+            }
+            if (message.isBlank()) return ToolResult(error = "Invalid approval message")
+            val decision = task.requestApproval(call, message, entry) {
+                synchronized(this) { entries[name] === entry }
+            }
+            if (decision == ApprovalDecision.Reject) {
+                task.rejectedCalls += action
+                return ToolResult(error = "Rejected", rejected = true)
+            }
+        }
+        return execute(name, arguments, entry)
+    }
+
+    private suspend fun execute(name: String, arguments: JsonObject, entry: Entry): ToolResult {
+        if (synchronized(this) { entries[name] !== entry }) return ToolResult(error = "Tool not found")
         currentCoroutineContext().ensureActive()
         return try {
             ToolResult(entry.handler(arguments))

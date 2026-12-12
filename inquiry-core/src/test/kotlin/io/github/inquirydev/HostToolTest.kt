@@ -1,6 +1,7 @@
 package io.github.inquirydev
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -119,6 +120,11 @@ class HostToolTest {
         inquiry.tools.register("send", "Send", "{}", Approval.Required) { executed += "send"; JsonPrimitive(true) }
 
         val task = inquiry.submit(TaskRequest("Search", "local", disabledHostTools = disabled))
+        for (name in listOf("save", "send")) {
+            val pending = task.state.first { it.pendingApproval?.toolName == name }.pendingApproval!!
+            assertEquals(name.replaceFirstChar { it.uppercase() }, pending.message)
+            assertEquals(AnswerResult.Applied, task.respond(pending.id, ApprovalDecision.Reject))
+        }
         task.awaitResult()
         assertEquals(
             listOf(listOf("old", "private", "save", "send", "new"), listOf("use"), emptyList()),
@@ -128,7 +134,7 @@ class HostToolTest {
         assertEquals(listOf("new"), executed)
         assertEquals(setOf("new", "save", "send", "ask_user"), requests[1].tools.map { it.name }.toSet())
         assertEquals(
-            listOf("Tool not found", "Tool disabled", "Approval required", "Approval required", "Tool not found"),
+            listOf("Tool not found", "Tool disabled", "Rejected", "Rejected", "Tool not found"),
             requests[1].history.map { it.result.error },
         )
         inquiry.submit(TaskRequest("Another task", "local")).awaitResult()

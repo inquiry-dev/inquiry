@@ -129,7 +129,7 @@ class HostAppTest {
         }))
         Notes().register(inquiry)
         val result = inquiry.submit(TaskRequest("Find this week's meeting notes", "script")).awaitResult()
-        assertEquals(listOf("search_notes", "ask_user"), requests.first().tools.map { it.name })
+        assertEquals(listOf("edit_note", "search_notes", "ask_user"), requests.first().tools.map { it.name })
         val search = requests.last().history.single()
         assertEquals("search_notes", search.call.name)
         assertEquals(

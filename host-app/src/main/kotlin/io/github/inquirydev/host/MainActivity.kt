@@ -14,6 +14,7 @@ import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.UserQuestion
+import io.github.inquirydev.showApprovals
 import java.io.IOException
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -63,6 +64,17 @@ class MainActivity : Activity() {
             text = "Run question demo"
             form.addView(this)
         }
+        val approvalDemo = Button(this).apply {
+            id = R.id.approval_demo
+            text = "Edit the December 10 note"
+            form.addView(this)
+        }
+        val forgetEdit = Button(this).apply {
+            id = R.id.forget_edit
+            text = "Forget saved note approval"
+            visibility = View.GONE
+            form.addView(this)
+        }
         val progress = label(14f, R.id.progress)
         val reply = label(20f, R.id.reply)
         val questionLabel = label(18f, R.id.question)
@@ -82,17 +94,40 @@ class MainActivity : Activity() {
         val result = label(14f, R.id.result)
         label(22f).text = "Notes"
         label(16f).text = "Add a note or tap one below to edit. Search matches the word “meeting”."
-        form.addNoteEditor((application as HostApplication).notes)
+        val refreshNotes = form.addNoteEditor((application as HostApplication).notes)
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
         })
 
         val inquiry = (application as HostApplication).inquiry
+        fun refreshApproval() {
+            screen.launch {
+                try {
+                    val grant = inquiry.authorizations.list().firstOrNull { it.toolName == "edit_note" && it.taskId == null }
+                    forgetEdit.visibility = if (grant == null) View.GONE else View.VISIBLE
+                    forgetEdit.setOnClickListener {
+                        if (grant != null) screen.launch {
+                            try {
+                                inquiry.authorizations.revoke(grant.id)
+                                refreshApproval()
+                            } catch (_: IOException) {
+                                progress.text = "Could not forget the saved approval"
+                            }
+                        }
+                    }
+                } catch (_: IOException) {
+                    progress.text = "Could not read saved approvals"
+                }
+            }
+        }
+        refreshApproval()
+
         fun enableSubmission(enabled: Boolean) {
             submit.isEnabled = enabled
             find.isEnabled = enabled
             questionDemo.isEnabled = enabled
+            approvalDemo.isEnabled = enabled
         }
 
         fun showTask(id: String) {
@@ -108,6 +143,7 @@ class MainActivity : Activity() {
                     enableSubmission(true)
                     return@launch
                 }
+                launch { task.showApprovals(this@MainActivity) }
                 var showingQuestionId: String? = null
                 fun renderQuestion(question: UserQuestion?) {
                     if (showingQuestionId != question?.id) {
@@ -152,8 +188,10 @@ class MainActivity : Activity() {
                             if (event.step > 0) progress.text = "Step ${event.step}"
                             reply.text = event.text
                             renderQuestion(event.pendingQuestion)
+                            if (event.pendingApproval != null) progress.text = "Waiting for approval"
                         }
                         is TaskEvent.Step -> progress.text = "Step ${event.number}"
+                        is TaskEvent.ApprovalRequested -> progress.text = "Waiting for approval"
                         is TaskEvent.QuestionAsked -> renderQuestion(event.question)
                         is TaskEvent.QuestionAnswered -> {
                             renderQuestion(null)
@@ -164,6 +202,8 @@ class MainActivity : Activity() {
                         is TaskEvent.Finished -> {
                             renderQuestion(null)
                             if (event.stepId > 0) progress.text = "Step ${event.stepId}"
+                            refreshNotes()
+                            refreshApproval()
                             result.text = summary(event.result)
                         }
                     }
@@ -185,6 +225,9 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             showTask(inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED)).id)
+        }
+        approvalDemo.setOnClickListener {
+            showTask(inquiry.submit(TaskRequest("Toggle the pickup time on the December 10 note", EDIT_DEMO)).id)
         }
         questionDemo.setOnClickListener {
             showTask(inquiry.submit(TaskRequest(QUESTION_DEMO_INSTRUCTION, SCRIPTED_QUESTION)).id)

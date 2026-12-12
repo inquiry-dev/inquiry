@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     val tools = HostTools()
+    val authorizations = Authorizations(recordDirectory)
     private val factories = modelClients.toMap()
     private val records = TaskRecords(recordDirectory)
     private val tasks = ConcurrentHashMap<String, RunningTask>()
@@ -42,7 +43,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     fun submit(request: TaskRequest): TaskHandle {
         val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
         val initial = TaskRecord(UUID.randomUUID().toString(), submitted)
-        val task = TaskHandle(initial, records)
+        val task = TaskHandle(initial, records, authorizations)
         val execution = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (task.saveInitial()) {

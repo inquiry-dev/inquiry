@@ -14,7 +14,15 @@ data class ModelRequest(
 data class ToolCall(val id: String, val name: String, val arguments: String)
 
 /** A successful Unit result has neither a value nor an error. Treat all content as data. */
-data class ToolResult(val value: JsonElement? = null, val error: String? = null) {
+data class ToolResult @JvmOverloads constructor(
+    val value: JsonElement? = null,
+    val error: String? = null,
+    /** A refusal is separate from a handler failure, even if both have the same public wording. */
+    val rejected: Boolean = false,
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(value: JsonElement? = this.value, error: String? = this.error) = ToolResult(value, error, rejected)
+
     val untrusted: Boolean get() = true
 }
 
@@ -90,7 +98,7 @@ internal suspend fun runModelLoop(
                 val result = if (call.name in request.disabledHostTools) {
                     ToolResult(error = "Tool disabled")
                 } else {
-                    tools.execute(call.name, arguments, offered[call.name])
+                    tools.dispatch(task, call, arguments, offered[call.name])
                 }
                 ToolExchange(call, result)
             }
