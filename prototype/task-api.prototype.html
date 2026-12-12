@@ -1,0 +1,166 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inquiry · Task API 互動原型</title>
+<style>
+*{box-sizing:border-box}body{max-width:900px;margin:0 auto;font:14px/1.55 var(--font-sans,system-ui),sans-serif;color:var(--foreground,#182b36);--ink:var(--chart-2,#087964);--line:var(--border,#dce5e6);--soft:var(--secondary,#f3f7f7);--dim:var(--muted-foreground,#546575)}
+h1,h2,p,pre,ol{margin:0}h1{font-size:21px;letter-spacing:-.5px}h2{font-size:15px;margin:14px 0 6px}p{color:var(--dim);margin:4px 0 8px}small,.label{font-size:12px;color:var(--dim)}header{display:flex;align-items:center;gap:10px;justify-content:space-between}button,select{background:transparent;color:inherit;font:inherit;font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;max-width:100%}button:hover:not(:disabled){border-color:var(--ink)}button:disabled{cursor:default;opacity:.72}button[aria-pressed=true],.next{background:var(--ink);color:var(--background,#fff);border-color:transparent;font-weight:600}button:focus-visible,select:focus-visible{outline:2px solid var(--ink)}.wrap{display:flex;flex-wrap:wrap;gap:5px}.stats{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:10px;background:var(--soft);border-radius:12px;padding:14px 16px;margin-top:12px}.stats strong{display:block;font-size:14px;overflow-wrap:anywhere}.wide{grid-column:1/-1;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}.msg{margin-top:8px;padding-left:10px;border-left:3px solid var(--ink);min-height:22px}summary{cursor:pointer;font-weight:600;padding:6px 0}details{margin-top:6px}ol{padding-left:24px;max-height:162px;overflow:auto;font-size:13px}#code{background:var(--code-background,var(--soft));padding:14px;border-radius:10px;font:12.5px/1.55 var(--font-mono,monospace);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}#steps button{font-size:12px}select{background:var(--card,#fff)}.bar{border-top:1px solid var(--line);margin:14px 0 8px;padding-top:10px}.bar h2{margin:0}#free button{padding:4px 8px}#free{margin:4px 0 8px}
+@media(max-width:490px){.stats{grid-template-columns:1fr 1fr;padding:12px;gap:7px}h1{font-size:18px}.bar{flex-wrap:wrap}.stats strong{font-size:13px}button{padding:5px 7px}}
+</style>
+<body><header><h1>從交辦到續跑</h1><small>Inquiry · Task API 互動原型</small></header>
+<p>Host App 退到背景、等待核准或行程中斷後，Developer 能否只靠 Task ID 接回正確的進度？試著操作下方情境，對照每一步的 API。</p>
+<div class="stats" id="state" aria-live="polite"></div>
+<div class="msg" id="msg" role="status"></div>
+<details id="journal"><summary id="count">事件與存檔</summary><ol id="log"></ol></details>
+<details><summary>自由操作 · 展開可試任意順序</summary><div class="wrap" id="free"></div></details>
+<header><h2>情境演練</h2><button id="reset">從頭開始</button></header>
+<div class="wrap" id="tabs"></div><p id="tip"></p><div class="wrap" id="steps"></div>
+<header class="bar"><h2>API 草稿</h2><select id="menu" aria-label="選擇 API 範例"></select></header>
+<pre id="code"></pre>
+<small>純記憶體模擬，重新整理即清空。Kotlin 與 C 為介面示意，沒有連接手機、模型或真實檔案。</small>
+<script>
+const TaskDemo=(()=>{
+const labels={submit:"交辦整理筆記",ask:"詢問範圍",answer:"回答「本週」",tool:"開始產生 PDF",pdf:"產生完成",finish:"結束並取結果",follow:"追問並分享",bg:"退到背景",share:"要求分享",back:"點通知返回",choose:"選擇雲端硬碟",grant:"允許這次 Task",approve:"核准這次分享",handoff:"提示後切換 App",deny:"拒絕這次分享",fake:"程式代為核准",outside:"改交範圍外 App",queue:"排入另一個 Task",drop:"取消排隊項目",kill:"模擬行程中斷",open:"重新開啟並接回",resume:"User 要求續跑",cancel:"取消目前 Task",check:"查證檔案存在",sensitive:"遇到敏感畫面",again:"仍在敏感畫面",leave:"離開後按繼續",read:"查詢 Trace",pickFile:"要求選檔",picked:"選好檔案",skip:"放棄選檔"}
+const series=[
+["整理筆記","先確認範圍，產生 PDF 並取得結果。追問沿用 Conversation 與 File ID，會有新的 Task 和 Trace。","submit ask answer tool pdf finish follow"],
+["背景分享","背景工作能繼續。需要畫面時等通知。選 App、允許操作與核准分享是三個步驟，交出後只能說結果未確認。","submit tool bg pdf share back choose grant approve handoff back finish"],
+["中斷續跑","PDF 產生途中行程消失。接回後先看紀錄，手動續跑時不重送工具，另行查證檔案。","submit tool queue kill open resume read check finish"],
+["拒絕與取消","試著超出允許範圍、讓程式代答，再由 User 拒絕。拒絕不會取消 Task，同一請求也不會再問。","submit tool pdf outside share choose grant fake deny share cancel"],
+["敏感畫面","選配 UI Operation 已取得系統權限。進入已授權的 App 後遇到登入，重啟仍等 User，按繼續只會重新檢查。","submit tool pdf share choose grant approve handoff sensitive kill open again leave back finish"],
+["選檔","先由 SDK 確認接手者和 Grant。取消選檔只取消這次操作，再次選取會取得 File ID。","submit pickFile choose grant handoff skip pickFile choose handoff picked finish"],
+["佇列","一個 Task 等待回答時仍佔用執行位置。可單獨取消排隊項目，也可取消目前 Task，讓下一個開始。","submit ask queue drop queue cancel"]
+]
+const initial=()=>({id:0,conv:0,next:1,phase:'尚未交辦',app:'前景',queue:[],step:0,call:0,file:false,grant:false,approval:false,rejected:false,delivery:'未交出',outcome:'—',interrupted:false,unknown:false,history:[],log:[],note:'選擇情境，依序按下方亮起的步驟。',sample:'交辦'})
+function reduce(old,a){
+ const s=JSON.parse(JSON.stringify(old))
+ const at=(...values)=>values.includes(s.phase)
+ const terminal=at('完成','已取消'),pending=s.id&&!terminal
+ const fail=msg=>({...old,note:msg||'這一步目前無法執行。請先確認 Task 狀態。',sample:a==='fake'?'授權':'觀察'})
+ function emit(line){s.log.push('T'+s.id+' · '+line);s.note=line}
+ function begin(id,follow=false){
+ const file=follow&&s.file
+ Object.assign(s,{id,conv:follow?s.conv:id,phase:'執行中',step:1,call:0,selecting:false,file,grant:false,approval:false,rejected:false,delivery:'未交出',outcome:'—',interrupted:false,unknown:false})
+ emit((follow?'追問已建立，重新檢查 File ID 和授權。':'已從佇列開始。')+' StepStarted → TextDelta「正在整理…」')
+ }
+ function end(result){
+ s.phase=result;s.approval=false;s.grant=false
+ emit('Finished · '+result+' · '+s.delivery+(s.unknown?' · 工具結果未知':''))
+ s.history.push('T'+s.id+' '+result+'（'+s.delivery+'）')
+ if(s.queue.length)begin(s.queue.shift())
+ }
+ const busy='執行中',pick='等待選擇 App',auth='等待 Target App Grant',confirm='等待分享核准',take='等待切換提示',safety='等待 User 親自操作',making='產生 PDF 中',fg='等待回到前景',question='等待回答'
+ if(s.app==='行程中斷'&&a!=='open')return fail('請先重新開啟 Host App，依 ID 接回紀錄。')
+ s.sample='觀察'
+ switch(a){
+ case 'submit':case 'follow':
+ if(s.app!=='前景'||pending||a==='follow'&&!terminal)return fail('交辦須在前景。執行中可另排一個 Task，追問須等原 Task 結束。')
+ begin(s.next++,a==='follow');s.sample=a==='follow'?'追問':'交辦';break
+ case 'queue':if(!pending||s.app!=='前景')return fail()
+ s.queue.push(s.next++);emit('已排入 T'+s.queue.at(-1)+'，等目前的 Task 讓出位置。');s.sample='佇列';break
+ case 'drop':if(!s.queue.length)return fail()
+ {const n=s.queue.shift();s.history.push('T'+n+' 已取消');emit('已取消排隊的 T'+n+'，目前的 Task 不受影響。')}s.sample='佇列';break
+ case 'ask':if(!at(busy))return fail()
+ s.phase=question;emit('Waiting.Question · 要整理哪一段時間的筆記？');s.sample='回覆';break
+ case 'answer':if(!at(question)||s.app!=='前景')return fail('需要前景與仍有效的問題。')
+ s.phase=busy;s.step++;emit('UserAnswer · 本週。原始指令與 User 回答分別保留來源。');s.sample='回覆';break
+ case 'tool':if(!at(busy)||s.file||s.unknown)return fail('工具尚未可用、已有檔案或仍待查證。')
+ s.call++;s.phase=making;emit('ToolStarted · makePdf · 呼叫 '+s.call+'。已記下開始狀態。');break
+ case 'pdf':if(!at(making))return fail('沒有尚在執行的 makePdf，不能補交舊結果。')
+ s.file=true;s.phase=busy;s.step++;emit('ToolResult · F'+s.conv+'。Host Tool 回傳值標為外部資料。');break
+ case 'bg':if(!pending||s.app!=='前景')return fail()
+ s.app='背景';emit('畫面停止訂閱，Task 保持原狀。');s.sample='接回';break
+ case 'back':if(at('等待選檔結果'))return fail('請直接選好或放棄檔案。');if(s.app!=='背景'&&s.app!=='Target App')return fail()
+ s.app='前景';if(at(fg))s.phase=pick;emit('接回最新狀態 · '+s.phase+'。未重新交辦，也未授權。');s.sample='接回';break
+ case 'pickFile':
+ if(!at(busy)||s.file||s.unknown)return fail('此範例只在沒有 PDF 時接受選檔。')
+ s.selecting=true;s.phase=s.app==='前景'?pick:fg;s.sample='選檔'
+ emit(at(fg)?'等待回前景選檔。':'open_document · 等 User 在 SDK 選擇接手 App。');break
+ case 'picked':case 'skip':
+ if(!at('等待選檔結果')||s.app!=='Target App')return fail()
+ s.app='前景';s.selecting=false;s.file=a==='picked';s.phase=busy;s.step++;s.sample='選檔'
+ emit(s.file?'completed · 收到 F'+s.conv+'，僅表示取得檔案。':'cancelled · 已放棄選檔，Task 繼續。');break
+ case 'share':if(!at(busy)||!s.file||s.delivery!=='未交出')return fail('請先取得有效 File ID，且本次分享尚未交出。')
+ s.sample='授權'
+ if(s.rejected){emit('Rejection · 相同請求直接回報已拒絕，不再提示。');break}
+ s.phase=s.app==='前景'?pick:fg;emit(at(fg)?'Waiting.Foreground · 發通知，通知不能核准。':'Waiting.AppChoice · 有兩個符合範圍的候選。');break
+ case 'outside':if(!at(busy)||!s.file)return fail()
+ emit('範圍外 · Harness 已拒絕。需擴大 allowedApps 時須另開 Task。');s.sample='交辦';break
+ case 'choose':if(!at(pick)||s.app!=='前景')return fail()
+ s.phase=!s.grant?auth:s.selecting?take:confirm;emit(!s.grant?'SDK · User 選擇雲端硬碟，仍須取得 Grant。':'已有本 Task 的 Grant。'+s.phase);s.sample='授權';break
+ case 'grant':if(!at(auth)||s.app!=='前景')return fail()
+ s.grant=true;s.phase=s.selecting?take:confirm;emit(s.selecting?'單純選檔免資料傳遞核准，仍提示畫面切換。':'Grant 已取得。SDK 顯示接收者與 PDF，等待單次 Approval。');s.sample='授權';break
+ case 'fake':return fail('沒有可代答 Target App 的公開 API。狀態維持不變。')
+ case 'approve':case 'deny':
+ if(!at(confirm)||s.app!=='前景'||!s.grant)return fail('目前沒有可由 User 回應的分享核准。')
+ s.sample='授權'
+ if(a==='deny'){s.rejected=true;s.phase=busy;emit('Rejection · 未分享，Task 繼續。');break}
+ s.approval=true;s.phase=take;emit('Once · 僅本次分享。SDK 顯示可取消的切換提示。');break
+ case 'handoff':if(at(take)&&s.selecting&&s.grant&&s.app==='前景'){s.phase='等待選檔結果';s.app='Target App';s.sample='選檔';emit('Waiting.FileSelection · 等待不計入工具的 60 秒上限。');break}if(!at(take)||s.app!=='前景'||!s.approval)return fail('需在前景完成授權與切換提示。')
+ s.approval=false;s.delivery='已交出，結果未確認';s.app='Target App';s.phase=busy;s.step++;emit('share_file → unconfirmed。不能宣稱已分享成功。');s.sample='結果';break
+ case 'sensitive':if(s.app!=='Target App'||!s.grant||!at(busy))return fail('此情境須先切換到已授權的雲端硬碟。')
+ s.phase=safety;s.approval=false;emit('Waiting.SensitiveScreen · 雲端硬碟 · 身分驗證。停止觀察與操作。');s.sample='敏感畫面';break
+ case 'again':case 'leave':if(!at(safety)||s.app==='背景')return fail()
+ if(a==='leave'){s.phase=busy;s.step++}
+ emit(a==='leave'?'User 按繼續，重新檢查 App、Grant 與畫面通過。舊動作不重送。':'User 按繼續，重新檢查仍屬敏感畫面，維持等待。');s.sample='敏感畫面';break
+ case 'kill':if(!pending||at('等待續跑'))return fail()
+ s.app='行程中斷';s.note='行程已停止。畫面僅顯示上次存檔，尚不知道進行中的工具結果。';s.sample='接回';break
+ case 'open':if(s.app!=='行程中斷')return fail()
+ s.app='前景';s.sample='接回'
+ if(at(safety)){emit('接回 SensitiveScreen 等待，保持停止觀察。');break}
+ s.prior=s.phase;s.phase='等待續跑';s.approval=false;emit('已依 Task ID 讀回存檔。等待 User 主動續跑。');break
+ case 'resume':if(!at('等待續跑')||s.app!=='前景')return fail('接回不等於續跑。敏感畫面須由 User 點繼續。')
+ s.sample='接回';s.phase=s.prior
+ if(s.prior===making){s.phase=busy;s.unknown=true;s.interrupted=true;s.outcome='Interrupted / Unknown';emit('makePdf 中斷，結果未知。沒有重跑，須另行查證。')}
+ else {if(at('等待選檔結果')){s.selecting=false;s.phase=busy;emit('選檔結果未知，沒有重送。');break}if(at(take)&&!s.selecting)s.phase=confirm;if(at(fg))s.phase=pick;emit('重新檢查設定與授權後插隊續跑。當前狀態 · '+s.phase)}
+ break
+ case 'check':if(!s.unknown||!at(busy))return fail()
+ s.file=true;s.unknown=false;s.step++;emit('另外查證找到 F'+s.conv+'。原呼叫結果仍標示 Unknown。');s.sample='追蹤';break
+ case 'read':if(!s.id)return fail()
+ s.sample='追蹤';s.note='Trace R'+s.id+' · '+(s.interrupted?'makePdf → Interrupted，結果 Unknown。':'依步驟與呼叫 ID 對照。')+' 查詢不改變 Task。';break
+ case 'finish':if(!at(busy))return fail('請先處理目前等待或未完成的工具。')
+ end('完成');s.sample='結果';break
+ case 'cancel':if(!pending)return fail()
+ end('已取消');s.sample='佇列';break
+ default:return fail()
+ }
+ return s
+}
+return {labels,series,initial,reduce}
+})()
+</script><script>
+const examples={"交辦":"// 只在交辦時呼叫。畫面重建時改用 get(id)。\nval task = inquiry.tasks.submit(\n    TaskRequest(\n        instruction = \"整理筆記，產生 PDF 後分享\",\n        modelClientId = \"cloud\",\n        allowedApps = setOf(\"demo.drive\", \"demo.mail\"),\n        integrations = setOf(\"share_file\", \"open_document\"),\n        disabledHostTools = setOf(\"deleteNote\")\n    )\n)\nval id = task.id  // 可保存的 Task ID","初始化":"// Application.onCreate，每次啟動登記\nval inquiry = Inquiry.install(this) {\n    modelClient(\"cloud\") { createCloudClient() }\n    modelClient(\"fast\") { createFastClient() }\n    register(makePdfTool)  // 工具註冊時可覆寫 60 秒上限\n}\n// 由可見的 Activity 接上 SDK 的互動畫面\ninquiry.attach(activity)\n// Task 使用指定 id。沒有隱含預設，也不中途換模型。","設定與來源":"val request = TaskRequest(\n    instruction = \"摘要這份文件\",\n    externalData = listOf(DocumentText(text)),\n    modelClientId = \"fast\",\n    limits = TaskLimits(\n        maxSteps = 50, maxTokens = null,\n        totalTimeout = null, networkWait = 10.minutes,\n        approvalWait = null, sensitiveScreenWait = null\n    ),\n    integrations = setOf(\"open_document\", \"share_file\"),\n    allowedApps = setOf(\"demo.drive\", \"demo.mail\"),\n    targetApps = mapOf(\"share_file\" to \"demo.drive\")\n)\n// 未指定 allowedApps 時走一般授權。指定接手者仍須檢查。\n// SDK 標記指令、回答與外部資料的來源，工具內容不能授權。","觀察":"// state 提供最新狀態。events 是即時增量。\n// 各自收集，取消訂閱不會取消 Task。\nlaunch { task.state.collect { render(it) } }\nlaunch {\n    task.events.collect { e ->\n        when (e) {\n            is StepStarted -> showStep(e.stepId)\n            is TextDelta -> append(e.text)\n            is ToolStarted -> showTool(e.callId, e.name, e.args)\n            is ToolResult -> showResult(e.callId, e.result)\n            is UiOperationProgress -> showProgress(e.status)\n            is Waiting -> showWait(e.reason)\n            is Finished -> showOutcome(e.outcome)\n        }\n    }\n}","接回":"// 進入畫面或行程重啟後，可先列出未結束的 Task\nval pending = inquiry.tasks.unfinished()\nval task = inquiry.tasks.get(id)\nval record = task.record()   // 可讀取完整舊紀錄\n// 首次送出快照，再接續該版本之後的增量，避免漏接與重複\nlaunch { task.observe().collect { render(it) } }\n\n// 另一個按鈕事件，僅限 User 要求續跑\ntask.resume()  // 重新檢查 Model Client、工具與授權\n// 不能安全續跑時保留紀錄與原因，不靠 Trace 恢復。","結果":"// 等待終態，不佔用 UI 執行緒\nwhen (val r = task.awaitResult()) {\n    is Completed -> show(r.text, r.unconfirmedActions)\n    is LimitReached -> offerFollowUp(r.reason)\n    is Cancelled -> showCancelled()\n    is Failed -> showError(r.reason)\n}\n// Task 完成仍可能有 unconfirmed。結果未知的工具不重跑。","追問":"val next = inquiry.tasks.followUp(\n    after = task.id,\n    request = TaskRequest(\n        instruction = \"把剛才的 PDF 分享出去\",\n        modelClientId = \"fast\",\n        allowedApps = setOf(\"demo.drive\", \"demo.mail\"),\n        integrations = setOf(\"share_file\")\n    )\n)\n// 新 Task、新 Trace、同 Conversation。File ID 使用前重查。\n// 不沿用只限前一個 Task 的 Grant 或 Approval。","回覆":"// 依最新等待狀態顯示按鈕。回覆綁定當下的請求。\nwhen (val w = task.state.value.waiting) {\n    is Question -> ask(w) { text -> task.answer(w.id, text) }\n    is HostToolApproval -> showHostDialog(w) { choice ->\n        task.respond(w.id, choice) // 只接受 Host Tool 核准\n    }\n    else -> Unit   // Target App 的請求由 SDK 呈現\n}\n// 已過期、已使用或不相符的回覆無效。","授權":"// 觀察原因，不能由程式代答 Target App 的請求\nwhen (val w = task.state.value.waiting) {\n    is AppChoice, is TargetAppGrant, is TransferApproval ->\n        showStatus(\"等待 User 在 SDK 畫面決定\")\n    is Foreground, is EnableUiOperation, is FileSelection ->\n        showStatus(w.description)\n    else -> Unit\n}\nval saved = inquiry.authorizations.list()\n// User 選擇撤銷後，下一個動作重查\ninquiry.authorizations.revoke(selected.id)\n// Host Tool 可自訂 Approval，逾時視為拒絕。","敏感畫面":"// SDK 停止觀察。能看到的只有狀態、判定類別、對應 App。\nval w = task.state.value.waiting\nif (w is SensitiveScreen) showStatus(w.category, w.app)\n// User 在 SDK 疊加層或回 Host App 點「繼續」後，\n// 重查範圍、Grant 和畫面。舊動作與核准失效。\n// 沒有公開的繞過或代答方法。User 也可以取消 Task。","佇列":"val queued = inquiry.tasks.queue() // 依執行順序\n// User 點選某個排隊項目取消\ninquiry.tasks.get(selectedId).cancel()\n// 或另外取消目前 Task\ntask.cancel()\n// 同時只執行一個。仍佔用前景服務的等待不讓位。\n// 已存檔並停止服務的 Task 讓位，手動續跑時排最前。","能力查詢":"val c = inquiry.capabilities(modelClientId = \"cloud\")\nshowStatus(c.uiOperation)\nshowStatus(c.screenshot.status, c.screenshot.reason)\n// NotInstalled · Unsupported · Initializing · Ready · Unavailable\n// 截圖含初始化、重試共 8 秒。逾時丟圖，Task 可繼續。\n// 只有通過檢查的非敏感畫面才能回傳。","追蹤":"val trace = inquiry.traces.get(task.id)\nval history = task.record()\nval call = history.toolCalls.lastOrNull()\nif (call != null) {\n    val span = trace?.find(call.stepId, call.callId)\n    show(call.result, span?.status)  // Unknown / Interrupted\n}\ninquiry.traces.observe(task.id).collect { showSpan(it) }\n// Trace 可停存或缺漏。Task 的結果與續跑依存檔判斷。","選檔":"// 選檔結果與 Task 終態分開處理\nwhen (val r = event.result) {\n    is FileSelected -> show(r.fileId) // 同 Conversation 使用\n    is SelectionCancelled -> showStatus(\"已取消選取\")\n    is Unconfirmed -> showStatus(\"已交出，結果未確認\")\n    else -> Unit\n}\n// 等待選擇 App、選檔、授權、回前景不消耗工具逾時。\n// Task 總逾時和取消仍有效。","C / C++":"// 選配 inquiry-native，Kotlin 先完成初始化與畫面掛接\n#include <inquiry/inquiry.h>\n\ninquiry_task_id id;\ninquiry_task_submit(sdk, request_json, &id);\ninquiry_subscription *sub =\n    inquiry_task_observe(sdk, id, on_update, user_data);\n// on_update 先收快照，接著收事件與終態。回呼資料用完即失效。\n// 停止觀察可保留 id，重啟後以相同 id 重新訂閱。\ninquiry_unsubscribe(sub);\n// 只有 User 或程式明確要求取消時才呼叫\ninquiry_task_cancel(sdk, id);\n// 沿用 Kotlin 的授權畫面。無 C 版 Model Client 或 Trace API。"}
+const $=id=>document.getElementById(id)
+const {labels,series,initial,reduce}=TaskDemo
+let state=initial(),tab=0,step=0
+function btn(label,click){const b=document.createElement('button');b.textContent=label;b.onclick=click;return b}
+function reset(i){tab=i;state=initial();step=0;draw()}
+function act(a,guided){
+ state=reduce(state,a)
+ if(guided)step++
+ else step=-1
+ draw()
+}
+function draw(){
+ const s=state, id=s.id?'T'+s.id:'—'
+ const fields=[
+ ['Task · '+id,s.phase],['Host App',s.app],['排隊中',s.queue.map(n=>'T'+n).join(' → ')||'無'],
+ ['Conversation / Trace',s.id?'C'+s.conv+' / R'+s.id:'—'],['步驟 / PDF 呼叫',s.id?s.step+' / '+(s.call||'—'):'—'],['File ID',s.file?'F'+s.conv:s.unknown?'待查證':'—'],
+ ['分享',s.delivery],['Target App Grant',s.grant?'限本次 Task':'無'],['Approval',s.approval?'單次有效':s.rejected?'已拒絕':'無']]
+ if(s.interrupted)fields.push(['中斷的工具 / 結果',s.outcome])
+ if(s.history.length)fields.push(['已結束',s.history.join(' · ')])
+ $('state').replaceChildren(...fields.map(([label,value],i)=>{
+ const node=document.createElement('div'),tag=document.createElement('small'),v=document.createElement('strong')
+ if(i>8)node.className='wide';tag.textContent=label;v.textContent=value;node.append(tag,v);return node}))
+ $('msg').textContent=s.note
+ $('count').textContent='查看事件與存檔（'+s.log.length+'）'
+ $('log').replaceChildren(...s.log.map(text=>{const line=document.createElement('li');line.textContent=text;return line}))
+ $('log').scrollTop=$('log').scrollHeight
+ const [name,desc,sequence]=series[tab],actions=sequence.split(' ')
+ $('tabs').replaceChildren(...series.map(([title],i)=>{const b=btn(title,()=>reset(i));b.setAttribute('aria-pressed',i===tab);return b}))
+ $('tip').textContent=step<0?'自由操作中。按任一情境或「從頭開始」重新演練。':desc+(step===actions.length?'　✓ 演練完成':'')
+ $('steps').replaceChildren(...actions.map((a,i)=>{const b=btn((step>i?'✓ ':i+1+' ')+labels[a],()=>act(a,true));b.disabled=i!==step;if(!b.disabled)b.className='next';return b}))
+ $('menu').value=s.sample;$('code').textContent=examples[s.sample]
+}
+$('reset').onclick=()=>reset(tab)
+for(const [a,title] of Object.entries(labels))$('free').append(btn(title,()=>act(a,false)))
+for(const key of Object.keys(examples))$('menu').add(new Option(key,key))
+$('menu').onchange=()=>{$('code').textContent=examples[$('menu').value]}
+draw()
+</script></body></html>
