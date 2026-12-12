@@ -37,6 +37,40 @@ class TaskQueueTest {
     private fun Inquiry.submit(name: String) = submit(TaskRequest(name, "local"))
 
     @Test(timeout = 5000)
+    fun cancellationDuringAHostToolPreventsTheNextModelStep() = runBlocking {
+        val waiting = CompletableDeferred<Unit>()
+        val client = ToolModelClient { request, emit ->
+            calls.add(request.instruction)
+            if (request.instruction == "tool" && request.history.isEmpty()) {
+                emit(ModelOutput.Call(ToolCall("one", "wait", "{}")))
+            }
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("local" to { client }))
+        inquiry.tools.register("wait", "Wait for a reply", "{}") {
+            // A handler may finish its current operation even when the Task has been cancelled.
+            withContext(NonCancellable) {
+                waiting.complete(Unit)
+                release.await()
+            }
+            null
+        }
+        val task = inquiry.submit("tool")
+        waiting.await()
+        val next = inquiry.submit("next")
+        try {
+            assertTrue(inquiry.cancel(task.id))
+            assertEquals(listOf(next.id), inquiry.queue().map { it.id })
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals(TaskResult.Cancelled, task.awaitResult())
+        assertTrue(next.awaitResult() is TaskResult.Completed)
+        assertEquals(listOf("tool", "next"), calls)
+        assertEquals(listOf("one"), inquiry.record(task.id)?.steps?.single()?.toolCallIds)
+    }
+
+    @Test(timeout = 5000)
     fun savedTasksCanBeCancelledWithoutRestartingThem() = runBlocking {
         val store = directory.newFolder()
         val copy = directory.newFolder()
