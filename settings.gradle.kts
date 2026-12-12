@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Inquiry"
 include(":inquiry-core", ":host-app")
+include(":inquiry-bom", ":inquiry-gradle-plugin")

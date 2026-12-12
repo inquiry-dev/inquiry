@@ -15,6 +15,8 @@ On Windows use `gradlew.bat`. To redirect build output, set `INQUIRY_BUILD_DIR` 
 
 Run `./gradlew :host-app:installCoreDebug` with a connected Android 8.0 (API 26) or newer device. Open **Inquiry**, enter an instruction and tap **Run task**.
 
+See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
+
 ## Follow a Task
 
 The Host App registers its factory in `HostApplication.onCreate`. Call `Inquiry.submit(TaskRequest(instruction, modelClientId))` to get a handle. Keep the handle to observe the Task or suspend with `awaitResult()`. The demo runs in memory.
