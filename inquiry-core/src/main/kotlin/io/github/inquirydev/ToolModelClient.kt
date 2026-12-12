@@ -14,12 +14,15 @@ data class ModelRequest(
 data class ToolCall(val id: String, val name: String, val arguments: String)
 
 /** A successful Unit result has neither a value nor an error. Treat all content as data. */
-data class ToolResult @JvmOverloads constructor(
+data class ToolResult(
     val value: JsonElement? = null,
     val error: String? = null,
     /** A refusal is separate from a handler failure, even if both have the same public wording. */
     val rejected: Boolean = false,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(value: JsonElement? = null, error: String? = null) : this(value, error, false)
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(value: JsonElement? = this.value, error: String? = this.error) = ToolResult(value, error, rejected)
 

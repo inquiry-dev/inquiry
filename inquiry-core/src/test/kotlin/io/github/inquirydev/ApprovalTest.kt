@@ -16,6 +16,7 @@ import org.junit.rules.TemporaryFolder
 
 class ApprovalTest {
     @get:Rule val directory = TemporaryFolder()
+    @get:Rule val interrupted = TemporaryFolder()
 
     private val request = TaskRequest("Update notes", "local")
     private val edit = ToolCall("change", "edit", """{"note":"Draft"}""")
@@ -208,5 +209,32 @@ class ApprovalTest {
         assertEquals("Publish a draft", fresh.pending().message)
         assertTrue(inquiry.cancel(fresh.id))
         assertEquals(0, writes.get())
+    }
+
+    @Test(timeout = 10000)
+    fun cancellingAnApprovalReleasesTheQueueAndClearsInterruptedWaits() = runBlocking {
+        val owner = inquiry(edit)
+        owner.tools.register("edit", "Edit note", "{}", Approval.Required) {
+            JsonPrimitive(writes.incrementAndGet())
+        }
+        val first = owner.submit(request)
+        val pending = first.pending()
+        val next = owner.submit(request)
+        assertEquals(listOf(next.id), owner.queue().map { it.id })
+        val copy = interrupted.root
+        directory.root.copyRecursively(copy)
+        val reopened = Inquiry(mapOf("local" to { error("Must remain passive") }), copy)
+        assertEquals(pending, reopened.record(first.id)?.pendingApproval)
+        assertTrue(owner.cancel(first.id))
+        assertEquals(AnswerResult.NoLongerPending, first.respond(pending.id, ApprovalDecision.Allow()))
+        assertEquals(TaskResult.Cancelled, first.awaitResult())
+        assertNull(owner.record(first.id)?.pendingApproval)
+        val promoted = next.pending()
+        assertNotEquals(promoted.id, pending.id)
+        assertEquals(AnswerResult.Applied, next.respond(promoted.id, ApprovalDecision.Allow()))
+        assertTrue(next.awaitResult() is TaskResult.Completed)
+        assertEquals(1, writes.get())
+        assertTrue(reopened.cancel(first.id))
+        assertNull(reopened.record(first.id)?.pendingApproval)
     }
 }

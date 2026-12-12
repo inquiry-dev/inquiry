@@ -12,10 +12,24 @@ import kotlinx.serialization.json.Json
 
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
+    val authorizations = Authorizations(directory)
+
     class WriteFailure(cause: IOException) : IOException(cause)
 
     private val memory = ConcurrentHashMap<String, TaskRecord>()
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun unfinished(): List<TaskRecord> {
+        val saved = if (directory == null) {
+            memory.values.filter { it.result == null }
+        } else withContext(Dispatchers.IO) {
+            directory.listFiles().orEmpty().mapNotNull { file ->
+                if (file.extension != "json") return@mapNotNull null
+                read(file.nameWithoutExtension)?.takeIf { it.result == null }
+            }
+        }
+        return saved.sortedBy { it.queueOrder }
+    }
 
     suspend fun read(id: String): TaskRecord? {
         if (directory == null) return memory[id]

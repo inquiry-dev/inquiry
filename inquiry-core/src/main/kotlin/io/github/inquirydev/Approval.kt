@@ -5,22 +5,24 @@ import kotlinx.serialization.json.JsonObject
 
 enum class ApprovalScope { Once, Task, Always }
 
-class Approval private constructor(
-    internal val maximum: ApprovalScope,
-    internal val message: ((JsonObject) -> String)?,
+class ApprovalPolicy internal constructor(
+    internal val mode: Approval,
+    internal val maximum: ApprovalScope = ApprovalScope.Once,
+    internal val message: ((JsonObject) -> String)? = null,
     internal val fixed: String? = null,
-) {
-    companion object {
-        @JvmField val None = Approval(ApprovalScope.Once, null)
-        @JvmField val Required = Approval(ApprovalScope.Once, null)
+)
 
-        fun Required(message: String, maximum: ApprovalScope = ApprovalScope.Once): Approval {
+enum class Approval {
+    None, Required;
+
+    companion object {
+        fun Required(message: String, maximum: ApprovalScope = ApprovalScope.Once): ApprovalPolicy {
             require(message.isNotBlank())
-            return Approval(maximum, null, message)
+            return ApprovalPolicy(Required, maximum, fixed = message)
         }
 
         fun Required(maximum: ApprovalScope = ApprovalScope.Once, message: (JsonObject) -> String) =
-            Approval(maximum, message)
+            ApprovalPolicy(Required, maximum, message)
     }
 }
 

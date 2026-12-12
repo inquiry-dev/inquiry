@@ -22,7 +22,7 @@ class HostTools {
 
     internal class Entry(
         val definition: ToolDefinition,
-        val approval: Approval,
+        val approval: ApprovalPolicy,
         val handler: suspend (JsonObject) -> JsonElement?,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
@@ -43,11 +43,28 @@ class HostTools {
         noinline handler: suspend (A) -> R,
     ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler)
 
+    inline fun <reified A : Any, reified R> register(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
+        noinline handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler)
+
     @PublishedApi
     internal fun <A, R> registerTyped(
         name: String,
         description: String,
         approval: Approval,
+        arguments: KSerializer<A>,
+        result: KSerializer<R>,
+        handler: suspend (A) -> R,
+    ) = registerTyped(name, description, ApprovalPolicy(approval), arguments, result, handler)
+
+    @PublishedApi
+    internal fun <A, R> registerTyped(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
         arguments: KSerializer<A>,
         result: KSerializer<R>,
         handler: suspend (A) -> R,
@@ -67,12 +84,20 @@ class HostTools {
         }
     }
 
-    @Synchronized
     fun register(
         name: String,
         description: String,
         schema: String,
         approval: Approval = Approval.None,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = register(name, description, schema, ApprovalPolicy(approval), handler)
+
+    @Synchronized
+    fun register(
+        name: String,
+        description: String,
+        schema: String,
+        approval: ApprovalPolicy,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(name.isNotBlank() && name != askUserTool.name && name !in entries) {
@@ -98,7 +123,7 @@ class HostTools {
         val action = name to arguments
         if (action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
         val approval = entry.approval
-        if (approval !== Approval.None && !task.authorizations.allows(entry, task.id)) {
+        if (approval.mode == Approval.Required && !task.authorizations.allows(entry, task.id)) {
             val message = try {
                 approval.fixed ?: approval.message?.invoke(arguments) ?: entry.definition.description
             } catch (_: Exception) {

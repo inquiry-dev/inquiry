@@ -3,60 +3,40 @@ package io.github.inquirydev
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     val tools = HostTools()
-    val authorizations = Authorizations(recordDirectory)
+    val authorizations get() = queue.records.authorizations
     private val factories = modelClients.toMap()
-    private val records = TaskRecords(recordDirectory)
-    private val tasks = ConcurrentHashMap<String, RunningTask>()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    private class RunningTask(val handle: TaskHandle, val execution: Job)
+    private val queue = TaskQueue.open(recordDirectory)
+    private val tasks = ConcurrentHashMap<String, TaskHandle>()
 
     init {
         require(factories.isNotEmpty()) { "Register at least one Model Client" }
     }
 
     /** Reattach to a live Task or open its last saved state without starting work. */
-    suspend fun get(id: String): TaskHandle? = tasks[id]?.handle ?: record(id)?.let { TaskHandle(it) }
+    suspend fun get(id: String): TaskHandle? = tasks[id] ?: record(id)?.let { TaskHandle(it) }
 
-    suspend fun record(id: String): TaskRecord? = records.read(id)
+    suspend fun record(id: String): TaskRecord? = queue.record(id)
 
-    /** Cancel a live Task once. The terminal result is saved before stopping execution. */
-    suspend fun cancel(id: String): Boolean {
-        val running = tasks[id] ?: return false
-        if (!running.handle.finish(TaskResult.Cancelled)) return false
-        running.execution.cancel()
-        tasks.remove(id, running)
-        return true
-    }
+    /** Saved Tasks still awaiting their turn, in submission order. */
+    suspend fun queue(): List<TaskRecord> = unfinished().filter { it.isQueued }
+
+    /** Includes interrupted records. Reading this list never schedules work. */
+    suspend fun unfinished(): List<TaskRecord> = queue.unfinished()
+
+    /** True if this call won cancellation. Use awaitResult() to wait for live work to stop. */
+    suspend fun cancel(id: String): Boolean = queue.cancel(id)
 
     fun submit(request: TaskRequest): TaskHandle {
         val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
         val initial = TaskRecord(UUID.randomUUID().toString(), submitted)
-        val task = TaskHandle(initial, records, authorizations)
-        val execution = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                if (task.saveInitial()) {
-                    task.finish(runTask(submitted, task))
-                    tasks.remove(task.id)
-                }
-            } catch (_: TaskRecords.WriteFailure) {
-                // Keep this terminal handle accessible even when its record could not be written.
-                task.recordFailed()
-            }
-        }
-        tasks[task.id] = RunningTask(task, execution)
-        execution.start()
+        val task = TaskHandle(initial, queue.records)
+        tasks[task.id] = task
+        queue.enqueue(task, { runTask(submitted, task) }) { tasks.remove(task.id) }
         return task
     }
 
