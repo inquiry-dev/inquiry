@@ -1,11 +1,19 @@
 package io.github.inquirydev
 
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+
+sealed interface FollowUpResult {
+    data class Started(val task: TaskHandle) : FollowUpResult
+    data class NotLatest(val latestTaskId: String) : FollowUpResult
+    data object Unfinished : FollowUpResult
+    data object Unavailable : FollowUpResult
+}
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     val tools = HostTools()
@@ -31,13 +39,27 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     /** True if this call won cancellation. Use awaitResult() to wait for live work to stop. */
     suspend fun cancel(id: String): Boolean = queue.cancel(id)
 
-    fun submit(request: TaskRequest): TaskHandle {
-        val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
-        val initial = TaskRecord(UUID.randomUUID().toString(), submitted)
+    /** Append only to the specified finished head. Never retarget a stale screen's instruction. */
+    suspend fun followUp(previousTaskId: String, request: TaskRequest): FollowUpResult {
+        val live = tasks[previousTaskId]
+        if (live != null && live.state.value.result == null) return FollowUpResult.Unfinished
+        val submitted = request.snapshot()
+        return try {
+            queue.append(previousTaskId, submitted, ::entry)
+        } catch (_: IOException) {
+            FollowUpResult.Unavailable
+        }
+    }
+
+    fun submit(request: TaskRequest): TaskHandle =
+        queue.enqueue(entry(TaskRecord(UUID.randomUUID().toString(), request.snapshot())))
+
+    private fun TaskRequest.snapshot() = copy(disabledHostTools = disabledHostTools.toSet())
+
+    private fun entry(initial: TaskRecord): TaskQueue.Entry {
         val task = TaskHandle(initial, queue.records)
         tasks[task.id] = task
-        queue.enqueue(task, { runTask(submitted, task) }) { tasks.remove(task.id) }
-        return task
+        return TaskQueue.Entry(queue, task, { runTask(initial.request, task) }) { tasks.remove(task.id) }
     }
 
     private suspend fun runTask(request: TaskRequest, task: TaskHandle): TaskResult {

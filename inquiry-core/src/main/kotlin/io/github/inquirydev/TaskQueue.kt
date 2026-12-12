@@ -37,7 +37,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         }
     }
 
-    private class Entry(
+    class Entry(
         val owner: TaskQueue,
         val task: TaskHandle,
         val run: suspend () -> TaskResult,
@@ -100,21 +100,36 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         }
     }
 
-    fun enqueue(task: TaskHandle, run: suspend () -> TaskResult, onSaved: () -> Unit) {
+    suspend fun append(id: String, request: TaskRequest, entry: (TaskRecord) -> Entry): FollowUpResult =
+        lock.withLock {
+            // Commit the successor and its FIFO position in the same record. The queue lock
+            // keeps cancellation and other submissions out until the live entry is installed.
+            val order = if (running == null) null else nextOrder()
+            records.append(id, request, order) { child ->
+                val next = entry(child)
+                if (order == null) launchExecution(next) else waiting[child.id] = next
+                next.task
+            }
+        }
+
+    fun enqueue(entry: Entry): TaskHandle {
         // Enter the FIFO before submit returns. Disk access and model code run off the caller.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             lock.withLock {
-                val entry = Entry(this@TaskQueue, task, run, onSaved)
                 if (running == null) start(entry) else waitForTurn(entry)
             }
         }
+        return entry.task
+    }
+
+    private suspend fun nextOrder(): Long {
+        val previous = lastOrder ?: records.unfinished().lastOrNull()?.queueOrder ?: 0L
+        return (previous + 1).also { lastOrder = it }
     }
 
     private suspend fun waitForTurn(entry: Entry) {
-        val previous = lastOrder ?: records.unfinished().lastOrNull()?.queueOrder ?: 0L
-        lastOrder = previous + 1
         try {
-            records.save(entry.task.initial.copy(queueOrder = lastOrder))
+            records.save(entry.task.initial.copy(queueOrder = nextOrder()))
             waiting[entry.task.id] = entry
         } catch (_: TaskRecords.WriteFailure) {
             scope.launch { entry.task.recordFailed() }
@@ -128,6 +143,10 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             scope.launch { entry.task.recordFailed() }
             return
         }
+        launchExecution(entry)
+    }
+
+    private fun launchExecution(entry: Entry) {
         // The Deferred arbitrates completion vs cancellation. Only its waiter can publish
         // the terminal result, after all model and tool code has unwound.
         val execution = scope.async(start = CoroutineStart.LAZY) { entry.run() }

@@ -22,6 +22,15 @@ class ToolFailure(val publicReason: String) : Exception(publicReason)
 class ToolRejection : Exception("User refused")
 
 class HostTools {
+    /** Register a screen observation. Only its latest successful value belongs in model context. */
+    fun registerScreen(
+        name: String,
+        description: String,
+        schema: String,
+        approval: Approval = Approval.None,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, schema, approval, true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
+
     @Synchronized
     fun remove(name: String): Boolean = entries.remove(name) != null
 
@@ -29,6 +38,7 @@ class HostTools {
         val definition: ToolDefinition,
         val approval: Approval,
         val timeoutMillis: Long,
+        val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
     )
 
@@ -101,13 +111,24 @@ class HostTools {
         approval: Approval = Approval.None,
         timeoutMillis: Long,
         handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, schema, approval, false, timeoutMillis, handler)
+
+    @Synchronized
+    private fun add(
+        name: String,
+        description: String,
+        schema: String,
+        approval: Approval,
+        screen: Boolean,
+        timeoutMillis: Long,
+        handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(timeoutMillis > 0)
         require(name.isNotBlank() && name != askUserTool.name && name !in entries) {
             "Invalid, reserved or duplicate Host Tool name"
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
-        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, handler)
+        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler)
     }
 
     @Synchronized
@@ -121,7 +142,7 @@ class HostTools {
         currentCoroutineContext().ensureActive()
         return try {
             withTimeoutOrNull(entry.timeoutMillis) {
-                ToolResult(entry.handler(arguments))
+                ToolResult(entry.handler(arguments), screen = entry.screen)
             } ?: ToolResult(error = "Tool timed out")
         } catch (cancelled: CancellationException) {
             throw cancelled

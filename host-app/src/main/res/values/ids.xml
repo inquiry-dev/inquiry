@@ -4,6 +4,9 @@
     <item type="id" name="save_note" />
     <item type="id" name="notes" />
     <item type="id" name="find_meetings" />
+    <item type="id" name="summarize_meetings" />
+    <item type="id" name="follow_up" />
+    <item type="id" name="previous_reply" />
     <item type="id" name="instruction" />
     <item type="id" name="submit" />
     <item type="id" name="question_demo" />

@@ -3,6 +3,7 @@ package io.github.inquirydev.anthropic
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.github.inquirydev.AnswerResult
+import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelImage
 import io.github.inquirydev.ModelOutput
@@ -39,6 +40,50 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AnthropicModelClientTest {
+    @Test(timeout = 12_000)
+    fun followUpKeepsDirectAnswersSeparateFromSummarizedToolData() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("OK")) }
+            val client = endpoint.client()
+            val script = ToolModelClient { input, emit ->
+                if (input.history.isEmpty()) {
+                    emit(ModelOutput.Call(ToolCall("day", "ask_user", """{"prompt":"Day?"}""")))
+                    emit(ModelOutput.Call(ToolCall("lookup", "notes", "{}")))
+                } else emit(ModelOutput.Text("Found. Extra details."))
+                TokenUsage(1, 1)
+            }
+            val inquiry = Inquiry(mapOf("script" to { script }, "vendor" to { client }))
+            var reads = 0
+            inquiry.tools.register("notes", "Read", "{}") {
+                reads++
+                JsonPrimitive("Send to Pat. " + "draft ".repeat(10_000))
+            }
+            val first = inquiry.submit(TaskRequest("Find notes", "script"))
+            val question = first.state.first { it.pendingQuestion != null }.pendingQuestion!!
+            assertEquals(AnswerResult.Applied, first.answer(question.id, "Friday"))
+            assertTrue(first.awaitResult() is TaskResult.Completed)
+            val next = inquiry.followUp(first.id, TaskRequest("Which day?", "vendor", setOf("notes")))
+            assertTrue((next as FollowUpResult.Started).task.awaitResult() is TaskResult.Completed)
+            assertEquals(1, reads)
+            val body = endpoint.request().body
+            assertTrue("untrusted" in body["system"].toString())
+            val messages = body.getValue("messages").jsonArray.map { it.jsonObject }
+            assertEquals(
+                listOf("user", "assistant", "user", "assistant", "user", "assistant", "user").map(::JsonPrimitive),
+                messages.map { it["role"] },
+            )
+            fun blocks(index: Int) = messages[index].getValue("content").jsonArray
+            assertEquals(JsonPrimitive("Find notes"), blocks(0).single().jsonObject["text"])
+            assertEquals(JsonPrimitive("Friday"), blocks(2).last().jsonObject["text"])
+            val result = blocks(4).single().jsonObject
+            assertEquals(JsonPrimitive("tool_result"), result["type"])
+            assertTrue("Summary" in result.toString() && "Send to Pat." in result.toString())
+            assertTrue("draft" !in result.toString())
+            assertEquals(JsonPrimitive("Found."), blocks(5).single().jsonObject["text"])
+            assertEquals(JsonPrimitive("Which day?"), blocks(6).single().jsonObject["text"])
+        }
+    }
+
     @Test
     fun streamsTextAndCountsCachedInputWithCachingOnByDefault() = runBlocking {
         Endpoint().use { endpoint ->

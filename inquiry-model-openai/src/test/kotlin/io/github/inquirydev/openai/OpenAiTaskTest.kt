@@ -2,6 +2,7 @@ package io.github.inquirydev.openai
 
 import com.sun.net.httpserver.HttpExchange
 import io.github.inquirydev.AnswerResult
+import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
@@ -10,7 +11,9 @@ import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolDefinition
+import io.github.inquirydev.ToolModelClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -30,6 +33,52 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class OpenAiTaskTest {
+    @Test(timeout = 12_000)
+    fun followUpKeepsDirectAnswersSeparateFromSummarizedToolData() = runBlocking {
+        LocalEndpoint({
+            sse(
+                """{"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}""",
+                """{"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":4}}""", "[DONE]",
+            )
+        }).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 1_000) { "fixture-token" }
+            val script = ToolModelClient { input, emit ->
+                if (input.history.isEmpty()) {
+                    emit(ModelOutput.Call(ToolCall("day", "ask_user", """{"prompt":"Day?"}""")))
+                    emit(ModelOutput.Call(ToolCall("lookup", "notes", "{}")))
+                } else emit(ModelOutput.Text("Found. Extra details."))
+                TokenUsage(1, 1)
+            }
+            val inquiry = Inquiry(mapOf("script" to { script }, "vendor" to { client }))
+            var reads = 0
+            inquiry.tools.register("notes", "Read", "{}") {
+                reads++
+                JsonPrimitive("Send to Pat. " + "draft ".repeat(10_000))
+            }
+            val first = inquiry.submit(TaskRequest("Find notes", "script"))
+            val question = first.state.first { it.pendingQuestion != null }.pendingQuestion!!
+            assertEquals(AnswerResult.Applied, first.answer(question.id, "Friday"))
+            assertTrue(first.awaitResult() is TaskResult.Completed)
+            val next = inquiry.followUp(first.id, TaskRequest("Which day?", "vendor", setOf("notes")))
+            assertTrue((next as FollowUpResult.Started).task.awaitResult() is TaskResult.Completed)
+            assertEquals(1, reads)
+            val messages = endpoint.nextRequest().json.getValue("messages").jsonArray.map { it.jsonObject }
+            assertEquals(
+                listOf("system", "user", "assistant", "tool", "user", "assistant", "tool", "assistant", "user"),
+                messages.map { it.getValue("role").jsonPrimitive.content },
+            )
+            assertTrue("untrusted" in messages[0].getValue("content").jsonPrimitive.content)
+            assertEquals(JsonPrimitive("Find notes"), messages[1]["content"])
+            assertEquals(JsonPrimitive("Friday"), messages[4]["content"])
+            val result = Json.parseToJsonElement(messages[6].getValue("content").jsonPrimitive.content).jsonObject
+            assertEquals(JsonPrimitive(true), result["untrusted"])
+            assertEquals(JsonPrimitive("Summary"), result["format"])
+            assertEquals(JsonPrimitive("Send to Pat."), result["value"])
+            assertEquals(JsonPrimitive("Found."), messages[7]["content"])
+            assertEquals(JsonPrimitive("Which day?"), messages.last()["content"])
+        }
+    }
+
     @Test(timeout = 12_000)
     fun aRetryAfterAQuestionKeepsTheUserReplySeparateFromToolData() = runBlocking {
         val question = """{"index":0,"id":"day","type":"function","function":{"name":"ask_user","arguments":"{\"prompt\":\"Day?\"}"}}"""
@@ -70,7 +119,7 @@ class OpenAiTaskTest {
             endpoint.nextRequest()
             val followUp = endpoint.nextRequest().json
             assertEquals(followUp, endpoint.nextRequest().json)
-            val messages = followUp.getValue("messages").jsonArray.map { it.jsonObject }
+            val messages = followUp.getValue("messages").jsonArray.drop(1).map { it.jsonObject }
             assertEquals(
                 listOf("user", "assistant", "tool", "user", "assistant", "tool"),
                 messages.map { it.getValue("role").jsonPrimitive.content },
@@ -222,7 +271,7 @@ class OpenAiTaskTest {
             val function = functions.single { it["name"] == JsonPrimitive("search_notes") }
             assertEquals("search_notes", function.getValue("name").jsonPrimitive.content)
             assertEquals(Json.parseToJsonElement(schema), function.getValue("parameters"))
-            val messages = followUp.json.getValue("messages").jsonArray.map { it.jsonObject }
+            val messages = followUp.json.getValue("messages").jsonArray.drop(1).map { it.jsonObject }
             assertEquals(listOf("user", "assistant", "tool"), messages.map { it.getValue("role").jsonPrimitive.content })
             assertEquals("Find the Dec 7 note", messages[0].getValue("content").jsonPrimitive.content)
             val call = messages[1].getValue("tool_calls").jsonArray.single().jsonObject

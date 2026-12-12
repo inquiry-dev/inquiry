@@ -1,6 +1,9 @@
 package io.github.inquirydev.openai
 
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.ToolExchange
+import io.github.inquirydev.ToolResult
+import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -18,6 +21,15 @@ internal fun ModelRequest.toChatBody(model: String, streaming: Boolean): String 
     put("stream", streaming)
     if (streaming) putJsonObject("stream_options") { put("include_usage", true) }
     putJsonArray("messages") {
+        addText("system", systemInstruction)
+        for (turn in conversation) {
+            addText("user", turn.instruction)
+            for (step in turn.steps) {
+                if (step.text.isNotEmpty()) addText("assistant", step.text)
+                step.exchanges.forEach { addExchange(it) }
+                step.remainingAnswers.forEach { addText("user", it.text) }
+            }
+        }
         addJsonObject {
             put("role", "user")
             if (images.isEmpty()) {
@@ -42,36 +54,7 @@ internal fun ModelRequest.toChatBody(model: String, streaming: Boolean): String 
                 }
             }
         }
-        for ((call, result, answer) in history) {
-            addJsonObject {
-                put("role", "assistant")
-                putJsonArray("tool_calls") {
-                    addJsonObject {
-                        put("id", call.id)
-                        put("type", "function")
-                        putJsonObject("function") {
-                            put("name", call.name)
-                            put("arguments", call.arguments)
-                        }
-                    }
-                }
-            }
-            addJsonObject {
-                put("role", "tool")
-                put("tool_call_id", call.id)
-                put("content", buildJsonObject {
-                    put("untrusted", result.untrusted)
-                    put("value", result.value ?: JsonNull)
-                    result.error?.let { put("error", JsonPrimitive(it)) }
-                }.toString())
-            }
-            if (answer != null) {
-                addJsonObject {
-                    put("role", "user")
-                    put("content", answer.text)
-                }
-            }
-        }
+        history.forEach { addExchange(it) }
     }
     if (tools.isNotEmpty()) {
         putJsonArray("tools") {
@@ -90,3 +73,41 @@ internal fun ModelRequest.toChatBody(model: String, streaming: Boolean): String 
         }
     }
 }.toString()
+
+private fun JsonArrayBuilder.addText(role: String, text: String) = addJsonObject {
+    put("role", role)
+    put("content", text)
+}
+
+private fun JsonArrayBuilder.addExchange(exchange: ToolExchange) {
+    val (call, result, answer) = exchange
+    addJsonObject {
+        put("role", "assistant")
+        putJsonArray("tool_calls") {
+            addJsonObject {
+                put("id", call.id)
+                put("type", "function")
+                putJsonObject("function") {
+                    put("name", call.name)
+                    put("arguments", call.arguments)
+                }
+            }
+        }
+    }
+    addJsonObject {
+        put("role", "tool")
+        put("tool_call_id", call.id)
+        put("content", buildJsonObject {
+            put("untrusted", result.untrusted)
+            if (result.format != ToolResult.Format.Full) put("format", result.format.name)
+            put("value", result.value ?: JsonNull)
+            result.error?.let { put("error", JsonPrimitive(it)) }
+        }.toString())
+    }
+    if (answer != null) {
+        addJsonObject {
+            put("role", "user")
+            put("content", answer.text)
+        }
+    }
+}

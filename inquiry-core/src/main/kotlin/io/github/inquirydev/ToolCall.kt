@@ -1,9 +1,11 @@
 package io.github.inquirydev
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 /** The ID must be nonblank and unique within the response. Arguments are a JSON object. */
+@Serializable
 data class ToolCall(val id: String, val name: String, val arguments: String) {
     /** Validate a complete argument object before releasing any call in the response. */
     fun parseArguments(): JsonObject {

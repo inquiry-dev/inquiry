@@ -37,7 +37,7 @@ class OpenAiModelClientTest {
             val body = endpoint.nextRequest().json
             assertEquals(JsonPrimitive(false), body["stream"])
             assertFalse(body.containsKey("stream_options"))
-            val input = body.getValue("messages").jsonArray.single().jsonObject.getValue("content").jsonArray
+            val input = body.getValue("messages").jsonArray.last().jsonObject.getValue("content").jsonArray
             assertEquals("Read this image", input[0].jsonObject.getValue("text").jsonPrimitive.content)
             assertEquals(
                 "data:image/png;base64,aW1hZ2U=",

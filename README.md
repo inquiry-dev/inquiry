@@ -21,7 +21,7 @@ See [Android Gradle integration](docs/android-gradle.md) to publish and consume 
 
 ## Search the demo notes
 
-The demo week runs from December 7 through December 13, 2026. Tap **Find this week's meeting notes** or enter that instruction and tap **Run task**. The offline script calls `search_notes` and displays each matching date and note. Other instructions still produce a two-part echo.
+The demo week runs from December 7 through December 13, 2026. Tap **Find this week's meeting notes** or enter that instruction and tap **Run task**. The offline script calls `search_notes` and displays each matching date and note. Tap **Summarize this week's meeting notes** to see the topics and ask about the last meeting. See the [worked example](docs/examples/meeting-follow-up.md) for the exact notes and replies.
 
 Use **Save note** to add a dated note containing “meeting”. Tap a saved note to edit it, save the change and search again. The sample keeps edits in memory until the app process ends.
 
@@ -94,6 +94,16 @@ From a coroutine, call `inquiry.queue()` for queued records in order, or `inquir
 
 Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A running Task receives coroutine cancellation and the next waits for it to stop. The call returns `true` when it wins cancellation. A repeated cancellation, an unknown ID or a Task that already finished returns `false`. Await the live handle's result to see `TaskResult.Cancelled` or the result that finished first. For an interrupted Task, read the updated record by ID. A cancelled record keeps the question in its step history and clears `pendingQuestion`.
 
+## Continue a Conversation
+
+Call `inquiry.followUp(previousTaskId, TaskRequest(question, modelClientId))` from a coroutine. Supply the exact Task displayed on the screen. A `FollowUpResult.Started` contains a new `task` with its own ID, request, steps and usage. Its `conversationId` matches the original Task. Use the new request to set the tool scope and model. The Harness carries history forward without copying prior Task settings or permissions.
+
+`NotLatest.latestTaskId` lets the screen show which Task came next. Review the latest result before asking another question. `Unfinished` means the selected Task has no saved terminal result. `Unavailable` means the record could not be found or the append could not be saved.
+
+Use a `ToolModelClient` for follow-ups. Keep `ModelRequest.systemInstruction`, the current `instruction`, earlier `conversation` turns and this Task's tool `history` separate when sending input to a model. Earlier steps contain model text and untrusted tool exchanges. An excerpt has the same source as the original. Historical calls are never dispatched again.
+
+Set `contextWindowTokens` to the model's window size. Near 80% of that window, the Harness extracts short summaries of earlier steps using reported usage or an estimate of four UTF-8 bytes per token. Long tool results can also be truncated. Check `ToolResult.format` before decoding a structured result. For a screen observation registered with `tools.registerScreen`, the request keeps the latest screen and marks older ones as omitted. These changes affect model input only.
+
 ## Keep records across launches
 
 Pass a dedicated app-private directory to `Inquiry` to keep records across launches. Omitting it keeps records in memory for the lifetime of the instance. The sample uses the following setup in its Application.
@@ -105,4 +115,4 @@ val inquiry = Inquiry(
 )
 ```
 
-The SDK writes the instruction, Model Client ID, disabled Host Tool names, step text, tool call IDs, questions, answers and terminal result to this directory as plain JSON. Tool arguments and results are available in live events. Keep credentials in the Model Client and out of Task content. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.
+The SDK writes the instruction, Model Client ID, disabled Host Tool names, Conversation links, step text, tool call IDs, questions, answers, completed tool exchanges and terminal result to this directory as plain JSON. Keep credentials and sensitive data out of instructions, tool arguments, results and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.

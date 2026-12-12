@@ -231,13 +231,59 @@ data class TaskStep(
     val toolCallIds: List<String> = emptyList(),
     val userQuestions: List<UserQuestion> = emptyList(),
     val userAnswers: List<UserAnswer> = emptyList(),
+    val exchanges: List<ToolExchange> = emptyList(),
+    val summarized: Boolean = false,
 ) {
+    /** Replies saved without a tool exchange, including those from a QuestionModelClient. */
+    val remainingAnswers: List<UserAnswer>
+        get() = userAnswers.filterNot { answer -> exchanges.any { it.userAnswer == answer } }
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        stepId: Int,
+        text: String,
+        toolCallIds: List<String> = emptyList(),
+        exchanges: List<ToolExchange> = emptyList(),
+        summarized: Boolean = false,
+    ) : this(stepId, text, toolCallIds, emptyList(), emptyList(), exchanges, summarized)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        stepId: Int = this.stepId,
+        text: String = this.text,
+        toolCallIds: List<String> = this.toolCallIds,
+        exchanges: List<ToolExchange> = this.exchanges,
+        summarized: Boolean = this.summarized,
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component5")
+    fun summarizedComponent(): Boolean = summarized
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        stepId: Int,
+        text: String,
+        toolCallIds: List<String> = emptyList(),
+        userQuestions: List<UserQuestion> = emptyList(),
+        userAnswers: List<UserAnswer> = emptyList(),
+    ) : this(stepId, text, toolCallIds, userQuestions, userAnswers, emptyList(), false)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        stepId: Int = this.stepId,
+        text: String = this.text,
+        toolCallIds: List<String> = this.toolCallIds,
+        userQuestions: List<UserQuestion> = this.userQuestions,
+        userAnswers: List<UserAnswer> = this.userAnswers,
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
+
     constructor(stepId: Int, text: String, toolCallIds: List<String> = emptyList()) :
         this(stepId, text, toolCallIds, emptyList(), emptyList())
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds) =
-        TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers)
+        TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
 }
 
 @Serializable
@@ -249,7 +295,57 @@ data class TaskRecord(
     val pendingQuestion: UserQuestion? = null,
     /** Relative order while queued. Gaps remain when earlier Tasks leave the queue. */
     val queueOrder: Long? = null,
+    val conversationId: String = id,
+    val previousTaskId: String? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        id: String,
+        request: TaskRequest,
+        steps: List<TaskStep> = emptyList(),
+        result: TaskResult? = null,
+        conversationId: String = id,
+        previousTaskId: String? = null,
+    ) : this(id, request, steps, result, null, null, conversationId, previousTaskId)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        conversationId: String = this.conversationId,
+        previousTaskId: String? = this.previousTaskId,
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component5")
+    fun conversationIdComponent(): String = conversationId
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component6")
+    fun previousTaskIdComponent(): String? = previousTaskId
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        id: String,
+        request: TaskRequest,
+        steps: List<TaskStep> = emptyList(),
+        result: TaskResult? = null,
+        pendingQuestion: UserQuestion? = null,
+        queueOrder: Long? = null,
+    ) : this(id, request, steps, result, pendingQuestion, queueOrder, id, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+        queueOrder: Long? = this.queueOrder,
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+
     val isQueued: Boolean get() = queueOrder != null
 
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
@@ -270,7 +366,7 @@ data class TaskRecord(
         request: TaskRequest = this.request,
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -279,7 +375,7 @@ data class TaskRecord(
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
         pendingQuestion: UserQuestion? = this.pendingQuestion,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
 }
 
 class TaskHandle internal constructor(
@@ -287,6 +383,24 @@ class TaskHandle internal constructor(
     private val records: TaskRecords? = null,
 ) {
     val id: String = initial.id
+    val conversationId: String = initial.conversationId
+    val previousTaskId: String? = initial.previousTaskId
+    val instruction: String = initial.request.instruction
+
+    internal suspend fun conversation(): List<ConversationTurn> {
+        val turns = mutableListOf<ConversationTurn>()
+        val seen = mutableSetOf(id)
+        var previous = initial.previousTaskId
+        while (previous != null) {
+            check(seen.add(previous))
+            val record = checkNotNull(records?.read(previous))
+            check(record.conversationId == conversationId && record.result != null)
+            turns += ConversationTurn(record.id, record.request.instruction, record.steps)
+            previous = record.previousTaskId
+        }
+        return turns.asReversed()
+    }
+
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
         initial.steps, initial.result,
@@ -296,6 +410,7 @@ class TaskHandle internal constructor(
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
+
     private val mutations = Mutex()
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
@@ -403,7 +518,7 @@ class TaskHandle internal constructor(
     }
 
     // Bind text deltas to the model loop's active step.
-    internal suspend fun publish(update: TaskEvent) = mutate {
+    internal suspend fun publish(update: TaskEvent, exchange: ToolExchange? = null) = mutate {
         execution.ensureActive()
         if (current.result != null) throw CancellationException("The Task has finished")
         val event = if (update is TaskEvent.TextDelta) update.copy(stepId = current.step) else update
@@ -411,7 +526,15 @@ class TaskHandle internal constructor(
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
             is TaskEvent.Tool -> updateStep(event.stepId) {
-                if (event.toolCallId in toolCallIds) this else copy(toolCallIds = toolCallIds + event.toolCallId)
+                when (event) {
+                    is TaskEvent.Tool.Call -> {
+                        copy(toolCallIds = toolCallIds + event.toolCallId)
+                    }
+                    is TaskEvent.Tool.Result -> {
+                        copy(exchanges = exchanges + checkNotNull(exchange))
+                    }
+                    else -> this
+                }
             }
             is TaskEvent.Finished -> error("Finish the Task through finish()")
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
