@@ -18,3 +18,4 @@ rootProject.name = "Inquiry"
 include(":inquiry-core", ":host-app")
 include(":inquiry-bom", ":inquiry-gradle-plugin")
 include(":inquiry-model-anthropic")
+include(":inquiry-model-openai")
