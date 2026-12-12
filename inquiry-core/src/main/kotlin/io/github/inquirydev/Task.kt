@@ -1,22 +1,55 @@
 package io.github.inquirydev
 
+import java.util.UUID
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class TaskRequest @JvmOverloads constructor(
+data class TaskRequest(
     val instruction: String,
     val modelClientId: String,
     val disabledHostTools: Set<String> = emptySet(),
-)
+    /** A positive timeout per question. Long.MAX_VALUE waits until answered or cancelled. */
+    val questionTimeoutMillis: Long = Long.MAX_VALUE,
+) {
+    // Preserve the original constructors and copy defaults for already compiled callers.
+    @JvmOverloads
+    constructor(instruction: String, modelClientId: String, disabledHostTools: Set<String> = emptySet()) :
+        this(instruction, modelClientId, disabledHostTools, Long.MAX_VALUE)
+
+    constructor(instruction: String, modelClientId: String, questionTimeoutMillis: Long) :
+        this(instruction, modelClientId, emptySet(), questionTimeoutMillis)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis)
+
+    init {
+        require(questionTimeoutMillis > 0) { "The question timeout must be positive" }
+    }
+}
 
 @Serializable
 data class TokenUsage(val inputTokens: Long, val outputTokens: Long)
@@ -26,6 +59,10 @@ sealed interface TaskResult {
     @Serializable
     @SerialName("limitReached")
     data object LimitReached : TaskResult
+
+    @Serializable
+    @SerialName("cancelled")
+    data object Cancelled : TaskResult
 
     @Serializable
     @SerialName("completed")
@@ -40,7 +77,7 @@ sealed interface TaskResult {
     @Serializable
     @SerialName("failed")
     data class Failed(val reason: Reason) : TaskResult {
-        enum class Reason { ModelClientMissing, ModelClientFailure, RecordUnavailable }
+        enum class Reason { ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired }
     }
 }
 
@@ -52,7 +89,18 @@ sealed interface TaskEvent {
         val step: Int,
         val text: String,
         val steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
+        val pendingQuestion: UserQuestion? = null,
     ) : TaskEvent {
+        constructor(
+            step: Int,
+            text: String,
+            steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
+        ) : this(step, text, steps, null)
+
+        @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+        fun copy(step: Int = this.step, text: String = this.text, steps: List<TaskStep> = this.steps) =
+            Snapshot(step, text, steps, pendingQuestion)
+
         override val stepId: Int get() = step
     }
 
@@ -73,6 +121,16 @@ sealed interface TaskEvent {
         data class Result(override val stepId: Int, override val toolCallId: String, val result: ToolResult) : Tool
     }
 
+    data class QuestionAsked(val question: UserQuestion, override val stepId: Int) : Tool {
+        override val toolCallId: String get() = question.toolCallId
+    }
+
+    data class QuestionAnswered(
+        val answer: UserAnswer,
+        override val toolCallId: String,
+        override val stepId: Int,
+    ) : Tool
+
     data class Finished(
         val result: TaskResult,
         override val stepId: Int = (result as? TaskResult.Completed)?.steps ?: 0,
@@ -84,14 +142,38 @@ data class TaskState(
     val result: TaskResult?,
     /** This handle was opened from an unfinished record with no live execution. */
     val isInterrupted: Boolean = false,
+    val pendingQuestion: UserQuestion? = null,
 ) {
+    constructor(steps: List<TaskStep>, result: TaskResult?, isInterrupted: Boolean = false) :
+        this(steps, result, isInterrupted, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        isInterrupted: Boolean = this.isInterrupted,
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion)
+
     val step: Int get() = steps.lastOrNull()?.stepId ?: 0
     val text: String get() = steps.joinToString("") { it.text }
 }
 
 /** Step IDs are one-based within a Task. */
 @Serializable
-data class TaskStep(val stepId: Int, val text: String, val toolCallIds: List<String> = emptyList())
+data class TaskStep(
+    val stepId: Int,
+    val text: String,
+    val toolCallIds: List<String> = emptyList(),
+    val userQuestions: List<UserQuestion> = emptyList(),
+    val userAnswers: List<UserAnswer> = emptyList(),
+) {
+    constructor(stepId: Int, text: String, toolCallIds: List<String> = emptyList()) :
+        this(stepId, text, toolCallIds, emptyList(), emptyList())
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds) =
+        TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers)
+}
 
 @Serializable
 data class TaskRecord(
@@ -99,7 +181,19 @@ data class TaskRecord(
     val request: TaskRequest,
     val steps: List<TaskStep> = emptyList(),
     val result: TaskResult? = null,
-)
+    val pendingQuestion: UserQuestion? = null,
+) {
+    constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
+        this(id, request, steps, result, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+    ) = TaskRecord(id, request, steps, result, pendingQuestion)
+}
 
 class TaskHandle internal constructor(
     private val initial: TaskRecord,
@@ -107,9 +201,17 @@ class TaskHandle internal constructor(
 ) {
     val id: String = initial.id
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
-    private var current = TaskState(initial.steps, initial.result, records == null && initial.result == null)
+    private var current = TaskState(
+        initial.steps, initial.result, records == null && initial.result == null, initial.pendingQuestion,
+    )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
+    private val mutations = Mutex()
+    private var waitingAnswer: WaitingAnswer? = null
+
+    private class WaitingAnswer(val deadline: TimeMark?) {
+        val reply = CompletableDeferred<UserAnswer>()
+    }
 
     /** Latest progress and result, even if no screen was collecting. */
     val state: StateFlow<TaskState> = latest.asStateFlow()
@@ -126,10 +228,62 @@ class TaskHandle internal constructor(
         return result.await()
     }
 
+    /** Accept one nonblank reply to the current live question. */
+    suspend fun answer(questionId: String, text: String): AnswerResult = mutate {
+        val question = current.pendingQuestion
+        val wait = waitingAnswer
+        if (wait == null || question == null || question.id != questionId || wait.deadline?.hasPassedNow() == true) {
+            return@mutate AnswerResult.NoLongerPending
+        }
+        require(text.isNotBlank()) { "The answer must not be blank" }
+        val answer = UserAnswer(questionId, text)
+        val next = updateStep(current.step) { copy(userAnswers = userAnswers + answer) }
+        persist(next.copy(pendingQuestion = null), TaskEvent.QuestionAnswered(answer, question.toolCallId, current.step))
+        waitingAnswer = null
+        wait.reply.complete(answer)
+        AnswerResult.Applied
+    }
+
+    internal suspend fun askUser(prompt: String, call: ToolCall? = null): UserAnswer {
+        require(prompt.isNotBlank()) { "The question must not be blank" }
+        val toolCallId = call?.id ?: UUID.randomUUID().toString()
+        val wait = mutate {
+            check(current.result == null && waitingAnswer == null)
+            val timeout = initial.request.questionTimeoutMillis
+            val now = System.currentTimeMillis()
+            val expiresAt = if (now > Long.MAX_VALUE - timeout) Long.MAX_VALUE else now + timeout
+            val question = UserQuestion(
+                UUID.randomUUID().toString(), prompt, toolCallId, expiresAt,
+            )
+            val deadline = if (timeout == Long.MAX_VALUE) null else TimeSource.Monotonic.markNow() + timeout.milliseconds
+            val pending = WaitingAnswer(deadline)
+            val event = TaskEvent.QuestionAsked(question, current.step)
+            val next = updateStep(current.step) {
+                val calls = if (toolCallId in toolCallIds) toolCallIds else toolCallIds + toolCallId
+                copy(toolCallIds = calls, userQuestions = userQuestions + question)
+            }
+            // Publish both events against the same saved waiting state.
+            val waiting = next.copy(pendingQuestion = question)
+            if (call == null) {
+                persist(waiting, event)
+            } else {
+                persist(waiting, TaskEvent.Tool.Call(current.step, call), event)
+            }
+            pending.also { waitingAnswer = it }
+        }
+        val deadline = wait.deadline ?: return wait.reply.await()
+        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutations.withLock {
+            // An answer may have won before the deadline and still been saving when the timer fired.
+            if (wait.reply.isCompleted) wait.reply.await() else throw QuestionExpired()
+        }
+    }
+
     private fun updates(includeSnapshot: Boolean) = flow {
         val inbox = Channel<TaskEvent>(Channel.UNLIMITED)
         synchronized(observers) {
-            if (includeSnapshot) inbox.trySend(TaskEvent.Snapshot(current.step, current.text, current.steps))
+            if (includeSnapshot) {
+                inbox.trySend(TaskEvent.Snapshot(current.step, current.text, current.steps, current.pendingQuestion))
+            }
             val end = current.result
             if (end == null && !current.isInterrupted) {
                 observers.add(inbox)
@@ -145,25 +299,46 @@ class TaskHandle internal constructor(
         }
     }
 
-    // The model loop is the single writer. Bind deltas and terminal events to its active step.
-    internal suspend fun publish(update: TaskEvent) {
-        check(current.result == null)
-        val event = when (update) {
-            is TaskEvent.TextDelta -> update.copy(stepId = current.step)
-            is TaskEvent.Finished -> update.copy(stepId = current.step)
-            else -> update
-        }
+    // Bind text deltas to the model loop's active step.
+    internal suspend fun publish(update: TaskEvent) = mutate {
+        if (current.result != null) throw CancellationException("The Task has finished")
+        val event = if (update is TaskEvent.TextDelta) update.copy(stepId = current.step) else update
         val next = when (event) {
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
             is TaskEvent.Tool -> updateStep(event.stepId) {
                 if (event.toolCallId in toolCallIds) this else copy(toolCallIds = toolCallIds + event.toolCallId)
             }
-            is TaskEvent.Finished -> current.copy(result = event.result)
+            is TaskEvent.Finished -> error("Finish the Task through finish()")
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
         }
-        checkNotNull(records).save(initial.copy(steps = next.steps, result = next.result))
-        deliver(next, event)
+        persist(next, event)
+    }
+
+    internal suspend fun saveInitial(): Boolean = mutate {
+        if (current.result != null) return@mutate false
+        checkNotNull(records).save(initial)
+        true
+    }
+
+    internal suspend fun finish(result: TaskResult): Boolean = mutate {
+        if (current.result != null) return@mutate false
+        persist(current.copy(result = result, pendingQuestion = null), TaskEvent.Finished(result, current.step))
+        waitingAnswer = null
+        true
+    }
+
+    // Once a transition starts, finish publishing it even if the calling screen goes away.
+    private suspend fun <T> mutate(change: suspend () -> T): T =
+        mutations.withLock {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) { change() }
+        }
+
+    private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
+        val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion)
+        checkNotNull(records).save(record)
+        deliver(next, event, following)
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {
@@ -172,12 +347,14 @@ class TaskHandle internal constructor(
         return current.copy(steps = current.steps.dropLast(1) + step.change())
     }
 
-    internal fun recordFailed() {
+    internal suspend fun recordFailed() = mutate {
+        if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
-        deliver(current.copy(result = failure), TaskEvent.Finished(failure, current.step))
+        waitingAnswer = null
+        deliver(current.copy(result = failure, pendingQuestion = null), TaskEvent.Finished(failure, current.step))
     }
 
-    private fun deliver(next: TaskState, event: TaskEvent) {
+    private fun deliver(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
         val subscribers = synchronized(observers) {
             current = next
             observers.toList()
@@ -186,11 +363,14 @@ class TaskHandle internal constructor(
         latest.value = next
         for (subscriber in subscribers) {
             subscriber.trySend(event)
+            if (following != null) subscriber.trySend(following)
             if (event is TaskEvent.Finished) subscriber.close()
         }
         if (event is TaskEvent.Finished) result.complete(event.result)
     }
 
-    internal fun completed(usage: TokenUsage) =
-        TaskResult.Completed(current.text, emptyList(), emptyList(), current.step, usage)
+    internal fun completed(usage: TokenUsage): TaskResult.Completed {
+        val snapshot = state.value
+        return TaskResult.Completed(snapshot.text, emptyList(), emptyList(), snapshot.step, usage)
+    }
 }

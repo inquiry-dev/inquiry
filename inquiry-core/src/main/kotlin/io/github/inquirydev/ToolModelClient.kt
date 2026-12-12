@@ -19,7 +19,15 @@ data class ToolResult(val value: JsonElement? = null, val error: String? = null)
     val untrusted: Boolean get() = true
 }
 
-data class ToolExchange(val call: ToolCall, val result: ToolResult)
+/** A successful question carries a direct reply separately from the empty tool acknowledgment. */
+data class ToolExchange @JvmOverloads constructor(
+    val call: ToolCall,
+    val result: ToolResult,
+    val userAnswer: UserAnswer? = null,
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(call: ToolCall = this.call, result: ToolResult = this.result) = ToolExchange(call, result, userAnswer)
+}
 
 sealed interface ModelOutput {
     data class Text(val text: String) : ModelOutput
@@ -53,9 +61,16 @@ internal suspend fun runModelLoop(
         val offered = tools.snapshot(request.disabledHostTools)
         if (client !is ToolModelClient) {
             check(offered.isEmpty()) { "Model Client does not support Host Tools" }
-            return task.completed(client.generate(request.instruction) { task.publish(TaskEvent.TextDelta(it)) })
+            val emitText: suspend (String) -> Unit = { task.publish(TaskEvent.TextDelta(it)) }
+            val usage = if (client is QuestionModelClient) {
+                client.generate(request.instruction, { task.askUser(it) }, emitText)
+            } else {
+                client.generate(request.instruction, emitText)
+            }
+            return task.completed(usage)
         }
-        val input = ModelRequest(request.instruction, offered.values.map { it.definition }, history.toList())
+        val definitions = offered.values.map { it.definition } + askUserTool
+        val input = ModelRequest(request.instruction, definitions, history.toList())
         val calls = mutableListOf<ToolCall>()
         val usage = client.generate(input) { output ->
             when (output) {
@@ -72,14 +87,19 @@ internal suspend fun runModelLoop(
             call to Json.parseToJsonElement(call.arguments).jsonObject
         }
         for ((call, arguments) in batch) {
-            task.publish(TaskEvent.Tool.Call(step, call))
-            val result = if (call.name in request.disabledHostTools) {
-                ToolResult(error = "Tool disabled")
+            val exchange = if (call.name == askUserTool.name) {
+                task.askUser(step, call, arguments)
             } else {
-                tools.execute(call.name, arguments, offered[call.name])
+                task.publish(TaskEvent.Tool.Call(step, call))
+                val result = if (call.name in request.disabledHostTools) {
+                    ToolResult(error = "Tool disabled")
+                } else {
+                    tools.execute(call.name, arguments, offered[call.name])
+                }
+                ToolExchange(call, result)
             }
-            task.publish(TaskEvent.Tool.Result(step, call.id, result))
-            history += ToolExchange(call, result)
+            task.publish(TaskEvent.Tool.Result(step, call.id, exchange.result))
+            history += exchange
         }
     }
     return TaskResult.LimitReached

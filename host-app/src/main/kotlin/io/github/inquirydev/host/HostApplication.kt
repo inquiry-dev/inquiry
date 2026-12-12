@@ -13,6 +13,8 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 internal const val SCRIPTED = "scripted"
 internal const val FIND_MEETINGS = "Find this week's meeting notes"
+internal const val SCRIPTED_QUESTION = "scripted-question"
+internal const val QUESTION_DEMO_INSTRUCTION = "Prepare notes for a week"
 
 class HostApplication : Application() {
     val notes = Notes()
@@ -21,7 +23,10 @@ class HostApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        inquiry = Inquiry(mapOf(SCRIPTED to ::ScriptedModelClient), noBackupFilesDir.resolve("tasks"))
+        inquiry = Inquiry(
+            mapOf(SCRIPTED to ::ScriptedModelClient, SCRIPTED_QUESTION to ::scriptedQuestionModel),
+            noBackupFilesDir.resolve("tasks"),
+        )
         notes.register(inquiry)
     }
 }
@@ -54,6 +59,20 @@ class ScriptedModelClient : ToolModelClient {
         emit(ModelOutput.Text(answer))
         return TokenUsage(tokens(request.instruction) + tokens(result?.value?.toString().orEmpty()), tokens(answer))
     }
-
-    private fun tokens(text: String) = Regex("\\S+").findAll(text).count().toLong()
 }
+
+private fun scriptedQuestionModel() = ToolModelClient { request, emit ->
+    if (request.history.isEmpty()) {
+        val arguments = """{"prompt":"Which week should I prepare notes for?"}"""
+        emit(ModelOutput.Call(ToolCall("week-1", "ask_user", arguments)))
+        TokenUsage(tokens(request.instruction), tokens(arguments))
+    } else {
+        val answer = requireNotNull(request.history.single().userAnswer)
+        val result = "Preparing notes for ${answer.text}."
+        emit(ModelOutput.Text(result))
+        TokenUsage(tokens(request.instruction) + tokens(answer.text), tokens(result))
+    }
+}
+
+// The demo models treat each whitespace-delimited word as a token.
+private fun tokens(text: String) = Regex("\\S+").findAll(text).count().toLong()

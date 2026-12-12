@@ -67,7 +67,9 @@ class HostTools {
         approval: Approval = Approval.None,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
-        require(name.isNotBlank() && name !in entries) { "Invalid or duplicate Host Tool name" }
+        require(name.isNotBlank() && name != askUserTool.name && name !in entries) {
+            "Invalid, reserved or duplicate Host Tool name"
+        }
         require(Json.parseToJsonElement(schema) is JsonObject)
         entries[name] = Entry(ToolDefinition(name, description, schema), approval, handler)
     }

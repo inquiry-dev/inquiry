@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,6 +26,36 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class HostAppTest {
+    @Test
+    fun recreatingTheScreenKeepsTheQuestionWaitingUntilTheUserAnswers() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            fun text(id: Int) = controller.get().findViewById<TextView>(id).text.toString()
+
+            val demo = controller.get().findViewById<Button>(R.id.question_demo)
+            assertNotNull("The question demo can be started from the screen", demo)
+            demo.performClick()
+            awaitUi { text(R.id.question) == "Which week should I prepare notes for?" }
+            assertEquals("Waiting for answer", text(R.id.progress))
+            assertFalse(controller.get().findViewById<Button>(R.id.find_meetings).isEnabled)
+            assertTrue(text(R.id.reply).isEmpty())
+            assertTrue(text(R.id.result).isEmpty())
+
+            controller.recreate()
+            awaitUi { text(R.id.question) == "Which week should I prepare notes for?" }
+            assertEquals("Waiting for answer", text(R.id.progress))
+            assertTrue(text(R.id.reply).isEmpty())
+            val answer = controller.get().findViewById<EditText>(R.id.answer)
+            assertTrue(answer.isEnabled)
+            answer.setText("This week")
+            controller.get().findViewById<Button>(R.id.send_answer).performClick()
+            awaitUi { text(R.id.result).startsWith("Completed") }
+            assertEquals("Preparing notes for This week.", text(R.id.reply))
+            assertTrue(text(R.id.result).startsWith("Completed · 2 steps"))
+            assertTrue(controller.get().findViewById<Button>(R.id.find_meetings).isEnabled)
+            assertTrue(text(R.id.question).isEmpty())
+        }
+    }
+
     @Test
     fun recreatingTheScreenReattachesDuringStreamingAndAfterCompletion() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
@@ -98,7 +129,7 @@ class HostAppTest {
         }))
         Notes().register(inquiry)
         val result = inquiry.submit(TaskRequest("Find this week's meeting notes", "script")).awaitResult()
-        assertEquals(listOf("search_notes"), requests.first().tools.map { it.name })
+        assertEquals(listOf("search_notes", "ask_user"), requests.first().tools.map { it.name })
         val search = requests.last().history.single()
         assertEquals("search_notes", search.call.name)
         assertEquals(

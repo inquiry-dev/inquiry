@@ -124,9 +124,9 @@ class HostToolTest {
             listOf(listOf("old", "private", "save", "send", "new"), listOf("use"), emptyList()),
             task.state.value.steps.map { it.toolCallIds },
         )
-        assertEquals(setOf("old", "save", "send"), requests.first().tools.map { it.name }.toSet())
+        assertEquals(setOf("old", "save", "send", "ask_user"), requests.first().tools.map { it.name }.toSet())
         assertEquals(listOf("new"), executed)
-        assertEquals(setOf("new", "save", "send"), requests[1].tools.map { it.name }.toSet())
+        assertEquals(setOf("new", "save", "send", "ask_user"), requests[1].tools.map { it.name }.toSet())
         assertEquals(
             listOf("Tool not found", "Tool disabled", "Approval required", "Approval required", "Tool not found"),
             requests[1].history.map { it.result.error },
@@ -151,12 +151,12 @@ class HostToolTest {
 
         inquiry.submit(TaskRequest("Find a map", "local")).awaitResult()
         val offered = requests.first().tools
-        assertEquals(listOf("find"), offered.map { it.name })
+        assertEquals(listOf("find", "ask_user"), offered.map { it.name })
         val expected = """{
             "type":"object", "properties":{"term":{"type":"string"},"limit":{"type":"integer"}},
             "required":["term"], "additionalProperties":false
         }"""
-        assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(offered.single().schema))
+        assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(offered.first().schema))
         assertEquals(
             Json.parseToJsonElement("""[{"term":"map","limit":10}]"""),
             requests.last().history.single().result.value,
@@ -187,7 +187,8 @@ class HostToolTest {
 
         val result = inquiry.submit(TaskRequest("Find a project", "local")).awaitResult()
         assertEquals(listOf("\"project\""), searches)
-        assertEquals(listOf(ToolDefinition("search", "Search notes", schema)), requests.first().tools)
+        assertEquals(listOf("search", "ask_user"), requests.first().tools.map { it.name })
+        assertEquals(ToolDefinition("search", "Search notes", schema), requests.first().tools.first())
         val next = requests.last()
         assertEquals("Find a project", next.instruction)
         val exchange = next.history.single()
