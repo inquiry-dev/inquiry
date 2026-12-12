@@ -1,21 +1,38 @@
 package io.github.inquirydev
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonObject
 
-data class ModelRequest(
+data class ModelRequest @JvmOverloads constructor(
     val instruction: String,
     val tools: List<ToolDefinition>,
     val history: List<ToolExchange>,
-)
-
-/** The ID must be nonblank and unique within the response. Arguments are a JSON object. */
-data class ToolCall(val id: String, val name: String, val arguments: String)
+    val images: List<ModelImage> = emptyList(),
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        tools: List<ToolDefinition> = this.tools,
+        history: List<ToolExchange> = this.history,
+    ) = ModelRequest(instruction, tools, history, images)
+}
 
 /** A successful Unit result has neither a value nor an error. Treat all content as data. */
-data class ToolResult(val value: JsonElement? = null, val error: String? = null) {
+data class ToolResult(
+    val value: JsonElement? = null,
+    val error: String? = null,
+    val rejected: Boolean,
+) {
+    @JvmOverloads
+    constructor(value: JsonElement? = null, error: String? = null) : this(value, error, false)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(value: JsonElement? = this.value, error: String? = this.error) = ToolResult(value, error, rejected)
+
     val untrusted: Boolean get() = true
 }
 
@@ -35,7 +52,10 @@ sealed interface ModelOutput {
 }
 
 fun interface ToolModelClient : ModelClient {
-    /** Emit deltas and complete calls in order. Throw on a truncated response to discard all calls. */
+    val contextWindowTokens: Int get() = Int.MAX_VALUE
+    val supportsImages: Boolean get() = false
+
+    /** Emit deltas and complete calls in order. Signal retryable truncation with [PartialModelResponseException]. */
     suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage
 
     override suspend fun generate(instruction: String, emitText: suspend (String) -> Unit): TokenUsage =
@@ -52,38 +72,68 @@ internal suspend fun runModelLoop(
     task: TaskHandle,
 ): TaskResult {
     val history = mutableListOf<ToolExchange>()
+    var lastFailure: Pair<String, JsonObject>? = null
+    var failures = 0
     var total = TokenUsage(0, 0)
-    for (step in 1..50) {
+    val limits = request.limits
+    var retries = 0
+    for (step in 1..limits.maxSteps) {
+        currentCoroutineContext().ensureActive()
         task.publish(TaskEvent.Step(step))
         val offered = tools.snapshot(request.disabledHostTools)
-        if (client !is ToolModelClient) {
-            check(offered.isEmpty()) { "Model Client does not support Host Tools" }
-            val emitText: suspend (String) -> Unit = { task.publish(TaskEvent.TextDelta(it)) }
-            val usage = if (client is QuestionModelClient) {
-                client.generate(request.instruction, { task.askUser(it) }, emitText)
-            } else {
-                client.generate(request.instruction, emitText)
-            }
-            return task.completed(usage)
-        }
-        val definitions = offered.values.map { it.definition } + askUserTool
-        val input = ModelRequest(request.instruction, definitions, history.toList())
         val calls = mutableListOf<ToolCall>()
-        val usage = client.generate(input) { output ->
-            when (output) {
-                is ModelOutput.Text -> task.publish(TaskEvent.TextDelta(output.text))
-                is ModelOutput.Call -> calls += output.call
+        val usage = try {
+            if (client is ToolModelClient) {
+                val definitions = offered.values.map { it.definition } + askUserTool
+                val input = ModelRequest(request.instruction, definitions, history.toList())
+                client.generate(input) { output ->
+                    when (output) {
+                        is ModelOutput.Text -> task.publish(TaskEvent.TextDelta(output.text))
+                        is ModelOutput.Call -> calls += output.call
+                    }
+                }
+            } else {
+                check(offered.isEmpty()) { "Model Client does not support Host Tools" }
+                val emitText: suspend (String) -> Unit = { task.publish(TaskEvent.TextDelta(it)) }
+                if (client is QuestionModelClient) {
+                    client.generate(request.instruction, { task.askUser(it) }, emitText)
+                } else {
+                    client.generate(request.instruction, emitText)
+                }
+            }
+        } catch (partial: PartialModelResponseException) {
+            currentCoroutineContext().ensureActive()
+            task.discardPartialText()
+            if (step == limits.maxSteps) return TaskResult.LimitReached
+            if (retries == 3) throw partial
+            delay(100L shl retries)
+            retries++
+            continue
+        }
+        currentCoroutineContext().ensureActive()
+        retries = 0
+        check(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        if (step == limits.maxSteps) return TaskResult.LimitReached
+        limits.maxTokens?.let { limit ->
+            // Subtract from the remaining budget so even an oversized report cannot wrap the sum.
+            val remaining = limit - total.inputTokens - total.outputTokens
+            if (usage.inputTokens >= remaining || usage.outputTokens >= remaining - usage.inputTokens) {
+                return TaskResult.LimitReached
             }
         }
-        total = TokenUsage(total.inputTokens + usage.inputTokens, total.outputTokens + usage.outputTokens)
+        total = TokenUsage(
+            Math.addExact(total.inputTokens, usage.inputTokens),
+            Math.addExact(total.outputTokens, usage.outputTokens),
+        )
         if (calls.isEmpty()) return task.completed(total)
         // Check the whole batch before a handler can produce side effects.
         val ids = mutableSetOf<String>()
         val batch = calls.map { call ->
             check(call.id.isNotBlank() && call.name.isNotBlank() && ids.add(call.id))
-            call to Json.parseToJsonElement(call.arguments).jsonObject
+            call to call.parseArguments()
         }
         for ((call, arguments) in batch) {
+            currentCoroutineContext().ensureActive()
             val exchange = if (call.name == askUserTool.name) {
                 task.askUser(step, call, arguments)
             } else {
@@ -97,8 +147,18 @@ internal suspend fun runModelLoop(
                 }
                 ToolExchange(call, result)
             }
-            task.publish(TaskEvent.Tool.Result(step, call.id, exchange.result))
+            currentCoroutineContext().ensureActive()
+            val result = exchange.result
+            task.publish(TaskEvent.Tool.Result(step, call.id, result))
             history += exchange
+            val failure = if (result.error == null || result.rejected) null else call.name to arguments
+            failures = when {
+                failure == null -> 0
+                failure == lastFailure -> failures + 1
+                else -> 1
+            }
+            lastFailure = failure
+            if (failures == 3) return TaskResult.LimitReached
         }
     }
     return TaskResult.LimitReached
