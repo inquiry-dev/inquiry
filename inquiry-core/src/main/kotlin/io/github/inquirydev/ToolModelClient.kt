@@ -3,19 +3,22 @@ package io.github.inquirydev
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
 
-data class ModelRequest(
+data class ModelRequest @JvmOverloads constructor(
     val instruction: String,
     val tools: List<ToolDefinition>,
     val history: List<ToolExchange>,
-)
-
-/** The ID must be nonblank and unique within the response. Arguments are a JSON object. */
-data class ToolCall(val id: String, val name: String, val arguments: String)
+    val images: List<ModelImage> = emptyList(),
+) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        tools: List<ToolDefinition> = this.tools,
+        history: List<ToolExchange> = this.history,
+    ) = ModelRequest(instruction, tools, history, images)
+}
 
 /** A successful Unit result has neither a value nor an error. Treat all content as data. */
 data class ToolResult(
@@ -48,6 +51,9 @@ sealed interface ModelOutput {
 }
 
 fun interface ToolModelClient : ModelClient {
+    val contextWindowTokens: Int get() = Int.MAX_VALUE
+    val supportsImages: Boolean get() = false
+
     /** Emit deltas and complete calls in order. Signal retryable truncation with [PartialModelResponseException]. */
     suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage
 
@@ -123,7 +129,7 @@ internal suspend fun runModelLoop(
         val ids = mutableSetOf<String>()
         val batch = calls.map { call ->
             check(call.id.isNotBlank() && call.name.isNotBlank() && ids.add(call.id))
-            call to Json.parseToJsonElement(call.arguments).jsonObject
+            call to call.parseArguments()
         }
         for ((call, arguments) in batch) {
             currentCoroutineContext().ensureActive()
