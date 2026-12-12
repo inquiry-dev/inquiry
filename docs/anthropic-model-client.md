@@ -1,0 +1,44 @@
+# Anthropic Model Client
+
+Add the optional Android AAR alongside the [Inquiry BOM and Gradle plugin](android-gradle.md#add-inquiry-to-a-host-app):
+
+```kotlin
+implementation("io.github.inquiry-dev:inquiry-model-anthropic")
+```
+
+The AAR supports Android API 26 and later. It depends on `inquiry-core`, uses the Android platform HTTP client, and contributes the `INTERNET` permission. Model requests send the instruction, tool definitions and results, and any supplied images to the configured endpoint.
+
+Register a factory under a stable ID. Use your model's context limit and output limit, and set the capability flags for the model and endpoint you deploy.
+
+```kotlin
+import io.github.inquirydev.Inquiry
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.anthropic.AnthropicCredential
+import io.github.inquirydev.anthropic.AnthropicModelClient
+import io.github.inquirydev.anthropic.AnthropicSettings
+
+val inquiry = Inquiry(mapOf("claude" to {
+    AnthropicModelClient(
+        AnthropicSettings(
+            model = modelId,
+            contextWindowTokens = modelContextTokens,
+            maxOutputTokens = 4096,
+            baseUrl = httpsProxyBaseUrl,
+        ),
+    ) {
+        AnthropicCredential.BearerToken(fetchShortLivedToken())
+    }
+}))
+notes.register(inquiry)
+val task = inquiry.submit(TaskRequest("Find this week's meeting notes", "claude"))
+```
+
+The client appends `/v1/messages` to the base URL, which defaults to `https://api.anthropic.com`. It gets a credential before each HTTP attempt. Use `ApiKey` for a runtime-provided API key or `BearerToken` for an endpoint that accepts bearer authentication. Keep long-lived developer keys out of the app. Errors expose only a failure category and the HTTP status when available.
+
+Prompt caching is enabled by default. Set `promptCaching = false` to omit the Messages API cache setting. Returned `TokenUsage.inputTokens` includes regular input, cache reads, and cache writes. Each generation returns its own usage. Inquiry adds those totals across the Task's completed model calls. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+
+The client exposes `supportsImages` and `contextWindowTokens` through `ToolModelClient`. Pass base64 JPEG, PNG, GIF, or WebP images through `ModelRequest.images`. Unsupported image and tool requests fail before credential lookup. Anthropic enforces the actual token limit on the request. [Anthropic vision](https://platform.claude.com/docs/en/build-with-claude/vision)
+
+The client streams text and releases tool calls only after a complete response. Before model content arrives, it retries eligible connection failures, HTTP 429 and 5xx responses up to twice. A response with `x-should-retry: false` ends the HTTP attempt immediately. The client honors `Retry-After` up to a 30-second wait per retry and returns the error when the server requests more time. Without that header, retries wait 250 ms and 500 ms. Interrupted responses that already carry model content surface as `PartialModelResponseException` for the Harness to handle. [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [Anthropic errors and retries](https://platform.claude.com/docs/en/api/errors)
+
+The verification suite uses a controlled loopback Messages endpoint with fixture credentials. It checks text and tool streaming, Inquiry's note-search round trip, usage, caching, image payloads, credential rotation, and retry behavior. The release AAR and an API 26 Android build consuming the local Maven publication are checked separately. Live Anthropic accounts and Android device networking require separate verification.
