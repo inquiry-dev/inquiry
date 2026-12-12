@@ -1,0 +1,98 @@
+package io.github.inquirydev.host
+
+import android.app.Activity
+import android.graphics.Typeface
+import android.os.Bundle
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.TaskResult
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class MainActivity : Activity() {
+    private val screen = MainScope()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val gap = (24 * resources.displayMetrics.density).toInt()
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(gap, gap, gap, gap)
+        }
+        fun label(size: Float, viewId: Int = TextView.NO_ID) = TextView(this).apply {
+            id = viewId
+            textSize = size
+            setPadding(0, gap / 2, 0, 0)
+            form.addView(this)
+        }
+
+        label(28f).apply {
+            text = "Inquiry"
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        label(16f).text = "Try an offline task. The local model echoes your instruction."
+        val instruction = EditText(this).apply {
+            id = R.id.instruction
+            hint = "Enter an instruction"
+            minLines = 2
+            form.addView(this)
+        }
+        val submit = Button(this).apply {
+            id = R.id.submit
+            text = "Run task"
+            form.addView(this)
+        }
+        val progress = label(14f, R.id.progress)
+        val reply = label(20f, R.id.reply)
+        val result = label(14f, R.id.result)
+        setContentView(ScrollView(this).apply {
+            fitsSystemWindows = true
+            addView(form)
+        })
+
+        submit.setOnClickListener {
+            val input = instruction.text.toString().trim()
+            if (input.isEmpty()) {
+                instruction.error = "Enter an instruction"
+                return@setOnClickListener
+            }
+            submit.isEnabled = false
+            reply.text = ""
+            result.text = ""
+            progress.text = "Starting…"
+            val inquiry = (application as HostApplication).inquiry
+            val task = inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED))
+            screen.launch {
+                task.observe().collect { event ->
+                    when (event) {
+                        is TaskEvent.Snapshot -> {
+                            if (event.step > 0) progress.text = "Step ${event.step}"
+                            reply.text = event.text
+                        }
+                        is TaskEvent.Step -> progress.text = "Step ${event.number}"
+                        is TaskEvent.TextDelta -> reply.append(event.text)
+                        is TaskEvent.Finished -> result.text = summary(event.result)
+                    }
+                }
+                submit.isEnabled = true
+            }
+        }
+    }
+
+    private fun summary(result: TaskResult): String = when (result) {
+        is TaskResult.Completed -> "Completed · ${result.steps} step · " +
+            "${result.usage.inputTokens} input tokens · ${result.usage.outputTokens} output tokens"
+        is TaskResult.Failed -> "Failed · ${result.reason}"
+    }
+
+    override fun onDestroy() {
+        screen.cancel()
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,28 @@
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "io.github.inquirydev.host"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "io.github.inquirydev.host"
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    flavorDimensions += "capabilities"
+    productFlavors {
+        create("core") { dimension = "capabilities" }
+    }
+}
+
+dependencies {
+    implementation(project(":inquiry-core"))
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+}
