@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -21,6 +22,62 @@ import org.junit.rules.TemporaryFolder
 
 class ReconnectTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test(timeout = 5000)
+    fun toolEventsMatchSavedStepsAcrossReattachmentWithoutRepeatingTheTool() = runBlocking {
+        val start = CompletableDeferred<Unit>()
+        val running = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val call = ToolCall("lookup", "search", """{"term":"meeting"}""")
+        val answer = JsonPrimitive("Meeting notes")
+        val searches = AtomicInteger()
+        val client = ToolModelClient { input, emit ->
+            start.await()
+            if (input.history.isEmpty()) {
+                emit(ModelOutput.Text("Searching. "))
+                emit(ModelOutput.Call(call))
+            } else {
+                check(input.history.single().result.untrusted)
+                emit(ModelOutput.Text("Found one."))
+            }
+            TokenUsage(2, 3)
+        }
+        fun open() = Inquiry(mapOf("local" to { client }), directory.root).apply {
+            tools.register("search", "Find notes", "{}") {
+                searches.incrementAndGet()
+                running.complete(Unit)
+                finish.await()
+                answer
+            }
+        }
+        val inquiry = open()
+        val request = TaskRequest("Find meetings", "local", disabledHostTools = setOf("private"))
+        val task = inquiry.submit(request)
+        val live = async(start = CoroutineStart.UNDISPATCHED) { task.events.toList() }
+        start.complete(Unit)
+        running.await()
+        val snapshot = task.observe().first()
+        val progress = open().record(task.id)
+        finish.complete(Unit)
+        val result = task.awaitResult()
+
+        val tools = live.await().filterIsInstance<TaskEvent.Tool>()
+        assertEquals(listOf(TaskEvent.Tool.Call(1, call), TaskEvent.Tool.Result(1, "lookup", ToolResult(answer))), tools)
+        assertTrue((tools.last() as TaskEvent.Tool.Result).result.untrusted)
+        val first = TaskStep(1, "Searching. ", listOf("lookup"))
+        assertEquals(TaskEvent.Snapshot(1, first.text, listOf(first)), snapshot)
+        assertEquals(TaskRecord(task.id, request, listOf(first)), progress)
+        val steps = listOf(first, TaskStep(2, "Found one."))
+        val text = "Searching. Found one."
+        assertEquals(TaskResult.Completed(text, emptyList(), emptyList(), 2, TokenUsage(4, 6)), result)
+        assertEquals(TaskState(steps, result), task.state.value)
+        val reader = open()
+        assertEquals(TaskRecord(task.id, request, steps, result), reader.record(task.id))
+        val restored = requireNotNull(reader.get(task.id))
+        assertEquals(listOf(TaskEvent.Snapshot(2, text, steps), TaskEvent.Finished(result)), restored.observe().toList())
+        assertTrue(restored.events.toList().isEmpty())
+        assertEquals(1, searches.get())
+    }
 
     @Test(timeout = 5000)
     fun aFailedInitialSaveEndsTheTaskBeforeTheModelCanRun() = runBlocking {

@@ -3,7 +3,15 @@ package io.github.inquirydev.host
 import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
+import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.TaskResult
+import io.github.inquirydev.ToolModelClient
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,6 +45,73 @@ class HostAppTest {
             assertEquals("Offline reply: Hello", text(R.id.reply))
             assertTrue(submit().isEnabled)
         }
+    }
+
+    @Test
+    fun usersCanCreateAndEditNotesAndSearchTheirCurrentText() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val date = activity.findViewById<EditText>(R.id.note_date)
+            val text = activity.findViewById<EditText>(R.id.note_text)
+            val save = activity.findViewById<Button>(R.id.save_note)
+            assertTrue("A note editor is available", date != null && text != null && save != null)
+            date.setText("2026-12-09")
+            text.setText("Meeting draft")
+            save.performClick()
+            val notes = activity.findViewById<LinearLayout>(R.id.notes)
+            val draft = (0 until notes.childCount).map { notes.getChildAt(it) as Button }
+                .single { it.text.contains("Meeting draft") }
+            draft.performClick()
+            assertEquals("2026-12-09", date.text.toString())
+            assertEquals("Meeting draft", text.text.toString())
+            text.setText("Meeting with Taylor")
+            save.performClick()
+
+            activity.findViewById<Button>(R.id.find_meetings).performClick()
+            val reply = activity.findViewById<TextView>(R.id.reply)
+            awaitUi { reply.text.contains("Meeting with Taylor") }
+            assertFalse(reply.text.contains("draft"))
+            assertFalse(reply.text.contains("Previous meeting"))
+            assertFalse(reply.text.contains("Next meeting"))
+
+            val matches = reply.text.toString()
+            controller.recreate()
+            val restored = controller.get()
+            val result = restored.findViewById<TextView>(R.id.result)
+            awaitUi { result.text.isNotEmpty() }
+            assertTrue(result.text.startsWith("Completed · 2 steps"))
+            assertEquals("Step 2", restored.findViewById<TextView>(R.id.progress).text.toString())
+            assertEquals(matches, restored.findViewById<TextView>(R.id.reply).text.toString())
+            assertTrue(restored.findViewById<Button>(R.id.find_meetings).isEnabled)
+        }
+    }
+
+    @Test
+    fun scriptedSearchUsesTheRegisteredToolAndOnlyMatchingNotesFromTheDemoWeek() = runBlocking {
+        val requests = mutableListOf<ModelRequest>()
+        val model = ScriptedModelClient()
+        val inquiry = Inquiry(mapOf("script" to {
+            ToolModelClient { request, emit ->
+                requests += request
+                model.generate(request, emit)
+            }
+        }))
+        Notes().register(inquiry)
+        val result = inquiry.submit(TaskRequest("Find this week's meeting notes", "script")).awaitResult()
+        assertEquals(listOf("search_notes"), requests.first().tools.map { it.name })
+        val search = requests.last().history.single()
+        assertEquals("search_notes", search.call.name)
+        assertEquals(
+            Json.parseToJsonElement("""{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}"""),
+            Json.parseToJsonElement(search.call.arguments),
+        )
+        assertTrue(search.result.untrusted)
+        val matches = """[
+            {"date":"2026-12-07","text":"Planning meeting — review sketches"},
+            {"date":"2026-12-13","text":"Team meeting — confirm delivery"}
+        ]"""
+        assertEquals(Json.parseToJsonElement(matches), search.result.value)
+        assertTrue((result as TaskResult.Completed).text.contains("review sketches"))
     }
 
     @Test

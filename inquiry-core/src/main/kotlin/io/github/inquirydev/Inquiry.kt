@@ -7,6 +7,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
+    val tools = HostTools()
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
@@ -30,10 +31,11 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     suspend fun cancel(id: String): Boolean = queue.cancel(id)
 
     fun submit(request: TaskRequest): TaskHandle {
-        val initial = TaskRecord(UUID.randomUUID().toString(), request)
+        val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
+        val initial = TaskRecord(UUID.randomUUID().toString(), submitted)
         val task = TaskHandle(initial, queue.records)
         tasks[task.id] = task
-        queue.enqueue(task, { runTask(request, task) }) { tasks.remove(task.id) }
+        queue.enqueue(task, { runTask(submitted, task) }) { tasks.remove(task.id) }
         return task
     }
 
@@ -42,9 +44,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
         return try {
             val client = factory()
-            task.publish(TaskEvent.Step(1))
-            val usage = client.generate(request.instruction) { task.publish(TaskEvent.TextDelta(it)) }
-            task.completed(usage)
+            runModelLoop(client, request, tools, task)
         } catch (error: TaskRecords.WriteFailure) {
             throw error
         } catch (_: Exception) {
