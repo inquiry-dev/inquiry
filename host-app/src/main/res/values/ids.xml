@@ -1,0 +1,7 @@
+<resources>
+    <item type="id" name="instruction" />
+    <item type="id" name="submit" />
+    <item type="id" name="progress" />
+    <item type="id" name="reply" />
+    <item type="id" name="result" />
+</resources>
