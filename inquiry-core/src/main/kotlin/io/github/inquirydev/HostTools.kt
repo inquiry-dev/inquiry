@@ -1,7 +1,9 @@
 package io.github.inquirydev
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.json.Json
@@ -16,6 +18,9 @@ enum class Approval { None, Required }
 /** Only include text that may be disclosed to the model. */
 class ToolFailure(val publicReason: String) : Exception(publicReason)
 
+/** A user refused the requested action. No private reason is sent to the model. */
+class ToolRejection : Exception("User refused")
+
 class HostTools {
     @Synchronized
     fun remove(name: String): Boolean = entries.remove(name) != null
@@ -23,6 +28,7 @@ class HostTools {
     internal class Entry(
         val definition: ToolDefinition,
         val approval: Approval,
+        val timeoutMillis: Long,
         val handler: suspend (JsonObject) -> JsonElement?,
     )
 
@@ -35,6 +41,15 @@ class HostTools {
         noinline handler: suspend (A) -> R,
     ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler)
 
+    inline fun <reified A : Any, reified R> register(
+        name: String,
+        description: String,
+        approval: Approval = Approval.None,
+        timeoutMillis: Long,
+        noinline handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler, timeoutMillis)
+
+    // Existing compiled inline callers invoke this signature directly.
     @PublishedApi
     internal fun <A, R> registerTyped(
         name: String,
@@ -43,12 +58,23 @@ class HostTools {
         arguments: KSerializer<A>,
         result: KSerializer<R>,
         handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, arguments, result, handler, DEFAULT_TOOL_TIMEOUT_MILLIS)
+
+    @PublishedApi
+    internal fun <A, R> registerTyped(
+        name: String,
+        description: String,
+        approval: Approval,
+        arguments: KSerializer<A>,
+        result: KSerializer<R>,
+        handler: suspend (A) -> R,
+        timeoutMillis: Long,
     ) {
         val descriptor = arguments.descriptor
         require(descriptor.kind == StructureKind.CLASS || descriptor.kind == StructureKind.OBJECT) {
             "Host Tool arguments must be an object"
         }
-        register(name, description, descriptor.schema().toString(), approval) { data ->
+        register(name, description, descriptor.schema().toString(), approval, timeoutMillis) { data ->
             val decoded = try {
                 Json.decodeFromJsonElement(arguments, data)
             } catch (_: IllegalArgumentException) {
@@ -59,17 +85,27 @@ class HostTools {
         }
     }
 
-    @Synchronized
     fun register(
         name: String,
         description: String,
         schema: String,
         approval: Approval = Approval.None,
         handler: suspend (JsonObject) -> JsonElement?,
+    ) = register(name, description, schema, approval, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
+
+    @Synchronized
+    fun register(
+        name: String,
+        description: String,
+        schema: String,
+        approval: Approval = Approval.None,
+        timeoutMillis: Long,
+        handler: suspend (JsonObject) -> JsonElement?,
     ) {
+        require(timeoutMillis > 0)
         require(name.isNotBlank() && name !in entries) { "Invalid or duplicate Host Tool name" }
         require(Json.parseToJsonElement(schema) is JsonObject)
-        entries[name] = Entry(ToolDefinition(name, description, schema), approval, handler)
+        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, handler)
     }
 
     @Synchronized
@@ -82,9 +118,15 @@ class HostTools {
         if (entry.approval == Approval.Required) return ToolResult(error = "Approval required")
         currentCoroutineContext().ensureActive()
         return try {
-            ToolResult(entry.handler(arguments))
+            withTimeoutOrNull(entry.timeoutMillis) {
+                ToolResult(entry.handler(arguments))
+            } ?: ToolResult(error = "Tool timed out")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: ToolFailure) {
             ToolResult(error = failure.publicReason)
+        } catch (_: ToolRejection) {
+            ToolResult(error = "User refused", rejected = true)
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             ToolResult(error = "Internal tool error")
@@ -93,3 +135,4 @@ class HostTools {
 }
 
 private val resultJson = Json { encodeDefaults = true }
+private const val DEFAULT_TOOL_TIMEOUT_MILLIS = 60_000L

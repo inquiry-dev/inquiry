@@ -9,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     val tools = HostTools()
@@ -48,8 +49,9 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
         val factory = factories[request.modelClientId]
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
         return try {
-            val client = factory()
-            runModelLoop(client, request, tools, task)
+            suspend fun run() = runModelLoop(factory(), request, tools, task)
+            val timeout = request.limits.totalTimeoutMillis
+            if (timeout == null) run() else withTimeoutOrNull(timeout) { run() } ?: TaskResult.LimitReached
         } catch (error: TaskRecords.WriteFailure) {
             throw error
         } catch (_: Exception) {

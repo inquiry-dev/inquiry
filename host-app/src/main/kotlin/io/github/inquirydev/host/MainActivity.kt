@@ -120,7 +120,7 @@ class MainActivity : Activity() {
     }
 
     private fun summary(result: TaskResult): String = when (result) {
-        TaskResult.LimitReached -> "Step limit reached"
+        TaskResult.LimitReached -> "Task limit reached"
         is TaskResult.Completed -> "Completed · ${result.steps} ${if (result.steps == 1) "step" else "steps"} · " +
             "${result.usage.inputTokens} input tokens · ${result.usage.outputTokens} output tokens"
         is TaskResult.Failed -> "Failed · ${result.reason}"

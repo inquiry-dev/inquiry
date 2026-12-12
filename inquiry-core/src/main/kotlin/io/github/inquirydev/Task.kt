@@ -12,11 +12,38 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class TaskRequest @JvmOverloads constructor(
+data class TaskRequest(
     val instruction: String,
     val modelClientId: String,
     val disabledHostTools: Set<String> = emptySet(),
-)
+    val limits: TaskLimits = TaskLimits(),
+) {
+    // Keep the default-argument constructor used by already compiled Kotlin clients.
+    @JvmOverloads
+    constructor(instruction: String, modelClientId: String, disabledHostTools: Set<String> = emptySet()) :
+        this(instruction, modelClientId, disabledHostTools, TaskLimits())
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, limits)
+}
+
+/** Model calls include retries. A null token budget or deadline means unlimited. */
+@Serializable
+data class TaskLimits(
+    val maxSteps: Int = 50,
+    val maxTokens: Long? = null,
+    val totalTimeoutMillis: Long? = null,
+) {
+    init {
+        require(maxSteps > 0)
+        require(maxTokens == null || maxTokens > 0)
+        require(totalTimeoutMillis == null || totalTimeoutMillis > 0)
+    }
+}
 
 @Serializable
 data class TokenUsage(val inputTokens: Long, val outputTokens: Long)
@@ -114,7 +141,7 @@ class TaskHandle internal constructor(
     /** Latest progress and result, even if no screen was collecting. */
     val state: StateFlow<TaskState> = latest.asStateFlow()
 
-    /** Live events only. Collection ends when the Task finishes. */
+    /** Live events include a replacement snapshot when a partial response is discarded. */
     val events: Flow<TaskEvent> = updates(includeSnapshot = false)
 
     /** Start with the current step and text, then follow changes without a subscription gap. */
@@ -164,6 +191,15 @@ class TaskHandle internal constructor(
         }
         checkNotNull(records).save(initial.copy(steps = next.steps, result = next.result))
         deliver(next, event)
+    }
+
+    // A streamed prefix was visible before the client reported a broken response.
+    // Keep the attempt's step ID but replace its text for both live and future observers.
+    internal suspend fun discardPartialText() {
+        if (current.steps.last().text.isEmpty()) return
+        val next = updateStep(current.step) { copy(text = "") }
+        checkNotNull(records).save(initial.copy(steps = next.steps))
+        deliver(next, TaskEvent.Snapshot(next.step, next.text, next.steps))
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {
