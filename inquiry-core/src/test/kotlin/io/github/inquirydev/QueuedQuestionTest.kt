@@ -22,6 +22,46 @@ class QueuedQuestionTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test(timeout = 5000)
+    fun totalDeadlineClosesTheQuestionBeforeModelCleanupAndAdvancesTheQueue() = runBlocking {
+        val stopping = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val client = QuestionModelClient { instruction, ask, _ ->
+            if (instruction == "first") {
+                try {
+                    ask("Which week?")
+                } finally {
+                    withContext(NonCancellable) {
+                        stopping.complete(Unit)
+                        release.await()
+                    }
+                }
+            }
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("local" to { client }), directory.root)
+        val request = TaskRequest(
+            "first", "local", setOf("save"), questionTimeoutMillis = 30_000,
+            limits = TaskLimits(totalTimeoutMillis = 500),
+        )
+        val task = inquiry.submit(request)
+        val question = task.state.first { it.pendingQuestion != null }.pendingQuestion!!
+        val next = inquiry.submit(request.copy(instruction = "next"))
+        try {
+            stopping.await()
+            assertEquals(listOf(next.id), inquiry.queue().map { it.id })
+            assertEquals(AnswerResult.NoLongerPending, task.answer(question.id, "late"))
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals(TaskResult.LimitReached, task.awaitResult())
+        val record = requireNotNull(inquiry.record(task.id))
+        assertEquals(request, record.request)
+        assertNull(record.pendingQuestion)
+        assertTrue(record.steps.single().userAnswers.isEmpty())
+        assertTrue(next.awaitResult() is TaskResult.Completed)
+    }
+
+    @Test(timeout = 5000)
     fun cancellationRejectsAnAnswerWhileTheModelIsStillStopping() = runBlocking {
         val stopping = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

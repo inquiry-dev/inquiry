@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -31,6 +32,7 @@ data class TaskRequest(
     val disabledHostTools: Set<String> = emptySet(),
     /** A positive timeout per question. Long.MAX_VALUE waits until answered or cancelled. */
     val questionTimeoutMillis: Long = Long.MAX_VALUE,
+    val limits: TaskLimits = TaskLimits(),
 ) {
     // Preserve the original constructors and copy defaults for already compiled callers.
     @JvmOverloads
@@ -38,17 +40,62 @@ data class TaskRequest(
         this(instruction, modelClientId, disabledHostTools, Long.MAX_VALUE)
 
     constructor(instruction: String, modelClientId: String, questionTimeoutMillis: Long) :
-        this(instruction, modelClientId, emptySet(), questionTimeoutMillis)
+        this(instruction, modelClientId, emptySet(), questionTimeoutMillis, TaskLimits())
+
+    constructor(
+        instruction: String, modelClientId: String, disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long,
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, TaskLimits())
+
+    constructor(
+        instruction: String, modelClientId: String, disabledHostTools: Set<String> = emptySet(),
+        limits: TaskLimits,
+    ) : this(instruction, modelClientId, disabledHostTools, Long.MAX_VALUE, limits)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
         instruction: String = this.instruction,
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis)
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        limits: TaskLimits = this.limits,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+
+    // Older limits-only clients destructured the fourth field as TaskLimits.
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component4")
+    fun limitsComponent(): TaskLimits = limits
 
     init {
         require(questionTimeoutMillis > 0) { "The question timeout must be positive" }
+    }
+}
+
+/** Model calls include retries. A null token budget or deadline means unlimited. */
+@Serializable
+data class TaskLimits(
+    val maxSteps: Int = 50,
+    val maxTokens: Long? = null,
+    val totalTimeoutMillis: Long? = null,
+) {
+    init {
+        require(maxSteps > 0)
+        require(maxTokens == null || maxTokens > 0)
+        require(totalTimeoutMillis == null || totalTimeoutMillis > 0)
     }
 }
 
@@ -253,14 +300,14 @@ class TaskHandle internal constructor(
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
-    private class WaitingAnswer(val deadline: TimeMark?) {
+    private class WaitingAnswer(val owner: Job, val deadline: TimeMark?) {
         val reply = CompletableDeferred<UserAnswer>()
     }
 
     /** Latest progress and result, even if no screen was collecting. */
     val state: StateFlow<TaskState> = latest.asStateFlow()
 
-    /** Live events only. Collection ends when the Task finishes. */
+    /** Live events include a replacement snapshot when a partial response is discarded. */
     val events: Flow<TaskEvent> = updates(includeSnapshot = false)
 
     /** Start with the current step and text, then follow changes without a subscription gap. */
@@ -278,7 +325,7 @@ class TaskHandle internal constructor(
         val wait = waitingAnswer
         // Cancellation closes the wait even while the model is still unwinding.
         if (wait == null || question == null || question.id != questionId ||
-            !execution.isActive || wait.deadline?.hasPassedNow() == true
+            !execution.isActive || !wait.owner.isActive || wait.deadline?.hasPassedNow() == true
         ) {
             return@mutate AnswerResult.NoLongerPending
         }
@@ -294,6 +341,8 @@ class TaskHandle internal constructor(
     internal suspend fun askUser(prompt: String, call: ToolCall? = null): UserAnswer {
         require(prompt.isNotBlank()) { "The question must not be blank" }
         val toolCallId = call?.id ?: UUID.randomUUID().toString()
+        // The total timeout can cancel this scope before the queue's execution has unwound.
+        val owner = currentCoroutineContext().job
         val wait = mutate {
             execution.ensureActive()
             check(current.result == null && waitingAnswer == null)
@@ -304,7 +353,7 @@ class TaskHandle internal constructor(
                 UUID.randomUUID().toString(), prompt, toolCallId, expiresAt,
             )
             val deadline = if (timeout == Long.MAX_VALUE) null else TimeSource.Monotonic.markNow() + timeout.milliseconds
-            val pending = WaitingAnswer(deadline)
+            val pending = WaitingAnswer(owner, deadline)
             val event = TaskEvent.QuestionAsked(question, current.step)
             val next = updateStep(current.step) {
                 val calls = if (toolCallId in toolCallIds) toolCallIds else toolCallIds + toolCallId
@@ -388,6 +437,15 @@ class TaskHandle internal constructor(
         val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion)
         checkNotNull(records).save(record)
         deliver(next, event, following)
+    }
+
+    // A streamed prefix was visible before the client reported a broken response.
+    // Keep the attempt's step ID but replace its text for both live and future observers.
+    internal suspend fun discardPartialText() = mutate {
+        execution.ensureActive()
+        if (current.steps.last().text.isEmpty()) return@mutate
+        val next = updateStep(current.step) { copy(text = "") }
+        persist(next, TaskEvent.Snapshot(next.step, next.text, next.steps, next.pendingQuestion))
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {

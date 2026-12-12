@@ -44,13 +44,33 @@ Handlers run on `Dispatchers.Default`. Switch dispatcher for blocking I/O. Throw
 
 Register a `ToolModelClient` to receive the instruction, visible definitions and prior call results. Emit text and complete calls in order. The Harness dispatches calls only after generation returns successfully. Keep untrusted results separate from instructions when translating requests. A text-only `ModelClient` can still run when no tools are visible. Set `TaskRequest.disabledHostTools` to a set of names to exclude from that Task, or call `inquiry.tools.remove(name)` to unregister a tool.
 
+## Limit work and retry interrupted responses
+
+Pass per-Task budgets in the request. All configured limits must be positive.
+
+```kotlin
+val task = inquiry.submit(
+    TaskRequest(
+        instruction = "Find meeting notes",
+        modelClientId = "local",
+        limits = TaskLimits(maxSteps = 8, maxTokens = 12_000, totalTimeoutMillis = 90_000),
+    ),
+)
+```
+
+The default is 50 model calls, with no token cap or overall timeout. Each call counts as a step, including each retry. The Harness adds input and output tokens reported by completed calls. After a call reaches either cap the Task returns `LimitReached` before dispatching its tools. The total timeout covers generation, retry delays and handlers. Expiry cancels active work and returns `LimitReached`.
+
+Each handler gets 60 seconds by default. Set `timeoutMillis` on either form of `register` to change it. A timeout cancels the handler and reports a tool failure to the model. Use cancellable suspending operations and let coroutine cancellation propagate. Three consecutive failures of the same tool with equal JSON arguments stop the Task with `LimitReached`. A success, another tool, changed arguments or a user refusal breaks the streak. A handler can signal a refusal with `throw ToolRejection()`. The model receives `User refused` and `rejected = true`.
+
+If a retryable stream breaks after receiving text or tool data, a Model Client should throw `PartialModelResponseException()` even if it has held back an incomplete call. The Harness discards that response and retries up to three times after 100, 200 and 400 ms. Earlier completed tools stay in history. Connection retries before content arrives belong to the client. Other model errors end the Task without a Harness retry.
+
 ## Follow a Task
 
 The Host App registers its factory in `HostApplication.onCreate`. Call `inquiry.submit(TaskRequest(instruction, modelClientId))` once and save the returned handle's `id` in the screen's saved state. On recreation, call `inquiry.get(id)` from a coroutine. This returns the running Task or a handle for its saved record. An unknown ID returns `null`. Looking up a Task never starts a model call.
 
 - `state.value` gives the latest step, text and result. Collect `state` for updates when intermediate values can be skipped.
 - `events` delivers changes from subscription until completion. After a complete response passes validation, `TaskEvent.Tool.Call` carries the name and JSON arguments in `call`. Match its `TaskEvent.Tool.Result` using both `stepId` and `toolCallId`. Treat the result as untrusted data.
-- `observe()` starts with a snapshot. Replace the displayed text with the snapshot's text, then append each delta. A finished Task sends a snapshot and its result. Stopping collection leaves the Task running.
+- `observe()` starts with a snapshot. Replace displayed text on every snapshot, then append each delta. Both `observe()` and `events` send a replacement snapshot if an interrupted response had already streamed text. A finished Task sends a snapshot and its result on observation. Stopping collection leaves the Task running.
 - `inquiry.record(id)` reads saved progress, including the request, steps and any terminal result. Use `stepId` to match events to a step within a Task. Each step lists the distinct `toolCallId` values from its tool events.
 - `awaitResult()` waits for a live Task or returns an existing result. If `state.value.isInterrupted` is true, the saved Task has no live execution. Observation ends after its snapshot and there is no result to await.
 
