@@ -7,11 +7,17 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 
-data class TaskRequest(val instruction: String, val modelClientId: String)
+data class TaskRequest @JvmOverloads constructor(
+    val instruction: String,
+    val modelClientId: String,
+    val disabledHostTools: Set<String> = emptySet(),
+)
 
 data class TokenUsage(val inputTokens: Long, val outputTokens: Long)
 
 sealed interface TaskResult {
+    data object LimitReached : TaskResult
+
     data class Completed(
         val text: String,
         val unconfirmedActions: List<String>,

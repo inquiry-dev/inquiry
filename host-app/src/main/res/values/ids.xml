@@ -1,4 +1,9 @@
 <resources>
+    <item type="id" name="note_date" />
+    <item type="id" name="note_text" />
+    <item type="id" name="save_note" />
+    <item type="id" name="notes" />
+    <item type="id" name="find_meetings" />
     <item type="id" name="instruction" />
     <item type="id" name="submit" />
     <item type="id" name="progress" />

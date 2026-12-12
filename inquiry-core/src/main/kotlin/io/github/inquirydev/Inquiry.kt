@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>) {
+    val tools = HostTools()
     private val factories = modelClients.toMap()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -16,9 +17,10 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>) {
     }
 
     fun submit(request: TaskRequest): TaskHandle {
+        val submitted = request.copy(disabledHostTools = request.disabledHostTools.toSet())
         val task = TaskHandle()
         scope.launch {
-            task.publish(TaskEvent.Finished(runTask(request, task)))
+            task.publish(TaskEvent.Finished(runTask(submitted, task)))
         }
         return task
     }
@@ -28,9 +30,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>) {
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
         return try {
             val client = factory()
-            task.publish(TaskEvent.Step(1))
-            val usage = client.generate(request.instruction) { task.publish(TaskEvent.TextDelta(it)) }
-            task.completed(usage)
+            runModelLoop(client, request, tools, task)
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)
