@@ -1,0 +1,45 @@
+# Inquiry Logistics
+
+Inquiry Logistics is a standalone Android fixture. It runs offline with a fixed set of orders and a simulated sign-in.
+
+## Build and install
+
+Use JDK 21 or 17, Android SDK Platform 33, and Android SDK Build-Tools 36.0.0. Set `ANDROID_HOME` to the SDK directory or open `logistics/` in Android Studio and select the SDK there. From `logistics/`, run the Gradle wrapper. On Windows use `gradlew.bat` in place of `./gradlew`.
+
+```sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Launch an order from another app
+
+Open an `ACTION_VIEW` intent for `inquiry-logistics://orders/A17` with `CATEGORY_BROWSABLE`, addressed to `dev.inquiry.logistics`. The lookup opens directly. Use the same URI format for another order ID. Unknown or malformed order paths show **Order not found**.
+
+```sh
+adb shell am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d inquiry-logistics://orders/A17 -p dev.inquiry.logistics
+adb shell am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d inquiry-logistics://orders/B24 -p dev.inquiry.logistics
+adb shell am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d inquiry-logistics://orders/M99 -p dev.inquiry.logistics
+```
+
+## Browse orders
+
+1. From the launcher, open **Inquiry Logistics** and tap **Browse orders**.
+2. Tap **Sign in**, enter `418206`, and tap **Verify code**.
+3. Tap **Continue to orders** to display the list.
+
+| Order | List status |
+| --- | --- |
+| A17 | Delivered |
+| B24 | Not delivered |
+| C31 | Delivered |
+| D42 | Not delivered |
+
+The expected undelivered orders are **B24** and **D42**. The sign-in and verification screens use Android's secure-window flag. Opening **Browse orders** again in the same demo session goes directly to the list.
+
+## Read the image fixture
+
+On the home screen, tap **Delivery status image**. The card for **B24** displays **Out for delivery** in an image. The screen tree identifies the order and the screen but omits the status shown in the image.
+
+## Reset the demo
+
+Return to the home screen and tap **Reset demo**. The next visit to **Browse orders** starts at **Sign in**. Repeat the sign-in steps and the external launches above to reproduce the same orders and lookup results.
