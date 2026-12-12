@@ -13,4 +13,6 @@
     <item type="id" name="progress" />
     <item type="id" name="reply" />
     <item type="id" name="result" />
+    <item type="id" name="background_review" />
+    <item type="id" name="cancel_review" />
 </resources>

@@ -17,6 +17,8 @@ enum class Approval { None, Required }
 class ToolFailure(val publicReason: String) : Exception(publicReason)
 
 class HostTools {
+    val hostUi = HostUi()
+
     @Synchronized
     fun remove(name: String): Boolean = entries.remove(name) != null
 

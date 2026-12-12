@@ -84,7 +84,9 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         val saved = records.read(id) ?: return false
         if (saved.result != null) return false
         return try {
-            records.save(saved.copy(result = TaskResult.Cancelled, pendingQuestion = null, queueOrder = null))
+            records.save(saved.copy(
+                steps = saved.steps.clearHostUi(), result = TaskResult.Cancelled, pendingQuestion = null, queueOrder = null,
+            ))
             true
         } catch (_: TaskRecords.WriteFailure) {
             false

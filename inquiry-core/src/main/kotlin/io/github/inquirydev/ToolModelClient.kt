@@ -1,5 +1,6 @@
 package io.github.inquirydev
 
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
@@ -90,7 +91,9 @@ internal suspend fun runModelLoop(
                 val result = if (call.name in request.disabledHostTools) {
                     ToolResult(error = "Tool disabled")
                 } else {
-                    tools.execute(call.name, arguments, offered[call.name])
+                    withContext(HostUiCall(tools.hostUi, task, call.id)) {
+                        tools.execute(call.name, arguments, offered[call.name])
+                    }
                 }
                 ToolExchange(call, result)
             }

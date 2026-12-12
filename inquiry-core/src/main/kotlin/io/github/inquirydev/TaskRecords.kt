@@ -36,7 +36,9 @@ internal class TaskRecords(private val directory: File?) {
             val file = directory.resolve("$id.json")
             try {
                 if (!file.isFile) return@withContext null
-                json.decodeFromString<TaskRecord>(file.readText()).takeIf { it.id == id }
+                // Windows can reject atomic replacement while a progress reader has the file open.
+                val text = synchronized(this@TaskRecords) { file.readText() }
+                json.decodeFromString<TaskRecord>(text).takeIf { it.id == id }
             } catch (_: IOException) {
                 null
             } catch (_: SerializationException) {
@@ -56,7 +58,7 @@ internal class TaskRecords(private val directory: File?) {
             val pending = directory.resolve("${record.id}.tmp")
             try {
                 pending.writeText(json.encodeToString(record))
-                Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE)
+                synchronized(this@TaskRecords) { Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE) }
             } catch (error: IOException) {
                 throw WriteFailure(error)
             } finally {

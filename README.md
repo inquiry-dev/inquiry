@@ -17,6 +17,8 @@ Run `./gradlew :host-app:installCoreDebug` with a connected Android 8.0 (API 26)
 
 Tap **Run question demo** to try a Task that pauses for an answer. Rotate or recreate the screen while the question is visible, then enter a week and tap **Send answer** to finish the same Task.
 
+Tap **Start background review** to try a [foreground service and two kinds of waiting](docs/background-review.md). Switch apps while the script searches the demo week. Return through the notification to name the summary and preview it.
+
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 
 ## Search the demo notes
