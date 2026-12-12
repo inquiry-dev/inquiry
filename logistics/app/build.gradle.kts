@@ -2,11 +2,6 @@ plugins {
     id("com.android.application") version "8.7.3"
 }
 
-val externalBuildDir = providers.gradleProperty("logisticsBuildDir")
-if (externalBuildDir.isPresent) {
-    layout.buildDirectory.set(file(externalBuildDir.get()))
-}
-
 android {
     namespace = "dev.inquiry.logistics"
     compileSdk = 33

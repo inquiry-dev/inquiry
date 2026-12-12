@@ -1,12 +1,10 @@
 package dev.inquiry.logistics;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
-
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
-
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import android.content.ComponentName;
 import android.content.Intent;
@@ -41,6 +39,26 @@ public class LogisticsActivityTest {
         }
         try (ActivityController<LogisticsActivity> controller = openExternal("B24")) {
             assertTrue(visibleText(controller.get()).contains("Order B24"));
+        }
+    }
+
+    @Test
+    public void unknownAndMalformedLinksStayUnavailable() {
+        try (ActivityController<LogisticsActivity> controller = openExternal("M99")) {
+            assertTrue(visibleText(controller.get()).contains("Order not found"));
+            controller.newIntent(linkFor("A17/extra"));
+            assertTrue(visibleText(controller.get()).contains("Order not found"));
+            assertFalse(visibleText(controller.get()).contains("Order A17"));
+        }
+    }
+
+    @Test
+    public void newExternalIntentRefreshesAnAlreadyOpenLookup() {
+        try (ActivityController<LogisticsActivity> controller = openExternal("A17")) {
+            controller.newIntent(linkFor("B24"));
+            assertEquals(List.of("Order B24", "Not delivered"), visibleText(controller.get()));
+            controller.recreate();
+            assertEquals(List.of("Order B24", "Not delivered"), visibleText(controller.get()));
         }
     }
 
@@ -187,17 +205,21 @@ public class LogisticsActivityTest {
 
     private static ActivityController<LogisticsActivity> openExternal(String order) {
         var context = RuntimeEnvironment.getApplication();
-        Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse("inquiry-logistics://orders/" + order))
-                .addCategory(Intent.CATEGORY_BROWSABLE)
-                .setPackage(context.getPackageName());
+        Intent link = linkFor(order);
         var handlers = context.getPackageManager().queryIntentActivities(
-                link, PackageManager.MATCH_DEFAULT_ONLY);
+                link, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY));
         assertEquals(1, handlers.size());
         var handler = handlers.get(0).activityInfo;
         assertTrue(handler.exported);
         assertEquals(LogisticsActivity.class.getName(), handler.name);
         return Robolectric.buildActivity(LogisticsActivity.class,
                 link.setComponent(new ComponentName(handler.packageName, handler.name))).setup();
+    }
+
+    private static Intent linkFor(String order) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse("inquiry-logistics://orders/" + order))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .setPackage(RuntimeEnvironment.getApplication().getPackageName());
     }
 
     private static List<String> visibleText(LogisticsActivity activity) {
