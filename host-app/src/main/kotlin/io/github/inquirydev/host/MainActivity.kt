@@ -3,14 +3,18 @@ package io.github.inquirydev.host
 import android.app.Activity
 import android.graphics.Typeface
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import io.github.inquirydev.AnswerResult
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
+import io.github.inquirydev.UserQuestion
+import java.io.IOException
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -49,8 +53,27 @@ class MainActivity : Activity() {
             text = "Run task"
             form.addView(this)
         }
+        val questionDemo = Button(this).apply {
+            id = R.id.question_demo
+            text = "Run question demo"
+            form.addView(this)
+        }
         val progress = label(14f, R.id.progress)
         val reply = label(20f, R.id.reply)
+        val questionLabel = label(18f, R.id.question)
+        val answerInput = EditText(this).apply {
+            id = R.id.answer
+            hint = "Your answer"
+            isSaveEnabled = false
+            form.addView(this)
+        }
+        val sendAnswer = Button(this).apply {
+            id = R.id.send_answer
+            text = "Send answer"
+            form.addView(this)
+        }
+        val questionViews = listOf(questionLabel, answerInput, sendAnswer)
+        questionViews.forEach { it.visibility = View.GONE }
         val result = label(14f, R.id.result)
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
@@ -58,9 +81,14 @@ class MainActivity : Activity() {
         })
 
         val inquiry = (application as HostApplication).inquiry
+        fun enableSubmission(enabled: Boolean) {
+            submit.isEnabled = enabled
+            questionDemo.isEnabled = enabled
+        }
+
         fun showTask(id: String) {
             taskId = id
-            submit.isEnabled = false
+            enableSubmission(false)
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
@@ -68,23 +96,71 @@ class MainActivity : Activity() {
                 val task = inquiry.get(id)
                 if (task == null) {
                     progress.text = "Task unavailable"
-                    submit.isEnabled = true
+                    enableSubmission(true)
                     return@launch
+                }
+                var showingQuestionId: String? = null
+                fun renderQuestion(question: UserQuestion?) {
+                    if (showingQuestionId != question?.id) {
+                        answerInput.text.clear()
+                        answerInput.error = null
+                    }
+                    showingQuestionId = question?.id
+                    questionLabel.text = question?.prompt.orEmpty()
+                    questionViews.forEach { it.visibility = if (question == null) View.GONE else View.VISIBLE }
+                    if (question == null) {
+                        sendAnswer.setOnClickListener(null)
+                        return
+                    }
+                    progress.text = "Waiting for answer"
+                    val canAnswer = !task.state.value.isInterrupted
+                    answerInput.isEnabled = canAnswer
+                    sendAnswer.isEnabled = canAnswer
+                    sendAnswer.setOnClickListener {
+                        val answer = answerInput.text.toString().trim()
+                        if (answer.isEmpty()) {
+                            answerInput.error = "Enter an answer"
+                            return@setOnClickListener
+                        }
+                        sendAnswer.isEnabled = false
+                        screen.launch {
+                            try {
+                                if (task.answer(question.id, answer) == AnswerResult.NoLongerPending) {
+                                    renderQuestion(task.state.value.pendingQuestion?.takeUnless { it.id == question.id })
+                                }
+                            } catch (_: IOException) {
+                                if (showingQuestionId == question.id) {
+                                    answerInput.error = "Could not save the answer"
+                                    sendAnswer.isEnabled = true
+                                }
+                            }
+                        }
+                    }
                 }
                 task.observe().collect { event ->
                     when (event) {
                         is TaskEvent.Snapshot -> {
                             if (event.step > 0) progress.text = "Step ${event.step}"
                             reply.text = event.text
+                            renderQuestion(event.pendingQuestion)
                         }
                         is TaskEvent.Step -> progress.text = "Step ${event.number}"
+                        is TaskEvent.QuestionAsked -> renderQuestion(event.question)
+                        is TaskEvent.QuestionAnswered -> {
+                            renderQuestion(null)
+                            progress.text = "Step ${event.stepId}"
+                        }
                         is TaskEvent.Tool -> progress.text = "Step ${event.stepId}"
                         is TaskEvent.TextDelta -> reply.append(event.text)
-                        is TaskEvent.Finished -> result.text = summary(event.result)
+                        is TaskEvent.Finished -> {
+                            renderQuestion(null)
+                            if (event.stepId > 0) progress.text = "Step ${event.stepId}"
+                            result.text = summary(event.result)
+                        }
                     }
                 }
                 if (task.state.value.isInterrupted) result.text = "Interrupted"
-                submit.isEnabled = true
+                enableSubmission(true)
             }
         }
 
@@ -97,6 +173,9 @@ class MainActivity : Activity() {
             }
             showTask(inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED)).id)
         }
+        questionDemo.setOnClickListener {
+            showTask(inquiry.submit(TaskRequest(QUESTION_DEMO_INSTRUCTION, SCRIPTED_QUESTION)).id)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -108,6 +187,7 @@ class MainActivity : Activity() {
         is TaskResult.Completed -> "Completed · ${result.steps} step · " +
             "${result.usage.inputTokens} input tokens · ${result.usage.outputTokens} output tokens"
         is TaskResult.Failed -> "Failed · ${result.reason}"
+        TaskResult.Cancelled -> "Cancelled"
     }
 
     override fun onDestroy() {
