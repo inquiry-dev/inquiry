@@ -3,7 +3,6 @@ package io.github.inquirydev
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.json.Json
@@ -122,9 +121,9 @@ class HostTools {
         if (entry.approval == Approval.Required) return ToolResult(error = "Approval required")
         currentCoroutineContext().ensureActive()
         return try {
-            withTimeoutOrNull(entry.timeoutMillis) {
-                ToolResult(entry.handler(arguments))
-            } ?: ToolResult(error = "Tool timed out")
+            runHandler(entry.timeoutMillis) { ToolResult(entry.handler(arguments)) }
+        } catch (error: TaskRecords.WriteFailure) {
+            throw error
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ToolFailure) {

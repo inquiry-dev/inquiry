@@ -14,6 +14,8 @@ Use the same application-scoped `Inquiry` in the service and Activity. Save the 
 
 Call `inquiry.tools.hostUi.attach(this)` from the eligible Activity's `onResume` and `detach(this)` at the beginning of `onPause`. Include the Android main dispatcher in the Host App. Inside a registered Kotlin Host Tool, use `withHostUi { activity -> … }` for a short, synchronous UI operation. Never retain the Activity. The callback runs on Main. If no screen is available, `pendingHostUi` on the state, record and snapshot identifies the wait. The Harness saves the wait before publishing `HostUiRequested`. The service uses the event or snapshot to update the notification. A User question instead carries `pendingQuestion` and accepts one reply via `answer`. Both waits keep the Task's place in the queue.
 
+Waiting for a screen pauses the Host Tool timer. The callback and the rest of the handler share the remaining time. The Task's total deadline continues throughout the wait, and cancellation closes the request. Neither event should bring an Activity forward.
+
 ## Distribution checks
 
 The sample targets API 37. Its non-exported service uses `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, the `specialUse` type and `android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE`. API 34 and later receive the explicit service type at promotion. Reassess the actual user-visible work, expected duration, interruption impact, alternatives and subtype explanation before shipping. Use a more specific type where applicable. Check current [service type requirements and Play declarations](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use) for the distribution channel. This sample provides no guarantee of review approval.

@@ -54,11 +54,17 @@ suspend fun <T> withHostUi(block: (Activity) -> T): T {
     return call.lock.withLock {
         withContext(Dispatchers.Main.immediate) {
             val step = call.task.state.value.step
+            val clock = checkNotNull(currentCoroutineContext()[ToolClock])
             while (call.ui.current() == null) {
+                clock.pause()
                 val request = HostUiRequest(UUID.randomUUID().toString(), call.callId)
-                call.task.publish(TaskEvent.HostUiRequested(request, step))
-                call.ui.awaitScreen()
-                call.task.publish(TaskEvent.HostUiReturned(request, step))
+                try {
+                    call.task.publish(TaskEvent.HostUiRequested(request, step))
+                    call.ui.awaitScreen()
+                    call.task.publish(TaskEvent.HostUiReturned(request, step))
+                } finally {
+                    clock.resume()
+                }
                 // The Activity may have paused during the disk write. Check again on Main.
             }
             currentCoroutineContext().ensureActive()

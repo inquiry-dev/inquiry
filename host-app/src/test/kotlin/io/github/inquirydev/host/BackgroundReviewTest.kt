@@ -7,10 +7,17 @@ import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
-import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.TaskEvent
-import kotlinx.coroutines.flow.first
+import io.github.inquirydev.TaskLimits
+import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.withHostUi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -26,6 +33,52 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class BackgroundReviewTest {
+    @Test
+    fun waitingForAScreenPausesOnlyTheToolClock() {
+        val model = ToolModelClient { request, emit ->
+            if (request.history.isEmpty()) {
+                emit(ModelOutput.Call(ToolCall("preview", "focus", "{}")))
+            } else {
+                emit(ModelOutput.Text(request.history.single().result.error ?: "Done"))
+            }
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("local" to { model }))
+        val callbacks = mutableListOf<android.app.Activity>()
+        inquiry.tools.register("focus", "Show preview", "{}", timeoutMillis = 500) {
+            withHostUi {
+                check(Looper.myLooper() == Looper.getMainLooper())
+                callbacks.add(it)
+                inquiry.tools.hostUi.detach(it)
+            }
+            null
+        }
+        val request = TaskRequest("Show", "local")
+        val first = inquiry.submit(request)
+        await { first.state.value.pendingHostUi != null }
+        val queued = inquiry.submit(request.copy(limits = TaskLimits(totalTimeoutMillis = 900)))
+        Thread.sleep(750)
+        shadowOf(Looper.getMainLooper()).idle()
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { screen ->
+            inquiry.tools.hostUi.attach(screen.get())
+            await { first.state.value.result != null }
+            assertEquals("Done", (first.state.value.result as TaskResult.Completed).text)
+            assertEquals(listOf(screen.get()), callbacks)
+            await { queued.state.value.result != null }
+            assertEquals(TaskResult.LimitReached, queued.state.value.result)
+            assertNull(queued.state.value.pendingHostUi)
+            val last = inquiry.submit(request)
+            await { last.state.value.pendingHostUi != null }
+            assertTrue(runBlocking { inquiry.cancel(last.id) })
+            await { last.state.value.result == TaskResult.Cancelled }
+            assertNull(last.state.value.pendingHostUi)
+            inquiry.tools.hostUi.attach(screen.get())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, callbacks.size)
+            inquiry.tools.hostUi.detach(screen.get())
+        }
+    }
+
     @Test
     @Config(sdk = [34])
     fun blockedNotificationsDoNotLeaveAnInvisibleReviewRunning() {

@@ -8,8 +8,8 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskRequest
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
