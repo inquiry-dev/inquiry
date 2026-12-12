@@ -105,6 +105,7 @@ class MainActivity : Activity() {
     }
 
     private fun summary(result: TaskResult): String = when (result) {
+        TaskResult.Cancelled -> "Cancelled"
         is TaskResult.Completed -> "Completed · ${result.steps} step · " +
             "${result.usage.inputTokens} input tokens · ${result.usage.outputTokens} output tokens"
         is TaskResult.Failed -> "Failed · ${result.reason}"

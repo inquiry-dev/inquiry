@@ -1,13 +1,17 @@
 package io.github.inquirydev
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -19,6 +23,10 @@ data class TokenUsage(val inputTokens: Long, val outputTokens: Long)
 
 @Serializable
 sealed interface TaskResult {
+    @Serializable
+    @SerialName("cancelled")
+    data object Cancelled : TaskResult
+
     @Serializable
     @SerialName("completed")
     data class Completed(
@@ -70,6 +78,7 @@ data class TaskState(
     val result: TaskResult?,
     /** This handle was opened from an unfinished record with no live execution. */
     val isInterrupted: Boolean = false,
+    val isQueued: Boolean = false,
 ) {
     val step: Int get() = steps.lastOrNull()?.stepId ?: 0
     val text: String get() = steps.joinToString("") { it.text }
@@ -85,15 +94,23 @@ data class TaskRecord(
     val request: TaskRequest,
     val steps: List<TaskStep> = emptyList(),
     val result: TaskResult? = null,
-)
+    /** Relative order while queued. Gaps remain when earlier Tasks leave the queue. */
+    val queueOrder: Long? = null,
+) {
+    val isQueued: Boolean get() = queueOrder != null
+}
 
 class TaskHandle internal constructor(
-    private val initial: TaskRecord,
+    internal val initial: TaskRecord,
     private val records: TaskRecords? = null,
 ) {
     val id: String = initial.id
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
-    private var current = TaskState(initial.steps, initial.result, records == null && initial.result == null)
+    private var current = TaskState(
+        initial.steps, initial.result,
+        isInterrupted = records == null && initial.result == null,
+        isQueued = records != null || initial.isQueued,
+    )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
 
@@ -131,8 +148,14 @@ class TaskHandle internal constructor(
         }
     }
 
-    // The model loop is the single writer. Bind deltas and terminal events to its active step.
+    internal fun started() {
+        synchronized(observers) { current = current.copy(isQueued = false) }
+        latest.value = current
+    }
+
+    // The queue publishes the terminal event only after the model loop stops writing.
     internal suspend fun publish(update: TaskEvent) {
+        currentCoroutineContext().ensureActive()
         check(current.result == null)
         val event = when (update) {
             is TaskEvent.TextDelta -> update.copy(stepId = current.step)
@@ -145,11 +168,15 @@ class TaskHandle internal constructor(
             is TaskEvent.Tool -> updateStep(event.stepId) {
                 if (event.toolCallId in toolCallIds) this else copy(toolCallIds = toolCallIds + event.toolCallId)
             }
-            is TaskEvent.Finished -> current.copy(result = event.result)
+            is TaskEvent.Finished -> current.copy(result = event.result, isQueued = false)
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
         }
-        checkNotNull(records).save(initial.copy(steps = next.steps, result = next.result))
+        // Once a write starts, keep the saved and observed step in sync even on cancellation.
+        withContext(NonCancellable) {
+            checkNotNull(records).save(initial.copy(steps = next.steps, result = next.result))
+        }
         deliver(next, event)
+        currentCoroutineContext().ensureActive()
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {
@@ -160,7 +187,7 @@ class TaskHandle internal constructor(
 
     internal fun recordFailed() {
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
-        deliver(current.copy(result = failure), TaskEvent.Finished(failure, current.step))
+        deliver(current.copy(result = failure, isQueued = false), TaskEvent.Finished(failure, current.step))
     }
 
     private fun deliver(next: TaskState, event: TaskEvent) {

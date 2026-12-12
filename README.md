@@ -27,6 +27,12 @@ The Host App registers its factory in `HostApplication.onCreate`. Call `inquiry.
 - `inquiry.record(id)` reads saved progress, including the request, steps and any terminal result. Use `stepId` to match events to a step within a Task. Each step lists the distinct `toolCallId` values from its tool events.
 - `awaitResult()` waits for a live Task or returns an existing result. If `state.value.isInterrupted` is true, the saved Task has no live execution. Observation ends after its snapshot and there is no result to await.
 
+## Inspect and cancel Tasks
+
+Use one application-scoped `Inquiry`. It runs one Task at a time in submission order. From a coroutine, call `inquiry.queue()` for the waiting records in order, or `inquiry.unfinished()` to include work that has already started. Check `isQueued` on each record or on a handle's current state. After a process restart, these lists still include saved unfinished work. Reading it or submitting a new Task never restarts that work.
+
+Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A running Task receives coroutine cancellation and the next waits for it to stop. The call returns `true` when it wins cancellation. A repeated cancellation, an unknown ID or a Task that already finished returns `false`. Await the live handle's result to see `TaskResult.Cancelled` or the result that finished first. For an interrupted Task, read the updated record by ID.
+
 ## Keep records across launches
 
 Pass a dedicated app-private directory to `Inquiry` to keep records across launches. Omitting it keeps records in memory for the lifetime of the instance. The sample uses the following setup in its Application.

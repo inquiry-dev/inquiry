@@ -17,6 +17,18 @@ internal class TaskRecords(private val directory: File?) {
     private val memory = ConcurrentHashMap<String, TaskRecord>()
     private val json = Json { ignoreUnknownKeys = true }
 
+    suspend fun unfinished(): List<TaskRecord> {
+        val saved = if (directory == null) {
+            memory.values.filter { it.result == null }
+        } else withContext(Dispatchers.IO) {
+            directory.listFiles().orEmpty().mapNotNull { file ->
+                if (file.extension != "json") return@mapNotNull null
+                read(file.nameWithoutExtension)?.takeIf { it.result == null }
+            }
+        }
+        return saved.sortedBy { it.queueOrder }
+    }
+
     suspend fun read(id: String): TaskRecord? {
         if (directory == null) return memory[id]
         if (!id.matches(Regex("[0-9a-f-]{36}"))) return null

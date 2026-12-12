@@ -3,18 +3,13 @@ package io.github.inquirydev
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     private val factories = modelClients.toMap()
-    private val records = TaskRecords(recordDirectory)
+    private val queue = TaskQueue.open(recordDirectory)
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     init {
         require(factories.isNotEmpty()) { "Register at least one Model Client" }
@@ -23,22 +18,22 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     /** Reattach to a live Task or open its last saved state without starting work. */
     suspend fun get(id: String): TaskHandle? = tasks[id] ?: record(id)?.let { TaskHandle(it) }
 
-    suspend fun record(id: String): TaskRecord? = records.read(id)
+    suspend fun record(id: String): TaskRecord? = queue.record(id)
+
+    /** Saved Tasks still awaiting their turn, in submission order. */
+    suspend fun queue(): List<TaskRecord> = unfinished().filter { it.isQueued }
+
+    /** Includes interrupted records. Reading this list never schedules work. */
+    suspend fun unfinished(): List<TaskRecord> = queue.unfinished()
+
+    /** True if this call won cancellation. Use awaitResult() to wait for live work to stop. */
+    suspend fun cancel(id: String): Boolean = queue.cancel(id)
 
     fun submit(request: TaskRequest): TaskHandle {
         val initial = TaskRecord(UUID.randomUUID().toString(), request)
-        val task = TaskHandle(initial, records)
+        val task = TaskHandle(initial, queue.records)
         tasks[task.id] = task
-        scope.launch {
-            try {
-                records.save(initial)
-                task.publish(TaskEvent.Finished(runTask(request, task)))
-                tasks.remove(task.id)
-            } catch (_: TaskRecords.WriteFailure) {
-                // Keep this terminal handle accessible even when its record could not be written.
-                task.recordFailed()
-            }
-        }
+        queue.enqueue(task, { runTask(request, task) }) { tasks.remove(task.id) }
         return task
     }
 
