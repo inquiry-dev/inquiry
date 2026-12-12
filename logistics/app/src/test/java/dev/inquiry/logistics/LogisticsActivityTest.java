@@ -66,6 +66,58 @@ public class LogisticsActivityTest {
         }
     }
 
+    @Test
+    public void resetSignsOutAndRestoresTheSameOrdersAndExternalLookup() {
+        List<String> firstList;
+        List<String> firstLookup;
+        try (ActivityController<LogisticsActivity> controller = openExternal("A17")) {
+            firstLookup = visibleText(controller.get());
+        }
+        try (ActivityController<LogisticsActivity> controller = launch()) {
+            LogisticsActivity activity = controller.get();
+            signIn(activity);
+            firstList = visibleText(activity);
+            activity.onBackPressed();
+            tap(activity, "Browse orders");
+            assertEquals(firstList, visibleText(activity));
+            activity.onBackPressed();
+            tap(activity, "Reset demo");
+        }
+        try (ActivityController<LogisticsActivity> controller = launch()) {
+            LogisticsActivity activity = controller.get();
+            tap(activity, "Browse orders");
+            assertTrue("Reset requires a fresh sign-in", visibleText(activity).contains("Demo account"));
+            finishSignIn(activity);
+            assertEquals(orderRows(), firstList);
+            assertEquals(firstList, visibleText(activity));
+            tapResetFromOrders(activity);
+        }
+        try (ActivityController<LogisticsActivity> controller = openExternal("A17")) {
+            assertEquals(List.of("Order A17", "Delivered"), firstLookup);
+            assertEquals(firstLookup, visibleText(controller.get()));
+        }
+    }
+
+    private static void tapResetFromOrders(LogisticsActivity activity) {
+        activity.onBackPressed();
+        tap(activity, "Reset demo");
+    }
+
+    private static void signIn(LogisticsActivity activity) {
+        tap(activity, "Browse orders");
+        finishSignIn(activity);
+    }
+
+    private static void finishSignIn(LogisticsActivity activity) {
+        tap(activity, "Sign in");
+        EditText code = find(activity, EditText.class, input ->
+                "Verification code".contentEquals(input.getHint()));
+        assertNotNull(code);
+        code.setText("418206");
+        tap(activity, "Verify code");
+        tap(activity, "Continue to orders");
+    }
+
     private static List<String> orderRows() {
         return List.of("Orders", "Order A17", "Delivered", "Order B24", "Not delivered",
                 "Order C31", "Delivered", "Order D42", "Not delivered");

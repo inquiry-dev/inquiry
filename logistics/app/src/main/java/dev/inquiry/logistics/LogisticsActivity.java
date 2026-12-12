@@ -16,6 +16,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 public final class LogisticsActivity extends Activity {
     private static final int INK = Color.rgb(20, 45, 38);
@@ -86,6 +87,10 @@ public final class LogisticsActivity extends Activity {
         addButton(content, "Browse orders", () -> {
             boolean signedIn = getPreferences(MODE_PRIVATE).getBoolean(SIGNED_IN, false);
             show(signedIn ? Screen.ORDERS : Screen.LOGIN);
+        });
+        addButton(content, "Reset demo", () -> {
+            getPreferences(MODE_PRIVATE).edit().remove(SIGNED_IN).apply();
+            Toast.makeText(this, "Demo reset", Toast.LENGTH_SHORT).show();
         });
     }
 
