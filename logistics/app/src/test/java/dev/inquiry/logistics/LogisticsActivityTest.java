@@ -6,15 +6,19 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 
+import static org.junit.Assert.assertNull;
+
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
@@ -116,6 +120,24 @@ public class LogisticsActivityTest {
         code.setText("418206");
         tap(activity, "Verify code");
         tap(activity, "Continue to orders");
+    }
+
+    @Test
+    public void deliveryStatusIsShownAsAnImageWithoutExposingItInTheScreenTree() {
+        try (ActivityController<LogisticsActivity> controller = launch()) {
+            LogisticsActivity activity = controller.get();
+            tap(activity, "Delivery status image");
+            assertEquals("The screen tree omits the delivery status",
+                    List.of("Delivery status", "Order B24"), visibleText(activity));
+            ImageView image = find(activity, ImageView.class, candidate ->
+                    candidate.getDrawable() instanceof BitmapDrawable);
+            assertNotNull(image);
+            assertTrue(image.getDrawable().getIntrinsicWidth() > 0);
+            assertTrue(image.getDrawable().getIntrinsicHeight() > 0);
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, image.getImportantForAccessibility());
+            assertNull(image.getContentDescription());
+            assertFalse(isProtected(activity));
+        }
     }
 
     private static List<String> orderRows() {

@@ -8,11 +8,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -55,7 +57,7 @@ public final class LogisticsActivity extends Activity {
     public void onBackPressed() {
         switch (screen) {
             case VERIFY -> show(Screen.LOGIN);
-            case LOGIN, CONTINUE, ORDERS -> show(Screen.HOME);
+            case LOGIN, CONTINUE, ORDERS, STATUS_IMAGE -> show(Screen.HOME);
             case HOME, LOOKUP -> super.onBackPressed();
         }
     }
@@ -79,6 +81,7 @@ public final class LogisticsActivity extends Activity {
             case VERIFY -> showVerification();
             case CONTINUE -> showContinue();
             case ORDERS -> showOrders();
+            case STATUS_IMAGE -> showImageStatus();
         }
     }
 
@@ -88,10 +91,22 @@ public final class LogisticsActivity extends Activity {
             boolean signedIn = getPreferences(MODE_PRIVATE).getBoolean(SIGNED_IN, false);
             show(signedIn ? Screen.ORDERS : Screen.LOGIN);
         });
+        addButton(content, "Delivery status image", () -> show(Screen.STATUS_IMAGE));
         addButton(content, "Reset demo", () -> {
             getPreferences(MODE_PRIVATE).edit().remove(SIGNED_IN).apply();
             Toast.makeText(this, "Demo reset", Toast.LENGTH_SHORT).show();
         });
+    }
+
+    private void showImageStatus() {
+        LinearLayout content = page("Delivery status");
+        addText(content, "Order B24", 20, INK);
+        ImageView status = new ImageView(this);
+        status.setImageResource(R.drawable.delivery_status_b24);
+        status.setAdjustViewBounds(true);
+        status.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        content.addView(status, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
     private void showLogin() {
@@ -207,7 +222,7 @@ public final class LogisticsActivity extends Activity {
     }
 
     private enum Screen {
-        HOME, LOOKUP, LOGIN, VERIFY, CONTINUE, ORDERS
+        HOME, LOOKUP, LOGIN, VERIFY, CONTINUE, ORDERS, STATUS_IMAGE
     }
 
     private enum Order {
