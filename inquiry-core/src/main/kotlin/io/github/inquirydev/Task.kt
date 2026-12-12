@@ -6,6 +6,7 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -143,16 +144,33 @@ data class TaskState(
     /** This handle was opened from an unfinished record with no live execution. */
     val isInterrupted: Boolean = false,
     val pendingQuestion: UserQuestion? = null,
+    val isQueued: Boolean = false,
 ) {
     constructor(steps: List<TaskStep>, result: TaskResult?, isInterrupted: Boolean = false) :
-        this(steps, result, isInterrupted, null)
+        this(steps, result, isInterrupted, null, false)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        steps: List<TaskStep>,
+        result: TaskResult?,
+        isInterrupted: Boolean = false,
+        pendingQuestion: UserQuestion? = null,
+    ) : this(steps, result, isInterrupted, pendingQuestion, false)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
         isInterrupted: Boolean = this.isInterrupted,
-    ) = TaskState(steps, result, isInterrupted, pendingQuestion)
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        isInterrupted: Boolean = this.isInterrupted,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued)
 
     val step: Int get() = steps.lastOrNull()?.stepId ?: 0
     val text: String get() = steps.joinToString("") { it.text }
@@ -182,9 +200,22 @@ data class TaskRecord(
     val steps: List<TaskStep> = emptyList(),
     val result: TaskResult? = null,
     val pendingQuestion: UserQuestion? = null,
+    /** Relative order while queued. Gaps remain when earlier Tasks leave the queue. */
+    val queueOrder: Long? = null,
 ) {
+    val isQueued: Boolean get() = queueOrder != null
+
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
-        this(id, request, steps, result, null)
+        this(id, request, steps, result, null, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        id: String,
+        request: TaskRequest,
+        steps: List<TaskStep> = emptyList(),
+        result: TaskResult? = null,
+        pendingQuestion: UserQuestion? = null,
+    ) : this(id, request, steps, result, pendingQuestion, null)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -192,21 +223,34 @@ data class TaskRecord(
         request: TaskRequest = this.request,
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder)
 }
 
 class TaskHandle internal constructor(
-    private val initial: TaskRecord,
+    internal val initial: TaskRecord,
     private val records: TaskRecords? = null,
 ) {
     val id: String = initial.id
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
-        initial.steps, initial.result, records == null && initial.result == null, initial.pendingQuestion,
+        initial.steps, initial.result,
+        isInterrupted = records == null && initial.result == null,
+        pendingQuestion = initial.pendingQuestion,
+        isQueued = records != null || initial.isQueued,
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
     private val mutations = Mutex()
+    private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
     private class WaitingAnswer(val deadline: TimeMark?) {
@@ -232,7 +276,10 @@ class TaskHandle internal constructor(
     suspend fun answer(questionId: String, text: String): AnswerResult = mutate {
         val question = current.pendingQuestion
         val wait = waitingAnswer
-        if (wait == null || question == null || question.id != questionId || wait.deadline?.hasPassedNow() == true) {
+        // Cancellation closes the wait even while the model is still unwinding.
+        if (wait == null || question == null || question.id != questionId ||
+            !execution.isActive || wait.deadline?.hasPassedNow() == true
+        ) {
             return@mutate AnswerResult.NoLongerPending
         }
         require(text.isNotBlank()) { "The answer must not be blank" }
@@ -248,6 +295,7 @@ class TaskHandle internal constructor(
         require(prompt.isNotBlank()) { "The question must not be blank" }
         val toolCallId = call?.id ?: UUID.randomUUID().toString()
         val wait = mutate {
+            execution.ensureActive()
             check(current.result == null && waitingAnswer == null)
             val timeout = initial.request.questionTimeoutMillis
             val now = System.currentTimeMillis()
@@ -299,8 +347,15 @@ class TaskHandle internal constructor(
         }
     }
 
+    internal fun started(execution: Job) {
+        this.execution = execution
+        synchronized(observers) { current = current.copy(isQueued = false) }
+        latest.value = current
+    }
+
     // Bind text deltas to the model loop's active step.
     internal suspend fun publish(update: TaskEvent) = mutate {
+        execution.ensureActive()
         if (current.result != null) throw CancellationException("The Task has finished")
         val event = if (update is TaskEvent.TextDelta) update.copy(stepId = current.step) else update
         val next = when (event) {
@@ -315,24 +370,18 @@ class TaskHandle internal constructor(
         persist(next, event)
     }
 
-    internal suspend fun saveInitial(): Boolean = mutate {
-        if (current.result != null) return@mutate false
-        checkNotNull(records).save(initial)
-        true
-    }
-
-    internal suspend fun finish(result: TaskResult): Boolean = mutate {
-        if (current.result != null) return@mutate false
-        persist(current.copy(result = result, pendingQuestion = null), TaskEvent.Finished(result, current.step))
+    internal suspend fun finish(result: TaskResult) = mutate {
+        if (current.result != null) return@mutate
+        val terminal = current.copy(result = result, pendingQuestion = null, isQueued = false)
+        persist(terminal, TaskEvent.Finished(result, current.step))
         waitingAnswer = null
-        true
     }
 
     // Once a transition starts, finish publishing it even if the calling screen goes away.
     private suspend fun <T> mutate(change: suspend () -> T): T =
         mutations.withLock {
             currentCoroutineContext().ensureActive()
-            withContext(NonCancellable) { change() }
+            withContext(NonCancellable) { change() }.also { currentCoroutineContext().ensureActive() }
         }
 
     private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
@@ -351,7 +400,8 @@ class TaskHandle internal constructor(
         if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
         waitingAnswer = null
-        deliver(current.copy(result = failure, pendingQuestion = null), TaskEvent.Finished(failure, current.step))
+        val terminal = current.copy(result = failure, pendingQuestion = null, isQueued = false)
+        deliver(terminal, TaskEvent.Finished(failure, current.step))
     }
 
     private fun deliver(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
