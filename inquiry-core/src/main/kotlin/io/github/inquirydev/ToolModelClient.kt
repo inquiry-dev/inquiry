@@ -4,10 +4,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 
-data class ModelRequest(
+data class ModelRequest @JvmOverloads constructor(
     val instruction: String,
     val tools: List<ToolDefinition>,
     val history: List<ToolExchange>,
+    val images: List<ModelImage> = emptyList(),
 )
 
 /** The ID must be nonblank and unique within the response. Arguments are a JSON object. */
@@ -26,6 +27,9 @@ sealed interface ModelOutput {
 }
 
 fun interface ToolModelClient : ModelClient {
+    val contextWindowTokens: Int get() = Int.MAX_VALUE
+    val supportsImages: Boolean get() = false
+
     /** Emit deltas and complete calls in order. Throw on a truncated response to discard all calls. */
     suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage
 
