@@ -7,7 +7,12 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -16,10 +21,19 @@ public final class LogisticsActivity extends Activity {
     private static final int INK = Color.rgb(20, 45, 38);
     private static final int DETAIL = Color.rgb(64, 86, 78);
 
+    private static final String SIGNED_IN = "signed_in";
+    private static final String DEMO_CODE = "418206";
+
+    private Screen screen = Screen.HOME;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        displayIntent(getIntent());
+        if (savedInstanceState == null) {
+            displayIntent(getIntent());
+        } else {
+            show(Screen.valueOf(savedInstanceState.getString("screen")));
+        }
     }
 
     @Override
@@ -29,11 +43,92 @@ public final class LogisticsActivity extends Activity {
         displayIntent(intent);
     }
 
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("screen", screen.name());
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        switch (screen) {
+            case VERIFY -> show(Screen.LOGIN);
+            case LOGIN, CONTINUE, ORDERS -> show(Screen.HOME);
+            case HOME, LOOKUP -> super.onBackPressed();
+        }
+    }
+
     private void displayIntent(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
-            showLookup(resolveOrder(intent.getData()));
+        show(intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
+                ? Screen.LOOKUP : Screen.HOME);
+    }
+
+    private void show(Screen next) {
+        screen = next;
+        if (next == Screen.LOGIN || next == Screen.VERIFY) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         } else {
-            page("Inquiry Logistics");
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        switch (next) {
+            case HOME -> showHome();
+            case LOOKUP -> showLookup(resolveOrder(getIntent().getData()));
+            case LOGIN -> showLogin();
+            case VERIFY -> showVerification();
+            case CONTINUE -> showContinue();
+            case ORDERS -> showOrders();
+        }
+    }
+
+    private void showHome() {
+        LinearLayout content = page("Inquiry Logistics");
+        addButton(content, "Browse orders", () -> {
+            boolean signedIn = getPreferences(MODE_PRIVATE).getBoolean(SIGNED_IN, false);
+            show(signedIn ? Screen.ORDERS : Screen.LOGIN);
+        });
+    }
+
+    private void showLogin() {
+        LinearLayout content = page("Sign in");
+        addText(content, "Demo account", 16, DETAIL);
+        addText(content, "courier@example.test", 20, INK);
+        addButton(content, "Sign in", () -> show(Screen.VERIFY));
+    }
+
+    private void showVerification() {
+        LinearLayout content = page("Verify your sign-in");
+        addText(content, "Use demo code " + DEMO_CODE + ".", 16, DETAIL);
+        EditText code = new EditText(this);
+        code.setSingleLine();
+        code.setHint("Verification code");
+        code.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        content.addView(code);
+        addButton(content, "Verify code", () -> {
+            if (!DEMO_CODE.contentEquals(code.getText())) {
+                code.setError("Enter the demo verification code.");
+                return;
+            }
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(
+                    code.getWindowToken(), 0);
+            show(Screen.CONTINUE);
+        });
+    }
+
+    private void showContinue() {
+        LinearLayout content = page("Verification complete");
+        addButton(content, "Continue to orders", () -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(SIGNED_IN, true).apply();
+            show(Screen.ORDERS);
+        });
+    }
+
+    private void showOrders() {
+        LinearLayout content = page("Orders");
+        for (Order order : Order.values()) {
+            TextView orderId = addText(content, "Order " + order.name(), 20, INK);
+            orderId.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            addText(content, order.status, 16, DETAIL);
         }
     }
 
@@ -91,8 +186,23 @@ public final class LogisticsActivity extends Activity {
         return label;
     }
 
+    private void addButton(LinearLayout content, String label, Runnable action) {
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setOnClickListener(view -> action.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(8);
+        content.addView(button, params);
+    }
+
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private enum Screen {
+        HOME, LOOKUP, LOGIN, VERIFY, CONTINUE, ORDERS
     }
 
     private enum Order {
