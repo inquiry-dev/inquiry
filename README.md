@@ -17,8 +17,23 @@ Run `./gradlew :host-app:installCoreDebug` with a connected Android 8.0 (API 26)
 
 ## Follow a Task
 
-The Host App registers its factory in `HostApplication.onCreate`. Call `Inquiry.submit(TaskRequest(instruction, modelClientId))` to get a handle. Keep the handle to observe the Task or suspend with `awaitResult()`. The demo runs in memory.
+The Host App registers its factory in `HostApplication.onCreate`. Call `inquiry.submit(TaskRequest(instruction, modelClientId))` once and save the returned handle's `id` in the screen's saved state. On recreation, call `inquiry.get(id)` from a coroutine. This returns the running Task or a handle for its saved record. An unknown ID returns `null`. Looking up a Task never starts a model call.
 
+- `state.value` gives the latest step, text and result. Collect `state` for updates when intermediate values can be skipped.
 - `events` delivers changes from subscription until completion.
-- `observe()` also supplies the current step and accumulated text first. Use it when the Task may already have started.
-- `awaitResult()` returns the same result on subsequent calls. A missing client or an exception in the factory or client produces `TaskResult.Failed`.
+- `observe()` starts with a snapshot. Replace the displayed text with the snapshot's text, then append each delta. A finished Task sends a snapshot and its result. Stopping collection leaves the Task running.
+- `inquiry.record(id)` reads saved progress, including the request, steps and any terminal result. Use `stepId` to match events to a step within a Task. Each step lists the distinct `toolCallId` values from its tool events.
+- `awaitResult()` waits for a live Task or returns an existing result. If `state.value.isInterrupted` is true, the saved Task has no live execution. Observation ends after its snapshot and there is no result to await.
+
+## Keep records across launches
+
+Pass a dedicated app-private directory to `Inquiry` to keep records across launches. Omitting it keeps records in memory for the lifetime of the instance. The sample uses the following setup in its Application.
+
+```kotlin
+val inquiry = Inquiry(
+    modelClients = mapOf("scripted" to ::ScriptedModelClient),
+    recordDirectory = noBackupFilesDir.resolve("tasks"),
+)
+```
+
+The SDK writes the instruction, Model Client ID, generated text and result data to this directory as plain JSON. Keep credentials in the Model Client and out of instructions and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.

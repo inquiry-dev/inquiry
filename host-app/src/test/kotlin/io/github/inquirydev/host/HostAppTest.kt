@@ -18,6 +18,28 @@ import org.robolectric.annotation.Config
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class HostAppTest {
     @Test
+    fun recreatingTheScreenReattachesDuringStreamingAndAfterCompletion() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            fun text(id: Int) = controller.get().findViewById<TextView>(id).text.toString()
+            fun submit() = controller.get().findViewById<Button>(R.id.submit)
+
+            controller.get().findViewById<EditText>(R.id.instruction).setText("Hello")
+            submit().performClick()
+            awaitUi { text(R.id.reply).isNotEmpty() }
+            controller.recreate()
+            awaitUi { submit().isEnabled }
+            assertEquals("Offline reply: Hello", text(R.id.reply))
+            assertEquals("Completed · 1 step · 1 input tokens · 3 output tokens", text(R.id.result))
+
+            controller.recreate()
+            awaitUi { text(R.id.result).isNotEmpty() }
+            assertEquals("Step 1", text(R.id.progress))
+            assertEquals("Offline reply: Hello", text(R.id.reply))
+            assertTrue(submit().isEnabled)
+        }
+    }
+
+    @Test
     fun typingAnInstructionStreamsAnOfflineReplyAndCompletes() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
             val activity = controller.get()
