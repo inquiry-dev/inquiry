@@ -28,6 +28,7 @@ public final class LogisticsActivity extends Activity {
     private static final String DEMO_CODE = "418206";
 
     private Screen screen = Screen.HOME;
+    private Order lookupOrder;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -35,6 +36,10 @@ public final class LogisticsActivity extends Activity {
         if (savedInstanceState == null) {
             displayIntent(getIntent());
         } else {
+            String orderId = savedInstanceState.getString("lookup_order");
+            if (orderId != null) {
+                lookupOrder = Order.valueOf(orderId);
+            }
             show(Screen.valueOf(savedInstanceState.getString("screen")));
         }
     }
@@ -50,6 +55,9 @@ public final class LogisticsActivity extends Activity {
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putString("screen", screen.name());
+        if (lookupOrder != null) {
+            state.putString("lookup_order", lookupOrder.name());
+        }
     }
 
     @Override
@@ -63,8 +71,9 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void displayIntent(Intent intent) {
-        show(intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
-                ? Screen.LOOKUP : Screen.HOME);
+        boolean isLookup = intent != null && Intent.ACTION_VIEW.equals(intent.getAction());
+        lookupOrder = isLookup ? resolveOrder(intent.getData()) : null;
+        show(isLookup ? Screen.LOOKUP : Screen.HOME);
     }
 
     private void show(Screen next) {
@@ -76,7 +85,7 @@ public final class LogisticsActivity extends Activity {
         }
         switch (next) {
             case HOME -> showHome();
-            case LOOKUP -> showLookup(resolveOrder(getIntent().getData()));
+            case LOOKUP -> showLookup(lookupOrder);
             case LOGIN -> showLogin();
             case VERIFY -> showVerification();
             case CONTINUE -> showContinue();
