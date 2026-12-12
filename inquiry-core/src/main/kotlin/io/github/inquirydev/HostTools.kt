@@ -1,5 +1,7 @@
 package io.github.inquirydev
 
+import java.security.MessageDigest
+import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,8 +14,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.serializer
 
 data class ToolDefinition(val name: String, val description: String, val schema: String)
-
-enum class Approval { None, Required }
 
 /** Only include text that may be disclosed to the model. */
 class ToolFailure(val publicReason: String) : Exception(publicReason)
@@ -29,18 +29,26 @@ class HostTools {
         schema: String,
         approval: Approval = Approval.None,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, schema, approval, true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
+    ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
 
     @Synchronized
     fun remove(name: String): Boolean = entries.remove(name) != null
 
     internal class Entry(
         val definition: ToolDefinition,
-        val approval: Approval,
+        val approval: ApprovalPolicy,
         val timeoutMillis: Long,
         val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
-    )
+    ) {
+        // Changes to the advertised contract or fixed consequence require a fresh choice.
+        val approvalKey by lazy {
+            val contract = Json.encodeToString(
+                listOf(definition.name, definition.description, definition.schema, approval.fixed),
+            )
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(contract.toByteArray()))
+        }
+    }
 
     private val entries = mutableMapOf<String, Entry>()
 
@@ -55,6 +63,21 @@ class HostTools {
         name: String,
         description: String,
         approval: Approval = Approval.None,
+        timeoutMillis: Long,
+        noinline handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler, timeoutMillis)
+
+    inline fun <reified A : Any, reified R> register(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
+        noinline handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler)
+
+    inline fun <reified A : Any, reified R> register(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
         timeoutMillis: Long,
         noinline handler: suspend (A) -> R,
     ) = registerTyped(name, description, approval, serializer<A>(), serializer<R>(), handler, timeoutMillis)
@@ -75,6 +98,27 @@ class HostTools {
         name: String,
         description: String,
         approval: Approval,
+        arguments: KSerializer<A>,
+        result: KSerializer<R>,
+        handler: suspend (A) -> R,
+        timeoutMillis: Long,
+    ) = registerTyped(name, description, ApprovalPolicy(approval), arguments, result, handler, timeoutMillis)
+
+    @PublishedApi
+    internal fun <A, R> registerTyped(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
+        arguments: KSerializer<A>,
+        result: KSerializer<R>,
+        handler: suspend (A) -> R,
+    ) = registerTyped(name, description, approval, arguments, result, handler, DEFAULT_TOOL_TIMEOUT_MILLIS)
+
+    @PublishedApi
+    internal fun <A, R> registerTyped(
+        name: String,
+        description: String,
+        approval: ApprovalPolicy,
         arguments: KSerializer<A>,
         result: KSerializer<R>,
         handler: suspend (A) -> R,
@@ -103,12 +147,28 @@ class HostTools {
         handler: suspend (JsonObject) -> JsonElement?,
     ) = register(name, description, schema, approval, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
 
-    @Synchronized
     fun register(
         name: String,
         description: String,
         schema: String,
         approval: Approval = Approval.None,
+        timeoutMillis: Long,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = register(name, description, schema, ApprovalPolicy(approval), timeoutMillis, handler)
+
+    fun register(
+        name: String,
+        description: String,
+        schema: String,
+        approval: ApprovalPolicy,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = register(name, description, schema, approval, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
+
+    fun register(
+        name: String,
+        description: String,
+        schema: String,
+        approval: ApprovalPolicy,
         timeoutMillis: Long,
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, approval, false, timeoutMillis, handler)
@@ -118,7 +178,7 @@ class HostTools {
         name: String,
         description: String,
         schema: String,
-        approval: Approval,
+        approval: ApprovalPolicy,
         screen: Boolean,
         timeoutMillis: Long,
         handler: suspend (JsonObject) -> JsonElement?,
@@ -134,11 +194,40 @@ class HostTools {
     @Synchronized
     internal fun snapshot(disabled: Set<String>) = entries.filterKeys { it !in disabled }
 
-    internal suspend fun execute(name: String, arguments: JsonObject, entry: Entry?): ToolResult {
+    internal suspend fun dispatch(
+        task: TaskHandle,
+        call: ToolCall,
+        arguments: JsonObject,
+        entry: Entry?,
+    ): ToolResult {
+        val name = call.name
         if (entry == null || synchronized(this) { entries[name] !== entry }) {
             return ToolResult(error = "Tool not found")
         }
-        if (entry.approval == Approval.Required) return ToolResult(error = "Approval required")
+        val action = name to arguments
+        if (action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
+        val approval = entry.approval
+        if (approval.mode == Approval.Required && !task.authorizations.allows(entry, task.id)) {
+            val message = try {
+                approval.fixed ?: approval.message?.invoke(arguments) ?: entry.definition.description
+            } catch (_: Exception) {
+                return ToolResult(error = "Invalid arguments")
+            }
+            if (message.isBlank()) return ToolResult(error = "Invalid approval message")
+            // Approval consumes the Task deadline. The handler's timeout starts in execute().
+            val decision = task.requestApproval(call, message, entry) {
+                synchronized(this) { entries[name] === entry }
+            }
+            if (decision == ApprovalDecision.Reject) {
+                task.rejectedCalls += action
+                return ToolResult(error = "Rejected", rejected = true)
+            }
+        }
+        return execute(name, arguments, entry)
+    }
+
+    private suspend fun execute(name: String, arguments: JsonObject, entry: Entry): ToolResult {
+        if (synchronized(this) { entries[name] !== entry }) return ToolResult(error = "Tool not found")
         currentCoroutineContext().ensureActive()
         return try {
             withTimeoutOrNull(entry.timeoutMillis) {

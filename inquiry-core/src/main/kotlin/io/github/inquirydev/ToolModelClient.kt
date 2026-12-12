@@ -204,7 +204,7 @@ internal suspend fun runModelLoop(
                 val result = if (call.name in request.disabledHostTools) {
                     ToolResult(error = "Tool disabled")
                 } else {
-                    tools.execute(call.name, arguments, offered[call.name])
+                    tools.dispatch(task, call, arguments, offered[call.name])
                 }
                 ToolExchange(call, result)
             }

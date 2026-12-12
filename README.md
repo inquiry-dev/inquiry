@@ -1,6 +1,6 @@
 # Inquiry
 
-The Android sample runs local, scripted Model Clients. They can search meeting notes, ask a question or echo an instruction. The screen shows steps and usage, counting whitespace-separated words as tokens. Running the app requires no network or credentials.
+The Android sample runs local, scripted Model Clients. They can search meeting notes, propose a note edit, ask a question or echo an instruction. The screen shows steps and usage, counting whitespace-separated words as tokens. Running the app requires no network or credentials.
 
 ## Build
 
@@ -40,7 +40,7 @@ inquiry.tools.register<Lookup, List<String>>("lookup", "Find titles") { args ->
 
 The schema uses serialized field names and omits optional fields from `required`. The Kotlin serializer supplies defaults when decoding arguments. For a hand-written schema use `register(name, description, schema)` with a suspending handler that accepts a `JsonObject` and returns a `JsonElement` or null for completion. The schema describes the input to the model. Validate application constraints in the handler. Typed handlers can return any serializable value, including `Unit` for completion.
 
-Handlers run on `Dispatchers.Default`. Switch dispatcher for blocking I/O. Throw `ToolFailure` only with a reason safe to share with the model. Other handler exceptions produce a generic error. Both registration forms accept `approval = Approval.Required`, which prevents execution while approval interaction is unavailable. The default is `Approval.None`.
+Handlers run on `Dispatchers.Default`. Switch dispatcher for blocking I/O. Throw `ToolFailure` only with a reason safe to share with the model. Other handler exceptions produce a generic error. Both registration forms default to `Approval.None`.
 
 Register a `ToolModelClient` to receive the instruction, visible definitions and prior call results. Emit text and complete calls in order. The Harness dispatches calls only after generation returns successfully. Keep untrusted results separate from instructions when translating requests. A text-only `ModelClient` can still run when no tools are visible. Set `TaskRequest.disabledHostTools` to a set of names to exclude from that Task, or call `inquiry.tools.remove(name)` to unregister a tool.
 
@@ -63,6 +63,46 @@ The default is 50 model calls, with no token cap or overall timeout. Each call c
 Each handler gets 60 seconds by default. Set `timeoutMillis` on either form of `register` to change it. A timeout cancels the handler and reports a tool failure to the model. Use cancellable suspending operations and let coroutine cancellation propagate. Three consecutive failures of the same tool with equal JSON arguments stop the Task with `LimitReached`. A success, another tool, changed arguments or a user refusal breaks the streak. A handler can signal a refusal with `throw ToolRejection()`. The model receives `User refused` and `rejected = true`.
 
 If a retryable stream breaks after receiving text or tool data, a Model Client should throw `PartialModelResponseException()` even if it has held back an incomplete call. The Harness discards that response and retries up to three times after 100, 200 and 400 ms. Earlier completed tools stay in history. Connection retries before content arrives belong to the client. Other model errors end the Task without a Harness retry.
+
+## Approve a Host Tool
+
+Tap **Edit the December 10 note** in the sample. Check the current text and the proposed change before allowing or rejecting it. The script toggles the pickup time. **Forget saved note approval** removes a remembered Always choice.
+
+[View the SDK dialog](docs/examples/host-tool-approval.png). This is a Robolectric native rendering of the running sample's dialog content at 336 dp on API 26. To reproduce it, set `INQUIRY_APPROVAL_PREVIEW` to an absolute PNG path in an existing writable directory and run `./gradlew :host-app:testCoreDebugUnitTest --tests '*ApprovalDialogTest' --rerun-tasks`. The test draws the live Android view after Activity recreation. The image excludes the surrounding Activity and system decorations.
+
+Use `Approval.Required` to show the tool description, or supply a fixed message such as `Approval.Required("Replace the draft")`. To describe the specific change, generate a message from the JSON arguments. The same option works with typed registration.
+
+```kotlin
+inquiry.tools.register<EditNote, Unit>(
+    "edit_note",
+    "Replace the text of one note",
+    approval = Approval.Required(ApprovalScope.Task) { args ->
+        val edit = Json.decodeFromJsonElement<EditNote>(args)
+        "Replace ${edit.original.text} with ${edit.replacement}?"
+    },
+) { edit -> notes.replaceIfUnchanged(edit) }
+```
+
+Describe the actual consequence and recheck mutable data in the handler. Use stable, distinct names for different actions. Changing the description, schema or fixed message invalidates a remembered choice. Use a new name when changing a handler's meaning or the behavior of a message generator.
+
+Launch `task.showApprovals(activity)` on the main thread in a screen coroutine scope, then cancel that scope when the screen is destroyed. Reattach to the Task and collect again on recreation. The SDK dialog shows only the permitted durations. **Just once** is selected initially.
+
+For a custom screen, observe `task.state` or start with the `pendingApproval` in the `observe()` snapshot. Follow `ApprovalRequested`, `ApprovalResolved` and `Finished` events. Display the tool name, message and choices up to `request.maximum`. Capture the displayed request's ID in each button callback.
+
+```kotlin
+task.respond(request.id, ApprovalDecision.Allow()) // Once
+// Or, for the Reject button
+task.respond(request.id, ApprovalDecision.Reject)
+```
+
+Each button submits one decision. The first valid reply returns `AnswerResult.Applied`. Stale, duplicate, expired and cancelled replies return `NoLongerPending`. An over-limit scope throws `IllegalArgumentException` and leaves the request pending. A question uses `answer` and cannot authorize a tool.
+
+- `Once` is the default maximum and covers only this call.
+- `Task` permits later calls to this tool with any arguments until the live Task ends.
+- `Always` also covers future Tasks. Supply a private record directory to persist it across launches. Without a directory it lasts for the Inquiry instance.
+- Use `inquiry.authorizations.list()` and `inquiry.authorizations.revoke(grant.id)` to manage remembered choices. Revocation takes effect on the next call.
+
+Approval waits have no default deadline. Waiting counts toward the total Task deadline. The tool timeout starts when the handler runs. Set a positive `TaskRequest.approvalTimeoutMillis` to limit each wait. Expiry and refusal both skip execution and return the same rejected result to the model. Repeating the same tool and arguments during that Task returns the rejection again without another prompt.
 
 ## Follow a Task
 
@@ -88,7 +128,7 @@ Questions wait indefinitely by default (`Long.MAX_VALUE` in `questionTimeoutMill
 
 ## Inspect and cancel Tasks
 
-Use one application-scoped `Inquiry`. All instances in the Host App process take turns in submission order. A Task waiting for a User answer keeps its turn. Other Tasks stay queued until it finishes, expires or is cancelled.
+Use one application-scoped `Inquiry`. All instances in the Host App process take turns in submission order. A Task waiting for a User answer or Host Tool Approval keeps its turn. Other Tasks stay queued until it finishes, expires or is cancelled.
 
 From a coroutine, call `inquiry.queue()` for queued records in order, or `inquiry.unfinished()` to include running and interrupted Tasks. Check `isQueued` on a record or a handle's current state. Each instance sees its own store. Instances using the same directory can inspect and cancel each other's Tasks. Use the submitting instance to reattach to a live handle and answer a question. After a process restart, reading saved work or submitting a new Task never restarts that work.
 
@@ -96,11 +136,11 @@ Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A ru
 
 ## Continue a Conversation
 
-Call `inquiry.followUp(previousTaskId, TaskRequest(question, modelClientId))` from a coroutine. Supply the exact Task displayed on the screen. A `FollowUpResult.Started` contains a new `task` with its own ID, request, steps and usage. Its `conversationId` matches the original Task. Use the new request to set the tool scope and model. The Harness carries history forward without copying prior Task settings or permissions.
+Call `inquiry.followUp(previousTaskId, TaskRequest(question, modelClientId))` from a coroutine. Supply the exact Task displayed on the screen. A `FollowUpResult.Started` contains a new `task` with its own ID, request, steps and usage. Its `conversationId` matches the original Task. Use the new request to set the tool scope and model. The successor joins the same queue as a submission. It starts with its own limits and tool scope. Task-scoped approvals end with the previous Task. An unrevoked Always choice can still apply.
 
 `NotLatest.latestTaskId` lets the screen show which Task came next. Review the latest result before asking another question. `Unfinished` means the selected Task has no saved terminal result. `Unavailable` means the record could not be found or the append could not be saved.
 
-Use a `ToolModelClient` for follow-ups. Keep `ModelRequest.systemInstruction`, the current `instruction`, earlier `conversation` turns and this Task's tool `history` separate when sending input to a model. Earlier steps contain model text and untrusted tool exchanges. An excerpt has the same source as the original. Historical calls are never dispatched again.
+Use a `ToolModelClient` for follow-ups. Keep `ModelRequest.systemInstruction`, the current `instruction`, earlier `conversation` turns and this Task's tool `history` separate when sending input to a model. Earlier steps contain model text and untrusted tool exchanges. Both built-in clients send direct User answers separately from tool results, including when the Harness summarizes older results. An excerpt has the same source as the original. Historical calls are never dispatched again.
 
 Set `contextWindowTokens` to the model's window size. Near 80% of that window, the Harness extracts short summaries of earlier steps using reported usage or an estimate of four UTF-8 bytes per token. Long tool results can also be truncated. Check `ToolResult.format` before decoding a structured result. For a screen observation registered with `tools.registerScreen`, the request keeps the latest screen and marks older ones as omitted. These changes affect model input only.
 
@@ -115,4 +155,4 @@ val inquiry = Inquiry(
 )
 ```
 
-The SDK writes the instruction, Model Client ID, disabled Host Tool names, Conversation links, step text, tool call IDs, questions, answers, completed tool exchanges and terminal result to this directory as plain JSON. Keep credentials and sensitive data out of instructions, tool arguments, results and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.
+The SDK writes the instruction, Model Client ID, disabled Host Tool names, Conversation links, step text, tool call IDs, questions, answers, pending approval messages, remembered Always choices, completed tool exchanges and terminal result to this directory as plain JSON. Keep credentials and sensitive data out of instructions, tool arguments, results and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.

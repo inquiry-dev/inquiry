@@ -163,7 +163,11 @@ class QuestionToolTest {
         assertEquals(1, requests.size)
         assertEquals(1, requests.first().tools.count { it.name == ask.name })
         val screen = requireNotNull(inquiry.get(task.id))
+        assertEquals(AnswerResult.NoLongerPending, task.respond(question.id, ApprovalDecision.Allow()))
         assertEquals(AnswerResult.Applied, screen.answer(question.id, "Yes, send"))
+        val approval = task.state.first { it.pendingApproval != null }.pendingApproval!!
+        assertEquals(AnswerResult.NoLongerPending, task.respond(question.id, ApprovalDecision.Allow()))
+        assertEquals(AnswerResult.Applied, task.respond(approval.id, ApprovalDecision.Reject))
         assertEquals(AnswerResult.NoLongerPending, task.answer(question.id, "Again"))
         assertEquals(TaskResult.Completed("Done", emptyList(), emptyList(), 2, TokenUsage(4, 2)), task.awaitResult())
         assertEquals(1, writes.get())
@@ -171,7 +175,7 @@ class QuestionToolTest {
         assertEquals(ask, history.first().call)
         assertNull(history.first().result.value)
         assertEquals(JsonPrimitive(1), history[1].result.value)
-        assertEquals("Approval required", history[2].result.error)
+        assertEquals("Rejected", history[2].result.error)
         val answer = UserAnswer(question.id, "Yes, send")
         assertEquals(listOf(answer, null, null), history.map { it.userAnswer })
         val updates = events.await().filterIsInstance<TaskEvent.Tool>().filter { it.toolCallId == ask.id }

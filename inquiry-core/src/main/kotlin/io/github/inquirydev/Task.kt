@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class TaskRequest(
@@ -33,7 +34,48 @@ data class TaskRequest(
     /** A positive timeout per question. Long.MAX_VALUE waits until answered or cancelled. */
     val questionTimeoutMillis: Long = Long.MAX_VALUE,
     val limits: TaskLimits = TaskLimits(),
+    val approvalTimeoutMillis: Long = Long.MAX_VALUE,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        instruction: String,
+        modelClientId: String,
+        disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long = Long.MAX_VALUE,
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, TaskLimits(), approvalTimeoutMillis)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+        approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component5")
+    fun approvalTimeoutMillisComponent(): Long = approvalTimeoutMillis
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        instruction: String,
+        modelClientId: String,
+        disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long = Long.MAX_VALUE,
+        limits: TaskLimits = TaskLimits(),
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, Long.MAX_VALUE)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+        limits: TaskLimits = this.limits,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+
     // Preserve the original constructors and copy defaults for already compiled callers.
     @JvmOverloads
     constructor(instruction: String, modelClientId: String, disabledHostTools: Set<String> = emptySet()) :
@@ -57,7 +99,7 @@ data class TaskRequest(
         instruction: String = this.instruction,
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -65,7 +107,7 @@ data class TaskRequest(
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -73,7 +115,7 @@ data class TaskRequest(
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
         limits: TaskLimits = this.limits,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits)
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
 
     // Older limits-only clients destructured the fourth field as TaskLimits.
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
@@ -81,6 +123,7 @@ data class TaskRequest(
     fun limitsComponent(): TaskLimits = limits
 
     init {
+        require(approvalTimeoutMillis > 0) { "The approval timeout must be positive" }
         require(questionTimeoutMillis > 0) { "The question timeout must be positive" }
     }
 }
@@ -138,6 +181,7 @@ sealed interface TaskEvent {
         val text: String,
         val steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
         val pendingQuestion: UserQuestion? = null,
+        val pendingApproval: ApprovalRequest? = null,
     ) : TaskEvent {
         constructor(
             step: Int,
@@ -146,8 +190,24 @@ sealed interface TaskEvent {
         ) : this(step, text, steps, null)
 
         @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+        constructor(
+            step: Int,
+            text: String,
+            steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
+            pendingQuestion: UserQuestion? = null,
+        ) : this(step, text, steps, pendingQuestion, null)
+
+        @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+        fun copy(
+            step: Int = this.step,
+            text: String = this.text,
+            steps: List<TaskStep> = this.steps,
+            pendingQuestion: UserQuestion? = this.pendingQuestion,
+        ) = Snapshot(step, text, steps, pendingQuestion, pendingApproval)
+
+        @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
         fun copy(step: Int = this.step, text: String = this.text, steps: List<TaskStep> = this.steps) =
-            Snapshot(step, text, steps, pendingQuestion)
+            Snapshot(step, text, steps, pendingQuestion, pendingApproval)
 
         override val stepId: Int get() = step
     }
@@ -168,6 +228,17 @@ sealed interface TaskEvent {
 
         data class Result(override val stepId: Int, override val toolCallId: String, val result: ToolResult) : Tool
     }
+
+    data class ApprovalRequested(val request: ApprovalRequest, override val stepId: Int) : Tool {
+        override val toolCallId: String get() = request.toolCallId
+    }
+
+    data class ApprovalResolved(
+        val requestId: String,
+        val decision: ApprovalDecision,
+        override val toolCallId: String,
+        override val stepId: Int,
+    ) : Tool
 
     data class QuestionAsked(val question: UserQuestion, override val stepId: Int) : Tool {
         override val toolCallId: String get() = question.toolCallId
@@ -192,9 +263,28 @@ data class TaskState(
     val isInterrupted: Boolean = false,
     val pendingQuestion: UserQuestion? = null,
     val isQueued: Boolean = false,
+    val pendingApproval: ApprovalRequest? = null,
 ) {
     constructor(steps: List<TaskStep>, result: TaskResult?, isInterrupted: Boolean = false) :
         this(steps, result, isInterrupted, null, false)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        steps: List<TaskStep>,
+        result: TaskResult?,
+        isInterrupted: Boolean = false,
+        pendingQuestion: UserQuestion? = null,
+        isQueued: Boolean = false,
+    ) : this(steps, result, isInterrupted, pendingQuestion, isQueued, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        isInterrupted: Boolean = this.isInterrupted,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+        isQueued: Boolean = this.isQueued,
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -209,7 +299,7 @@ data class TaskState(
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
         isInterrupted: Boolean = this.isInterrupted,
-    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued)
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -217,7 +307,7 @@ data class TaskState(
         result: TaskResult? = this.result,
         isInterrupted: Boolean = this.isInterrupted,
         pendingQuestion: UserQuestion? = this.pendingQuestion,
-    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued)
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval)
 
     val step: Int get() = steps.lastOrNull()?.stepId ?: 0
     val text: String get() = steps.joinToString("") { it.text }
@@ -297,7 +387,34 @@ data class TaskRecord(
     val queueOrder: Long? = null,
     val conversationId: String = id,
     val previousTaskId: String? = null,
+    val pendingApproval: ApprovalRequest? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        id: String,
+        request: TaskRequest,
+        steps: List<TaskStep> = emptyList(),
+        result: TaskResult? = null,
+        pendingQuestion: UserQuestion? = null,
+        queueOrder: Long? = null,
+        pendingApproval: ApprovalRequest? = null,
+    ) : this(id, request, steps, result, pendingQuestion, queueOrder, id, null, pendingApproval)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+        queueOrder: Long? = this.queueOrder,
+        pendingApproval: ApprovalRequest? = this.pendingApproval,
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component7")
+    fun pendingApprovalComponent(): ApprovalRequest? = pendingApproval
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         id: String,
@@ -316,7 +433,7 @@ data class TaskRecord(
         result: TaskResult? = this.result,
         conversationId: String = this.conversationId,
         previousTaskId: String? = this.previousTaskId,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     @JvmName("component5")
@@ -344,7 +461,7 @@ data class TaskRecord(
         result: TaskResult? = this.result,
         pendingQuestion: UserQuestion? = this.pendingQuestion,
         queueOrder: Long? = this.queueOrder,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
 
     val isQueued: Boolean get() = queueOrder != null
 
@@ -366,7 +483,7 @@ data class TaskRecord(
         request: TaskRequest = this.request,
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -375,13 +492,14 @@ data class TaskRecord(
         steps: List<TaskStep> = this.steps,
         result: TaskResult? = this.result,
         pendingQuestion: UserQuestion? = this.pendingQuestion,
-    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId)
+    ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
 }
 
 class TaskHandle internal constructor(
     internal val initial: TaskRecord,
     private val records: TaskRecords? = null,
 ) {
+    internal val authorizations get() = checkNotNull(records).authorizations
     val id: String = initial.id
     val conversationId: String = initial.conversationId
     val previousTaskId: String? = initial.previousTaskId
@@ -407,6 +525,7 @@ class TaskHandle internal constructor(
         isInterrupted = records == null && initial.result == null,
         pendingQuestion = initial.pendingQuestion,
         isQueued = records != null || initial.isQueued,
+        pendingApproval = initial.pendingApproval,
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
@@ -432,6 +551,85 @@ class TaskHandle internal constructor(
     suspend fun awaitResult(): TaskResult {
         check(!state.value.isInterrupted) { "An interrupted Task has no result" }
         return result.await()
+    }
+
+    // The loop dispatches serially. JSON object equality ignores key order and whitespace.
+    internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
+
+    private class WaitingApproval(
+        val owner: Job,
+        val request: ApprovalRequest,
+        val deadline: TimeMark?,
+        val entry: HostTools.Entry,
+        val stillRegistered: () -> Boolean,
+    ) {
+        val reply = CompletableDeferred<ApprovalDecision>()
+    }
+
+    private var waitingApproval: WaitingApproval? = null
+
+    suspend fun respond(requestId: String, decision: ApprovalDecision): AnswerResult = mutate {
+        val request = current.pendingApproval
+        val wait = waitingApproval
+        if (request == null || request.id != requestId || wait == null ||
+            !execution.isActive || !wait.owner.isActive || wait.deadline?.hasPassedNow() == true
+        ) {
+            return@mutate AnswerResult.NoLongerPending
+        }
+        require(decision !is ApprovalDecision.Allow || decision.scope <= request.maximum)
+        if (!wait.stillRegistered()) {
+            resolve(wait, ApprovalDecision.Reject)
+            return@mutate AnswerResult.NoLongerPending
+        }
+        resolve(wait, decision)
+        AnswerResult.Applied
+    }
+
+    private suspend fun resolve(wait: WaitingApproval, decision: ApprovalDecision) {
+        val request = wait.request
+        val next = current.copy(pendingApproval = null)
+        save(next)
+        waitingApproval = null
+        if (decision is ApprovalDecision.Allow) {
+            try {
+                authorizations.remember(request, decision.scope, id, wait.entry)
+            } catch (error: Exception) {
+                wait.reply.completeExceptionally(error)
+                throw error
+            }
+        }
+        deliver(next, TaskEvent.ApprovalResolved(request.id, decision, request.toolCallId, current.step))
+        wait.reply.complete(decision)
+    }
+
+    internal suspend fun requestApproval(
+        call: ToolCall,
+        message: String,
+        entry: HostTools.Entry,
+        stillRegistered: () -> Boolean,
+    ): ApprovalDecision {
+        val owner = currentCoroutineContext().job
+        val wait = mutate {
+            execution.ensureActive()
+            check(current.result == null && waitingApproval == null && waitingAnswer == null)
+            val timeout = initial.request.approvalTimeoutMillis
+            val now = System.currentTimeMillis()
+            val expiresAt = if (now > Long.MAX_VALUE - timeout) Long.MAX_VALUE else now + timeout
+            val deadline = if (timeout == Long.MAX_VALUE) null else TimeSource.Monotonic.markNow() + timeout.milliseconds
+            val request = ApprovalRequest(
+                UUID.randomUUID().toString(), call.id, call.name, message, entry.approval.maximum, expiresAt,
+            )
+            persist(current.copy(pendingApproval = request), TaskEvent.ApprovalRequested(request, current.step))
+            WaitingApproval(owner, request, deadline, entry, stillRegistered).also { waitingApproval = it }
+        }
+        val deadline = wait.deadline ?: return wait.reply.await()
+        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutate {
+            // A reply accepted before expiry may still have been saving when the timer fired.
+            if (wait.reply.isCompleted) return@mutate wait.reply.await()
+            if (waitingApproval !== wait) throw CancellationException("The Task has finished")
+            resolve(wait, ApprovalDecision.Reject)
+            ApprovalDecision.Reject
+        }
     }
 
     /** Accept one nonblank reply to the current live question. */
@@ -494,7 +692,11 @@ class TaskHandle internal constructor(
         val inbox = Channel<TaskEvent>(Channel.UNLIMITED)
         synchronized(observers) {
             if (includeSnapshot) {
-                inbox.trySend(TaskEvent.Snapshot(current.step, current.text, current.steps, current.pendingQuestion))
+                inbox.trySend(
+                    TaskEvent.Snapshot(
+                        current.step, current.text, current.steps, current.pendingQuestion, current.pendingApproval,
+                    ),
+                )
             }
             val end = current.result
             if (end == null && !current.isInterrupted) {
@@ -544,9 +746,10 @@ class TaskHandle internal constructor(
 
     internal suspend fun finish(result: TaskResult) = mutate {
         if (current.result != null) return@mutate
-        val terminal = current.copy(result = result, pendingQuestion = null, isQueued = false)
+        val terminal = current.copy(result = result, pendingQuestion = null, isQueued = false, pendingApproval = null)
         persist(terminal, TaskEvent.Finished(result, current.step))
         waitingAnswer = null
+        waitingApproval = null
     }
 
     // Once a transition starts, finish publishing it even if the calling screen goes away.
@@ -557,9 +760,17 @@ class TaskHandle internal constructor(
         }
 
     private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
-        val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion)
-        checkNotNull(records).save(record)
+        save(next)
+        if (next.result != null) authorizations.endTask(id)
         deliver(next, event, following)
+    }
+
+    private suspend fun save(next: TaskState) {
+        val record = initial.copy(
+            steps = next.steps, result = next.result,
+            pendingQuestion = next.pendingQuestion, pendingApproval = next.pendingApproval,
+        )
+        checkNotNull(records).save(record)
     }
 
     // A streamed prefix was visible before the client reported a broken response.
@@ -568,7 +779,7 @@ class TaskHandle internal constructor(
         execution.ensureActive()
         if (current.steps.last().text.isEmpty()) return@mutate
         val next = updateStep(current.step) { copy(text = "") }
-        persist(next, TaskEvent.Snapshot(next.step, next.text, next.steps, next.pendingQuestion))
+        persist(next, TaskEvent.Snapshot(next.step, next.text, next.steps, next.pendingQuestion, next.pendingApproval))
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {
@@ -581,7 +792,9 @@ class TaskHandle internal constructor(
         if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
         waitingAnswer = null
-        val terminal = current.copy(result = failure, pendingQuestion = null, isQueued = false)
+        waitingApproval = null
+        authorizations.endTask(id)
+        val terminal = current.copy(result = failure, pendingQuestion = null, isQueued = false, pendingApproval = null)
         deliver(terminal, TaskEvent.Finished(failure, current.step))
     }
 

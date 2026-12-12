@@ -17,6 +17,7 @@ sealed interface FollowUpResult {
 
 class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
     val tools = HostTools()
+    val authorizations get() = queue.records.authorizations
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
     private val tasks = ConcurrentHashMap<String, TaskHandle>()

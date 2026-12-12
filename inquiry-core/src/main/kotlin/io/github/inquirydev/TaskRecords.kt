@@ -17,6 +17,8 @@ import kotlinx.serialization.json.Json
 
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
+    val authorizations = Authorizations(directory)
+
     class WriteFailure(cause: IOException) : IOException(cause)
 
     private val memory = ConcurrentHashMap<String, TaskRecord>()
@@ -38,7 +40,12 @@ internal class TaskRecords(private val directory: File?) {
     // a second write to a head index that could be lost between saves.
     private fun successor(id: String) = UUID.nameUUIDFromBytes("follow-up/$id".toByteArray()).toString()
 
-    suspend fun append(id: String, request: TaskRequest, order: Long?, start: (TaskRecord) -> TaskHandle): FollowUpResult =
+    suspend fun append(
+        id: String,
+        request: TaskRequest,
+        order: Long?,
+        start: (TaskRecord) -> TaskHandle,
+    ): FollowUpResult =
         withContext(Dispatchers.IO) {
             val parent = read(id) ?: return@withContext FollowUpResult.Unavailable
             if (parent.result == null) return@withContext FollowUpResult.Unfinished

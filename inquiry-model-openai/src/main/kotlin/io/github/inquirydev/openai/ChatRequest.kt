@@ -3,8 +3,8 @@ package io.github.inquirydev.openai
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolResult
-import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive

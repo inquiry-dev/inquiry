@@ -49,9 +49,11 @@ private fun ModelRequest.estimatedBytes(exchanges: List<ToolExchange>): Long {
     fun String.bytes() = toByteArray().size.toLong()
     return systemInstruction.bytes() + instruction.bytes() +
         tools.sumOf { it.name.bytes() + it.description.bytes() + it.schema.bytes() } +
-        conversation.sumOf { turn -> turn.instruction.bytes() + turn.steps.sumOf { step ->
-            step.text.bytes() + step.remainingAnswers.sumOf { it.text.bytes() }
-        } } +
+        conversation.sumOf { turn ->
+            turn.instruction.bytes() + turn.steps.sumOf { step ->
+                step.text.bytes() + step.remainingAnswers.sumOf { it.text.bytes() }
+            }
+        } +
         exchanges.sumOf {
             it.call.name.bytes() + it.call.arguments.bytes() +
                 (it.result.error ?: it.result.value.toString()).bytes() + (it.userAnswer?.text?.bytes() ?: 0L)

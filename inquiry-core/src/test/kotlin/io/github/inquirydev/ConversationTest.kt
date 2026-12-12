@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -174,14 +175,18 @@ class ConversationTest {
         reopened.tools.register("send", "Send", "{}", Approval.Required) { writes++; null }
         reopened.tools.register("post", "Post", "{}") { writes++; null }
         val next = reopened.followUp(task.id, TaskRequest("How many?", "check", setOf("post")))
-        (next as FollowUpResult.Started).task.awaitResult()
+        val child = (next as FollowUpResult.Started).task
+        val approval = child.state.first { it.pendingApproval != null }.pendingApproval!!
+        assertEquals("send", approval.toolName)
+        assertEquals(AnswerResult.Applied, child.respond(approval.id, ApprovalDecision.Reject))
+        child.awaitResult()
         val input = inputs.first()
         assertEquals("How many?", input.instruction)
         val prior = input.conversation.single()
         assertEquals("Summarize meetings", prior.instruction)
         assertEquals(listOf(ToolExchange(call, ToolResult(note))), prior.steps.first().exchanges)
         assertTrue(prior.steps.first().exchanges.single().result.untrusted)
-        assertEquals(listOf("Approval required", "Tool disabled"), inputs.last().history.map { it.result.error })
+        assertEquals(listOf("Rejected", "Tool disabled"), inputs.last().history.map { it.result.error })
         assertEquals(0, writes)
     }
 
