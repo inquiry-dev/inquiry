@@ -12,6 +12,8 @@ import kotlinx.serialization.json.Json
 
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
+    val traces = Traces(directory?.resolve("traces"))
+
     class WriteFailure(cause: IOException) : IOException(cause)
 
     private val memory = ConcurrentHashMap<String, TaskRecord>()
@@ -43,6 +45,12 @@ internal class TaskRecords(private val directory: File?) {
                 null
             }
         }
+    }
+
+    suspend fun delete(id: String): Boolean {
+        if (directory == null) return memory.remove(id) != null
+        if (!id.matches(Regex("[0-9a-f-]{36}"))) return false
+        return withContext(Dispatchers.IO) { directory.resolve("$id.json").delete() }
     }
 
     suspend fun save(record: TaskRecord) {

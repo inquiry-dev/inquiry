@@ -287,6 +287,7 @@ class TaskHandle internal constructor(
     private val records: TaskRecords? = null,
 ) {
     val id: String = initial.id
+    internal val trace = TaskTrace(id, records?.traces)
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
         initial.steps, initial.result,
@@ -436,6 +437,13 @@ class TaskHandle internal constructor(
     private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
         val record = initial.copy(steps = next.steps, result = next.result, pendingQuestion = next.pendingQuestion)
         checkNotNull(records).save(record)
+        when (val change = following ?: event) {
+            is TaskEvent.QuestionAsked -> trace.question(change.toolCallId)
+            is TaskEvent.QuestionAnswered -> trace.answered()
+            is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
+            is TaskEvent.Finished -> trace.finish(change.result)
+            else -> Unit
+        }
         deliver(next, event, following)
     }
 
@@ -457,6 +465,7 @@ class TaskHandle internal constructor(
     internal suspend fun recordFailed() = mutate {
         if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
+        trace.finish(failure)
         waitingAnswer = null
         val terminal = current.copy(result = failure, pendingQuestion = null, isQueued = false)
         deliver(terminal, TaskEvent.Finished(failure, current.step))

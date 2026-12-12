@@ -51,6 +51,13 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     suspend fun record(id: String) = lock.withLock { records.read(id) }
     suspend fun unfinished() = lock.withLock { records.unfinished() }
 
+    suspend fun delete(id: String): Boolean = lock.withLock {
+        if (records.read(id)?.result == null) return false
+        withContext(NonCancellable) {
+            records.traces.deleteForTask(id) && records.delete(id)
+        }
+    }
+
     suspend fun cancel(id: String): Boolean {
         val execution: Deferred<TaskResult>?
         val queued: Entry?
@@ -85,6 +92,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         if (saved.result != null) return false
         return try {
             records.save(saved.copy(result = TaskResult.Cancelled, pendingQuestion = null, queueOrder = null))
+            records.traces.cancelSaved(id)
             true
         } catch (_: TaskRecords.WriteFailure) {
             false
@@ -115,6 +123,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         lastOrder = previous + 1
         try {
             records.save(entry.task.initial.copy(queueOrder = lastOrder))
+            entry.task.trace.queued()
             waiting[entry.task.id] = entry
         } catch (_: TaskRecords.WriteFailure) {
             scope.launch { entry.task.recordFailed() }
@@ -124,6 +133,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     private suspend fun start(entry: Entry) {
         try {
             records.save(entry.task.initial)
+            entry.task.trace.start()
         } catch (_: TaskRecords.WriteFailure) {
             scope.launch { entry.task.recordFailed() }
             return

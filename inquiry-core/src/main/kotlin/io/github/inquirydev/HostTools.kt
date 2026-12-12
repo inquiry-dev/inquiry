@@ -122,7 +122,10 @@ class HostTools {
         return try {
             withTimeoutOrNull(entry.timeoutMillis) {
                 ToolResult(entry.handler(arguments))
-            } ?: ToolResult(error = "Tool timed out")
+            } ?: run {
+                recordToolTimeout()
+                ToolResult(error = "Tool timed out")
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ToolFailure) {
