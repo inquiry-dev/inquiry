@@ -3,8 +3,8 @@
 *{box-sizing:border-box}body{margin:0 auto;max-width:860px;font:14px/1.6 var(--font-sans,system-ui),sans-serif;color:var(--foreground,#192730);--ink:var(--chart-2,#007663);--line:var(--border,#d6deda);--soft:var(--secondary,#eff6f4);--dim:var(--muted-foreground,#536761)}
 h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:15px}p{margin:4px 0 10px;color:var(--dim)}small{color:var(--dim)}header,.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}header{justify-content:space-between}button,select{font:inherit;font-size:13px;background:transparent;border:1px solid var(--line);color:inherit;border-radius:8px;padding:5px 9px;cursor:pointer}select{background:var(--card,#fff)}button:disabled{opacity:.7;cursor:default}button:hover:enabled{border-color:var(--ink)}.on{background:var(--ink);color:var(--background,#fff);font-weight:600}#state{display:grid;grid-template-columns:repeat(3,1fr);padding:13px 16px;gap:10px;border-radius:12px;background:var(--soft)}strong{display:block;overflow-wrap:anywhere}#note{margin:9px 0;border-left:3px solid var(--ink);padding-left:10px;min-height:24px}summary{font-weight:600;cursor:pointer;margin-bottom:6px}details{margin:12px 0}#tabs{margin:6px 0}#steps button{font-size:12px}.line{margin:14px 0 8px;border-top:1px solid var(--line);padding-top:10px}pre{background:var(--code-background,var(--soft));padding:14px;border-radius:10px;margin:0 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 var(--font-mono,monospace)}@media(max-width:490px){#state{grid-template-columns:1fr 1fr}button{padding:5px 7px}}
 </style><body>
-<header><h1>哪個 App，哪一份資料？</h1><small>Inquiry · API 互動原型</small></header>
-<p>核准後才改訂單號、替換 PDF 或換了接手者，SDK 還能交出資料嗎？試試同一個 File ID 在追問和重啟後能做什麼。</p>
+<header><h1>哪個 App，哪一份資料？</h1><small>Inquiry · API 定案原型</small></header>
+<p>File ID 已釋放，接收端還能讀完 PDF 嗎？這版把原檔、核准用的副本和已開啟的讀取分開。分享副本交出滿 24 小時後，不再允許新開啟。</p>
 <section aria-live="polite"><div id="state"></div><div id="note"></div></section>
 <details><summary>自由操作 · 展開可試任意順序</summary><div class="row" id="free"></div></details>
 <header><h2>情境演練</h2><button id="reset">重新開始</button></header>
@@ -13,32 +13,48 @@ h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:15px}p{margin:4px 0 10px;color:v
 <pre id="code"></pre>
 <small>純記憶體模擬。預設在前景，選檔步驟假設 User 已完成系統選擇。沒有實際安裝、讀檔或傳送資料。程式片段尚未編譯。</small><script>
 const exchange=(()=>{
-const names={find:'查驗接手者',hidden:'模擬查不到',grant:'允許本 Task 操作',approve:'核准這次資料',change:'改訂單號',lost:'接手者消失',send:'提示後交出',make:'產生 PDF',pick:'登記外部 PDF',read:'讀取檔案',replace:'來源內容改變',expire:'存取失效',again:'User 重新選檔',next:'追問',restore:'接回續跑',release:'釋放 ID',end:'結束 Conversation',reject:'拒絕交出'}
+const names={find:'查驗接手者',hidden:'模擬查不到',grant:'允許本 Task 操作',approve:'核准這次資料',change:'改訂單號',lost:'接手者消失',send:'提示後交出',make:'產生 PDF',pick:'登記外部 PDF',read:'讀取檔案',replace:'來源內容改變',expire:'存取失效',again:'User 重新選檔',next:'追問',restore:'接回續跑',release:'釋放 ID',end:'結束 Conversation',reject:'拒絕交出',open:'接收端開啟',timeout:'經過 24 小時',finish:'讀完並關閉',full:'模擬空間不足',limit:'超過單檔上限',revoke:'暫時授權失效',build:'建立唯讀副本',terminate:'結束 Task'}
 const paths=[
+ ['接收端還在讀',1,'結束 Conversation 會釋放 File ID。接收端已經開啟的副本會怎樣？','make find grant build approve send open terminate end read timeout open finish'],
+ ['空間不足',1,'副本無法建立時不交出原檔。騰出空間後重試，仍須先核准。','pick find grant full send build approve send'],
+ ['超過上限',1,'檔案大小不明時，複製途中才超過 Developer 設定的上限。仍可讀取原檔。','pick find grant limit send read'],
+ ['關閉與追問',1,'Task 尚未結束時無法關閉。結束後清除登記並保留歷史。','make end terminate end next'],
+ ['授權提早失效',1,'Android 暫時授權失效後，即使還沒到 24 小時也不能再次開啟。','make find grant build approve send open revoke open finish'],
  ['查物流',0,'訂單號改變後，原本的核准還能用嗎？','find grant approve change send approve send'],
  ['查不到 App',0,'第一次查詢不可見，第二次模擬 Host App 已補宣告。','hidden find grant approve send'],
  ['接手者改變',0,'已經核准，啟動前卻找不到同一個接手者。','find grant approve lost send'],
- ['分享 PDF',1,'取得檔案不等於取得分享許可。追問可沿用 ID，核准須重問。','make read find grant approve send next read find grant send approve send'],
- ['檔案被改',1,'同一個檔名，內容改了。嘗試沿用舊核准。','pick find grant approve replace send approve send'],
- ['重選與釋放',1,'原始文件在重啟後讀不到。重選取得新 ID，釋放後原檔仍在。','pick find grant approve restore expire read again read find approve send release read'],
- ['拒絕與清理',1,'拒絕只影響本次動作。結束 Conversation 後不能再讀 SDK 的副本。','make find grant reject read end read']
+ ['分享 PDF',1,'取得檔案不等於取得分享許可。追問可沿用 ID，核准須重問。','make read find grant build approve send next read find grant send build approve send'],
+ ['檔案被改',1,'同一個檔名，內容改了。嘗試沿用舊核准。','pick find grant build approve replace send build approve send'],
+ ['重選與釋放',1,'原始文件在重啟後讀不到。重選取得新 ID，釋放後原檔仍在。','pick find grant build approve restore expire read again read find build approve send release read'],
+ ['拒絕與清理',1,'拒絕只影響本次動作。結束 Conversation 後不能再讀 SDK 的副本。','make find grant build reject read terminate end read']
 ]
-function initial(file){return {file,task:1,app:file?'雲端硬碟':'物流 App',order:17,id:0,source:'',version:0,access:'無',verified:false,grant:false,ok:'',refused:'',done:false,closed:false,result:'尚未交出',info:'選擇情境，依序按亮起的按鈕。',code:file?'PDF · Kotlin':'物流 · Kotlin'}}
+function initial(file){return {file,copy:'無',reader:false,window:false,ended:false,task:1,app:file?'雲端硬碟':'物流 App',order:17,id:0,source:'',version:0,access:'無',verified:false,grant:false,ok:'',refused:'',done:false,closed:false,result:'尚未交出',info:'選擇情境，依序按亮起的按鈕。',code:file?'PDF · Kotlin':'物流 · Kotlin'}}
 const payload=s=>s.file?(s.id?'F'+s.id+' · 週報.pdf · v'+s.version:'尚無 File ID'):'訂單 A'+s.order
 function reduce(prev,a){
  const s={...prev}
- function note(info,code){return {...s,info,code:code||s.code}}
+ function note(info,code){if(['待核准','已核准'].includes(s.copy)&&['release','expire','replace','reject','restore','lost','hidden'].includes(a))s.copy='無';return {...s,info,code:code||s.code}}
  function reset(){s.ok='';s.verified=false;s.grant=false}
  function fail(){return note('unavailable · 不能確認同一接手者，未交出資料，也不自動換 App。','接手者 · Manifest')}
  const k=s.app+' / '+payload(s), fresh=s.access==='可讀'
- if(s.closed)return note('Conversation 已結束，所有 File ID 均已失效。','失效與釋放')
- if(s.file&&['make','pick','again'].includes(a)){
- if(a==='again'&&s.access!=='需重選')return note('尚無待重選的文件。')
- if(a!=='again'&&s.access!=='無')return note('已有登記。可先釋放 ID 或處理重選。')
- s.id++;s.version=1;s.source=a==='make'?'SDK 副本':'外部原檔';s.access='可讀';s.ok='';s.done=false
- return note('已登記 F'+s.id+'。模型只取得 File ID、檔名和類型。'+(a==='again'?' 舊 ID 已失效。':''),'PDF · Kotlin')
+ if(s.file&&a==='open'){
+ if(!s.window)return note('拒絕新開啟。之前已開啟的讀取不受影響。','分享期限')
+ s.reader=true;return note('接收端已開啟核准過的副本，與原 File ID 分開。','分享期限')
  }
- if(s.file&&a==='end'){reset();s.closed=true;s.access='已釋放';return note('已清理登記及 SDK 副本，外部原檔不刪除。','失效與釋放')}
+ if(s.file&&a==='revoke'&&s.window){s.window=false;s.copy='暫時授權失效';return note('接收端已無權新開啟。已開啟的讀取不強制中止。','分享期限')}
+ if(s.file&&a==='timeout'&&s.window){s.window=false;s.copy=s.reader?'已到期，仍有讀取':'已到期，待清理';return note('副本期限已到。停止新開啟，沒有強制中斷既有讀取。','分享期限')}
+ if(s.file&&a==='finish'&&s.reader){s.reader=false;if(s.copy==='已到期，仍有讀取')s.copy='已到期，待清理';return note('接收端已關閉讀取。副本到期後可由 SDK 清理。','分享期限')}
+ if(s.closed)return note('Conversation 已結束。不可追問或使用舊 File ID，歷史仍可查閱。','失效與釋放')
+ if(s.file&&a==='terminate'){s.ended=true;s.ok='';s.grant=false;if(['待核准','已核准'].includes(s.copy))s.copy='無';return note('Task 已結束，File ID 仍保留給同一 Conversation。','失效與釋放')}
+ if(s.file&&a==='end'&&!s.ended)return note('仍有尚未結束的 Task。請先完成或取消。','失效與釋放')
+ if(s.ended&&!['end','next','release','read'].includes(a))return note('這個 Task 已結束。')
+ if(s.file&&['make','pick','again'].includes(a)){
+ if(s.done)return note('本次已交出。可追問開新 Task。')
+ if(a==='again'&&s.access!=='需重選')return note('尚無待重選的文件。')
+ if(a!=='again'&&!['無','已釋放'].includes(s.access))return note('已有登記。可先釋放 ID 或處理重選。')
+ s.id++;s.version=1;s.source=a==='make'?'SDK 副本':'外部原檔';s.access='可讀';s.ok='';s.copy='無';s.done=false
+ return note('已登記 F'+s.id+'。模型只取得 File ID、檔名、類型與可取得的大小。'+(a==='again'?' 舊 ID 已失效。':''),'PDF · Kotlin')
+ }
+ if(s.file&&a==='end'){reset();s.closed=true;s.access='已釋放';return note('已釋放 File ID 並清理 SDK 所有的原檔。外部原檔與已交出的分享副本另行處理。','失效與釋放')}
  if(s.file&&a==='read')return note(fresh?'Host Tool 可讀取 F'+s.id+'，不會因此分享。':s.access==='需重選'?'NeedsReselection · 等 User 重選，不自動改用其他文件。':'沒有有效的 File ID。',fresh?'PDF · Kotlin':'失效與釋放')
  if(s.file&&a==='release'&&s.id&&s.access!=='已釋放'){s.ok='';s.access='已釋放';return note('登記失效。'+(s.source==='SDK 副本'?'清理 SDK 管理的副本。':'原始文件仍屬 User 或 Host App。'),'失效與釋放')}
  if(s.file&&['expire','replace'].includes(a)){
@@ -47,8 +63,8 @@ function reduce(prev,a){
  if(a==='expire'){s.access='需重選';return note('外部存取權失效，已清除本次核准。','失效與釋放')}
  s.version++;return note('內容變更。即使 ID 與檔名相同，也須重新核准。','分享 · Kotlin')
  }
- if(a==='next'&&s.file){if(!s.done)return note('請先完成本次交出。此演練將 Task 結束後再追問。')
- s.task++;reset();s.done=false;s.refused='';s.result='尚未交出';return note('新 Task。保留 File ID，重查存取權。上次的 Grant 和 Approval 不延續。','分享 · Kotlin')}
+ if(a==='next'&&s.file){if(!s.done&&!s.ended)return note('請先完成本次交出。此演練將 Task 結束後再追問。')
+ s.task++;reset();s.ended=false;s.copy='無';s.window=false;s.reader=false;s.done=false;s.refused='';s.result='尚未交出';return note('新 Task。保留 File ID，重查存取權。上次的 Grant 和 Approval 不延續。畫面只顯示當次分享副本。','分享 · Kotlin')}
  if(s.done)return note('本次已交出，請勿重送。')
  if(a==='restore'){s.ok='';s.verified=false;return note('交出前中斷。接回同一 Task，保留有效 Grant，重新查驗接手者與資料。','失效與釋放')}
  if(a==='hidden'||a==='lost'){reset();s.result='unavailable';return fail()}
@@ -60,16 +76,19 @@ function reduce(prev,a){
  if(!s.grant)return note('仍缺少 Target App Grant。')
  if(s.refused===k)return note('相同請求已拒絕，不再提示。')
  if(a==='reject'){s.refused=k;s.ok='';s.result='rejected';return note('本次資料沒有交出。Task 仍能執行其他操作。')}
- if(a==='approve'){s.ok=k;return note('User 已核准 '+k+'。只限這一次。')}
+ if(s.file&&['limit','full'].includes(a)&&!s.ok){s.copy='建立失敗';s.result=a==='full'?'failed · InsufficientStorage':'failed · FileTooLarge';return note('已清理未完成的副本，未顯示核准或交出原檔。Task 可繼續。','容量與錯誤')}
+ if(s.file&&a==='build'&&!s.ok){s.copy='待核准';s.result='尚未交出';return note('唯讀副本已建立，User 可核對接手者及資料。','分享期限')}
+ if(s.file&&s.copy==='建立失敗')return note('需先完整建立副本。','分享期限')
+ if(a==='approve'){if(s.file&&s.copy!=='待核准')return note('先完成這次分享的唯讀副本，再請 User 核准。','分享期限');s.ok=k;if(s.file)s.copy='已核准';return note('User 已核准 '+k+'。只限這一次。')}
  if(a==='send'){if(s.ok!==k)return note('已擋下。請 User 核准目前接手者與最終資料。')
- s.ok='';s.done=true;s.result='unconfirmed'
+ s.ok='';s.done=true;if(s.file){s.window=true;s.copy='已交出 · 24 h 內'}s.result='unconfirmed'
  return note('已重查並切換到'+s.app+'。'+(s.file?'只提供核准版本的暫時讀取權，不能宣稱分享成功。':'只開啟查詢畫面，沒有取得配送結果。'))}
  return note('此操作目前不適用。')
 }
 return {initial,reduce,names,paths,payload}
 })()
 </script><script>
-const examples={"物流 · Kotlin":"@Serializable\ndata class TrackOrder(val orderId: String)\n\nappIntegration<TrackOrder>(\n    name = \"track_order\",\n    description = \"開啟物流查詢畫面\",\n    packages = setOf(\"demo.parcel\"),\n    result = ActivityResult.Unconfirmed\n) { args ->\n    ActivityRequest.view(\n        Uri.Builder().scheme(\"parcel\").authority(\"track\")\n            .appendQueryParameter(\"id\", args.orderId).build()\n    )\n}\n// Developer 建立請求。SDK 核對資料、鎖定 Activity 並啟動。","接手者 · Manifest":"<!-- Host App 只為自己的物流整合補上查詢範圍 -->\n<queries>\n    <package android:name=\"demo.parcel\" />\n</queries>\n\n// SDK 內部示意。查無符合的 Activity 就回 unavailable。\nval intent = Intent(Intent.ACTION_VIEW, request.uri)\nval activity = verifiedActivity(intent, \"demo.parcel\")\n    ?: return unavailable()\n// 在前景交出前重查同一接手者、Grant、最終資料和本次 Approval。\nlaunchAfterChecks(intent.setComponent(activity))","交辦 · Kotlin":"val task = inquiry.tasks.submit(TaskRequest(\n    instruction = \"查詢 A17 的配送進度\",\n    modelClientId = \"cloud\",\n    integrations = setOf(\"track_order\"),\n    allowedApps = setOf(\"demo.parcel\"),\n    targetApps = mapOf(\"track_order\" to \"demo.parcel\")\n))\n// 訂單號可來自 User 或外部資料，來源由 Harness 保留。\n// 動態資料每次須核准。顯示查詢頁不代表取得了配送進度。","PDF · Kotlin":"// 在 Host Tool 內。寫入成功後才配發 File ID。\nval pdf = context.files.create(\"週報.pdf\", \"application/pdf\") {\n    output -> writeReport(output)\n}\ncontext.files.openRead(pdf.id).use { input -> checkPdf(input) }\nreturn pdf  // File ID、檔名、MIME type\n\n// 可改用現有文件，由 Host App 或 User 保有原檔\nval ref = context.files.register(documentUri)\n// 兩者都由模型以 share_file(fileId) 請求分享。","PDF · C/C++":"// inquiry-native · CMake target 為 inquiry::inquiry\n#include <inquiry/inquiry.h>\n\n// Host Tool 在工作執行緒提供已完成的 PDF。\n// SDK 從 fd 複製，呼叫方保有來源 fd。\ninquiry_file_id id;\ninquiry_file_import_fd(call, fd, \"report.pdf\", \"application/pdf\", &id);\n\nint input;\ninquiry_file_open_read(call, id, &input);\ncheck_pdf(input);\nclose(input); // 呼叫方關閉取得的讀取 fd\ninquiry_tool_complete(call, file_result_json(id));\n// file_result_json 是範例的 JSON 編碼輔助函式。\n// 此處省略錯誤分支。C 端不直接啟動 Android Activity。","分享 · Kotlin":"val task = inquiry.tasks.submit(TaskRequest(\n    instruction = \"產生週報 PDF，分享至雲端硬碟\",\n    modelClientId = \"cloud\",\n    integrations = setOf(\"share_file\", \"open_document\"),\n    allowedApps = setOf(\"demo.drive\", \"demo.documents\"),\n    targetApps = mapOf(\"share_file\" to \"demo.drive\")\n))\n// 模型只提出 share_file(fileId)。SDK 核准畫面顯示檔案及接手者。\n// SDK 交出核准版本的暫時唯讀內容，無可靠結果時回 unconfirmed。","失效與釋放":"// 不自動把不同文件接到舊 File ID\nwhen (val r = context.files.check(id)) {\n    Ready -> readById(id) // 實際開啟時仍重查\n    NeedsReselection -> requestUserSelection()\n    Released -> reportUnavailable()\n}\n// 新選擇產生新 ID，必須重新核准分享。\ncontext.files.release(id)\n// Conversation 結束時清理剩餘登記與 SDK 管理的副本。\n// 外部原檔保留。已交出的內容不可視為可收回。"}
+const examples={"物流 · Kotlin":"@Serializable\ndata class TrackOrder(val orderId: String)\n\nappIntegration<TrackOrder>(\n    name = \"track_order\",\n    description = \"開啟物流查詢畫面\",\n    packages = setOf(\"demo.parcel\"),\n    result = ActivityResult.Unconfirmed\n) { args ->\n    ActivityRequest.view(\n        Uri.Builder().scheme(\"parcel\").authority(\"track\")\n            .appendQueryParameter(\"id\", args.orderId).build()\n    )\n}\n// Developer 建立請求。SDK 核對資料、鎖定 Activity 並啟動。","接手者 · Manifest":"<!-- Host App 只為自己的物流整合補上查詢範圍 -->\n<queries>\n    <package android:name=\"demo.parcel\" />\n</queries>\n\n// SDK 內部示意。查無符合的 Activity 就回 unavailable。\nval intent = Intent(Intent.ACTION_VIEW, request.uri)\nval activity = verifiedActivity(intent, \"demo.parcel\")\n    ?: return unavailable()\n// 在前景交出前重查同一接手者、Grant、最終資料和本次 Approval。\nlaunchAfterChecks(intent.setComponent(activity))","交辦 · Kotlin":"val task = inquiry.tasks.submit(TaskRequest(\n    instruction = \"查詢 A17 的配送進度\",\n    modelClientId = \"cloud\",\n    integrations = setOf(\"track_order\"),\n    allowedApps = setOf(\"demo.parcel\"),\n    targetApps = mapOf(\"track_order\" to \"demo.parcel\")\n))\n// 訂單號可來自 User 或外部資料，來源由 Harness 保留。\n// 動態資料每次須核准。顯示查詢頁不代表取得了配送進度。","PDF · Kotlin":"data class FileRef(\n    val id: FileId, val name: String,\n    val mimeType: String, val sizeBytes: Long?\n)\n\n// 在 Host Tool 內。寫入成功後才配發 File ID。\nval pdf = context.files.create(\"週報.pdf\", \"application/pdf\") {\n    output -> writeReport(output)\n}\ncontext.files.openRead(pdf.id).use { input -> checkPdf(input) }\n// Host Tool 將 pdf 作為 FileRef 回傳。\n\n// 可改用現有文件，由 Host App 或 User 保有原檔\nval ref = context.files.register(documentUri) // 不複製原檔\n// 兩者都由模型以 share_file(fileId) 請求分享。","PDF · C/C++":"// inquiry-native · CMake target 為 inquiry::inquiry\n#include <inquiry/inquiry.h>\n#include <unistd.h>\n\n// Host Tool 在工作執行緒提供已完成的 PDF。\n// SDK 從 fd 複製，呼叫方保有來源 fd。\ninquiry_file_id id;\n// 範例先將可讀 fd 定位在資料開頭，匯入成功後才發出 ID。\ninquiry_file_import_fd(call, fd, \"report.pdf\", \"application/pdf\", &id);\n\nint input;\ninquiry_file_open_read(call, id, &input);\ncheck_pdf(input); // 只假設可以循序讀取\nclose(input); // 呼叫方關閉取得的讀取 fd\ninquiry_tool_complete(call, file_result_json(id));\n// file_result_json 是範例的 JSON 編碼輔助函式。\n// 日後在有效 Host Tool 呼叫內可用 inquiry_file_release(call, id)。\n// 此處省略錯誤分支。C 端不直接啟動 Android Activity。","分享 · Kotlin":"val task = inquiry.tasks.submit(TaskRequest(\n    instruction = \"產生週報 PDF，分享至雲端硬碟\",\n    modelClientId = \"cloud\",\n    integrations = setOf(\"share_file\", \"open_document\"),\n    allowedApps = setOf(\"demo.drive\", \"demo.documents\"),\n    targetApps = mapOf(\"share_file\" to \"demo.drive\")\n))\n// 模型只提出 share_file(fileId)。SDK 核准畫面顯示檔案及接手者。\n// SDK 交出核准版本的暫時唯讀內容，無可靠結果時回 unconfirmed。","失效與釋放":"// 不自動把不同文件接到舊 File ID\nwhen (val r = context.files.check(id)) {\n    Ready -> readById(id) // 實際開啟時仍重查\n    NeedsReselection -> requestUserSelection()\n    Released -> reportUnavailable()\n}\n// 新選擇產生新 ID，必須重新核准分享。\ncontext.files.release(id)\n// Conversation 結束時清理剩餘登記與 SDK 管理的原檔。\n// 外部原檔保留。已交出的內容不可視為可收回。\n// 所有 Task 結束後，由 Host App 明確結束 Conversation。\ninquiry.conversations.close(conversationId)\n// 有執行、等待或排隊的 Task 時拒絕關閉。\n// 關閉後歷史仍可查，不能追問。歷史刪除另行處理。","分享期限":"// SDK 以交出時間為起點，最長允許 24 小時內新開啟。\n// 1. 先串流建立不可變副本。預設無固定單檔大小上限。\n// 2. 綁定實際接手者與核准版本，只交出暫時唯讀 URI。\n// 3. 拒絕、取消或核准失效，立即清理未交出的副本。\n// 4. File ID 釋放不提前刪除已交出的分享副本。\n// 5. 暫時授權失效或滿 24 小時，拒絕新開啟。\n//    已開啟的讀取不強制中止，逾期檔案於清理時移除。","容量與錯誤":"// 示意錯誤名稱。Developer 可選設單檔上限。\n// 複製時以實際累計的位元組數檢查，未知大小也適用。\nwhen (result.reason) {\n    InsufficientStorage -> showStatus(\"空間不足\")\n    FileTooLarge -> showStatus(\"超過單檔上限\")\n    else -> showError(result.reason)\n}\n// 移除半成品，不交出原檔。Task 可選擇後續操作。"}
 const $=id=>document.getElementById(id)
 const {initial,reduce,names,paths,payload}=exchange
 let s,tab,pos
@@ -77,18 +96,18 @@ function button(title,click,active=false,disabled=false){
  const b=document.createElement('button');b.textContent=title;b.onclick=click
  if(active)b.className='on';b.disabled=disabled;return b
 }
-function start(i){tab=i;pos=0;s=initial(!!paths[i][1]);draw()}
+function start(i){tab=i;pos=0;s=initial(!!paths[i][1]);if(i<2)s.code='分享期限';draw()}
 function run(a,step){s=reduce(s,a);pos=step?pos+1:-1;draw()}
 function draw(){
  const data=[['Task '+s.task+' · 模型動作',s.file?'share_file':'track_order'],['最終資料',payload(s)],['接手者',s.app+(s.verified?' · 已查驗':' · 未查驗')],['Target App Grant',s.grant?'限本 Task':'無'],['Approval',s.ok?'單次有效':'無'],['工具結果',s.result]]
- if(s.file)data.push(['檔案來源',s.source||'未登記'],['存取狀態',s.access],['Conversation',s.closed?'已結束':'C1'])
+ if(s.file)data.push(['檔案來源',s.source||'未登記'],['存取狀態',s.access],['Conversation',s.closed?'已結束':s.ended?'C1 · Task 已結束':'C1'],['本次分享副本',s.copy],['允許新開啟',s.window?'需 Android 授權仍有效':'否'],['接收端',s.reader?'讀取中':'沒有讀取'])
  $('state').replaceChildren(...data.map(([k,v])=>{const cell=document.createElement('div'),l=document.createElement('small'),t=document.createElement('strong');l.textContent=k;t.textContent=v;cell.append(l,t);return cell}))
  $('note').textContent=s.info
  const actions=paths[tab][3].split(' ')
  $('tabs').replaceChildren(...paths.map(([name],i)=>button(name,()=>start(i),tab===i)))
  $('tip').textContent=pos<0?'自由操作中。點選情境即可重新演練。':paths[tab][2]+(pos===actions.length?'　✓ 演練完成':'')
  $('steps').replaceChildren(...actions.map((a,i)=>button((i<pos?'✓ ':i+1+' ')+names[a],()=>run(a,true),i===pos,i!==pos)))
- const free=s.file?'make pick read find grant approve reject replace lost send next restore expire again release end':'find hidden grant approve reject change lost send'
+ const free=s.file?'make pick read find grant build full limit approve reject replace lost send next restore expire again release terminate end open revoke timeout finish':'find hidden grant approve reject change lost send'
  $('free').replaceChildren(...free.split(' ').map(a=>button(names[a],()=>run(a,false))))
  $('menu').value=s.code;$('code').textContent=examples[s.code]
 }
