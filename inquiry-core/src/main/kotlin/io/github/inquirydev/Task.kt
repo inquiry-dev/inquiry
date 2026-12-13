@@ -191,30 +191,45 @@ data class TaskRequest(
     }
 }
 
-/** Model calls include retries. A null token budget or deadline means unlimited. */
+/** Model calls include retries. A null token budget, deadline or share size means unlimited. */
 @Serializable
 data class TaskLimits(
     val maxSteps: Int = 50,
     val maxTokens: Long? = null,
     val totalTimeoutMillis: Long? = null,
     val networkWaitTimeoutMillis: Long = 600_000,
+    val maxSharedFileBytes: Long? = null,
 ) {
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
-    constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null) :
-        this(maxSteps, maxTokens, totalTimeoutMillis, 600_000)
+    constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null,
+        networkWaitTimeoutMillis: Long = 600_000) :
+        this(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, null)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
         maxSteps: Int = this.maxSteps,
         maxTokens: Long? = this.maxTokens,
         totalTimeoutMillis: Long? = this.totalTimeoutMillis,
-    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis)
+        networkWaitTimeoutMillis: Long = this.networkWaitTimeoutMillis,
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null) :
+        this(maxSteps, maxTokens, totalTimeoutMillis, 600_000, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        maxSteps: Int = this.maxSteps,
+        maxTokens: Long? = this.maxTokens,
+        totalTimeoutMillis: Long? = this.totalTimeoutMillis,
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes)
 
     init {
         require(maxSteps > 0)
         require(maxTokens == null || maxTokens > 0)
         require(totalTimeoutMillis == null || totalTimeoutMillis > 0)
         require(networkWaitTimeoutMillis > 0)
+        require(maxSharedFileBytes == null || maxSharedFileBytes >= 0)
     }
 }
 

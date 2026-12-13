@@ -150,9 +150,13 @@ class MainActivity : Activity() {
             text = "Review saved tasks"
             form.addView(this)
         }
+        val shareSample = if (ShareDemo.enabled) Button(this).apply {
+            text = "Share a sample PDF"
+            form.addView(this)
+        } else null
         val launchers = listOfNotNull(
             intro, find, summarize, trackOrder, instruction, submit, questionDemo, approvalDemo,
-            review, reviewHint, recoveryDemo, savedTasks,
+            review, reviewHint, recoveryDemo, savedTasks, shareSample,
         )
         val reviewTitle = label(24f).apply {
             text = "Meeting summary"
@@ -280,6 +284,7 @@ class MainActivity : Activity() {
             review.isEnabled = enabled
             recoveryDemo.isEnabled = enabled
             offlineReview.isEnabled = enabled
+            shareSample?.isEnabled = enabled
         }
         fun showTask(id: String) {
             if (taskId == id && taskObservation?.isActive == true) return
@@ -466,6 +471,9 @@ class MainActivity : Activity() {
         }
         trackOrder?.setOnClickListener {
             showTask(inquiry.submit(requireNotNull(trackingRequest)).id)
+        }
+        shareSample?.setOnClickListener {
+            showTask(inquiry.submit(TaskRequest("Share the sample PDF", SHARE_DEMO_MODEL)).id)
         }
         fun restorePausedReview(id: String? = null) {
             if (host.review.value != Review.Idle) return

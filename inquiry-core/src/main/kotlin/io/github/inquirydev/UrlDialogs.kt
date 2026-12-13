@@ -132,7 +132,8 @@ internal fun approveDataTransfer(
     label("Original task").setTypeface(null, Typeface.BOLD)
     detail(instruction.visibleText())
     label("Data to transfer").setTypeface(null, Typeface.BOLD)
-    label("Proposed by the model. Original source unverified.", 14f)
+    label(if (handoff.name == HandoffAction.ShareFile.toolName) "Read-only copy of a file registered in this Conversation."
+        else "Proposed by the model. Original source unverified.", 14f)
     for ((name, value) in handoff.fields) {
         label(if (value.isEmpty()) "$name (empty)" else name, 14f)
         if (value.isNotEmpty()) detail(value.visibleText())

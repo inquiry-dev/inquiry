@@ -11,6 +11,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -99,15 +101,20 @@ internal class UrlTools(
     @Serializable
     private data class App(val packageName: String, val label: String)
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
-    private data class Result(val status: UrlStatus, val candidates: List<App>? = null)
+    private data class Result(
+        val status: UrlStatus,
+        val candidates: List<App>? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val reason: String? = null,
+    )
 
     fun install(tools: HostTools, documents: DocumentTools?) {
         tools.register(
             FIND_APPS,
             "Find eligible Target Apps for open_url, share_text, compose_email, compose_sms, dial, open_map, " +
                 "pick_content, open_document, or create_document. For open_url, supply the exact URL. " +
-                "For document actions, supply the MIME type. For a registered action, supply its typed arguments " +
+                "For actions that handle files, supply the MIME type. For a registered action, supply its typed arguments " +
                 "as an arguments object.",
             """
             {
@@ -137,6 +144,10 @@ internal class UrlTools(
                 "Ask the User to confirm any outcome that later work depends on.",
         ) { Result(openUrl(it)) }
         tools.registerHandoff<ShareText>(HandoffAction.ShareText, "Open an app with text to share.", ShareText::handoff)
+        tools.register<ShareFile, Result>(HandoffAction.ShareFile.toolName,
+            "Share a file registered in this Conversation. Supply only its File ID. " +
+                "The User must approve a read-only copy for the selected app. Ask the User to confirm any outcome " +
+                "that later work depends on.") { shareFile(it, tools.files()) }
         tools.registerHandoff<ComposeEmail>(HandoffAction.ComposeEmail,
             "Open an email draft for the User. The User sends it.", ComposeEmail::handoff)
         tools.registerHandoff<ComposeSms>(HandoffAction.ComposeSms,
@@ -177,10 +188,17 @@ internal class UrlTools(
             return Result(found.first, found.second?.map { App(it.packageName, it.label) })
         }
         if (outsideTargetScope(request, input.action)) return Result(UrlStatus.Rejected)
-        val intent = if (action == HandoffAction.OpenUrl) {
-            val url = input.url?.let(::webUrl) ?: return Result(UrlStatus.Rejected)
-            action.intent(url)
-        } else action.intent()
+        val intent = when (action) {
+            HandoffAction.OpenUrl -> {
+                val url = input.url?.let(::webUrl) ?: return Result(UrlStatus.Rejected)
+                action.intent(url)
+            }
+            HandoffAction.ShareFile -> {
+                val mime = input.mimeType?.takeIf(mimeTypePattern::matches) ?: return Result(UrlStatus.Rejected)
+                action.intent().setType(mime)
+            }
+            else -> action.intent()
+        }
         return available(candidates(request, input.action, intent, task.checkpoint.targetFor(input.action)))
     }
 
@@ -216,7 +234,25 @@ internal class UrlTools(
         return open(Handoff(action, action.intent(uri), listOf("URL" to input.url), input, fixed))
     }
 
-    private suspend fun open(handoff: Handoff): UrlStatus {
+    private suspend fun shareFile(input: ShareFile, files: ConversationFiles): Result {
+        val action = HandoffAction.ShareFile
+        val request = checkNotNull(coroutineContext[HostUiCall]).task.initial.request
+        if (!request.permitsIntegration(action.toolName) || outsideTargetScope(request, action.toolName)) {
+            return Result(UrlStatus.Rejected)
+        }
+        val ref = files.reference(input.fileId) ?: return Result(UrlStatus.Unavailable, reason = "file_unavailable")
+        val snapshot = SharedFile(context, files, ref, request.limits.maxSharedFileBytes)
+        return try {
+            val fields = snapshot.prepare()
+            Result(open(Handoff(action, action.intent().setType(ref.mimeType), fields, input), snapshot))
+        } catch (failure: ShareFailure) {
+            Result(failure.status, reason = failure.reason)
+        } finally {
+            snapshot.discardIfUndelivered()
+        }
+    }
+
+    private suspend fun open(handoff: Handoff, snapshot: SharedFile? = null): UrlStatus {
         val call = checkNotNull(coroutineContext[HostUiCall])
         val task = call.task
         val request = task.initial.request
@@ -225,7 +261,7 @@ internal class UrlTools(
         if (!handoff.fixedUrl && handoff.fields.any { !Charsets.UTF_8.newEncoder().canEncode(it.second) }) {
             return UrlStatus.Rejected
         }
-        val key = handoff.rejectionKey()
+        val key = handoff.rejectionKey(snapshot?.ref?.id)
         if (key in task.checkpoint.rejectedTransfers) throw DataTransferRejected()
         task.declinedHandoffs[key]?.let { return it }
         fun declined(status: UrlStatus): UrlStatus {
@@ -287,14 +323,17 @@ internal class UrlTools(
                     DataApproval.Allowed -> Unit
                 }
             }
+            snapshot?.recheck()
             val status = authorizations.withTargetGrant(target, task.id) {
                 when {
                     call.ui.current() !== takeover.screen -> null
                     candidates(identity).isEmpty() -> UrlStatus.Unavailable
                     else -> {
                         coroutineContext.ensureActive()
-                        launch(takeover.screen.activity, handoff.intent, target).also {
+                        val intent = snapshot?.dispatchIntent(handoff.intent) ?: handoff.intent
+                        launch(takeover.screen.activity, intent, target).also {
                             if (it == UrlStatus.Unconfirmed) {
+                                snapshot?.handedOff()
                                 // Once Android accepts the dispatch, a cancellation cannot erase it.
                                 withContext(NonCancellable) { task.handoffLaunched(action) }
                             }
@@ -311,9 +350,12 @@ internal class UrlTools(
 
     private enum class DataApproval { Departed, Rejected, Allowed }
 
-    private fun Handoff.rejectionKey(): String {
-        val data = if (candidatePackages == null) fields.map { it.second }
-        else fields.flatMap { (key, value) -> listOf(key, value) }
+    private fun Handoff.rejectionKey(fileId: String?): String {
+        val data = when {
+            fileId != null -> listOf(fileId)
+            candidatePackages != null -> fields.flatMap { (key, value) -> listOf(key, value) }
+            else -> fields.map { it.second }
+        }
         val transfer = Json.encodeToString(listOf(name) + data)
         return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(transfer.toByteArray()))
     }
