@@ -1,11 +1,14 @@
 package io.github.inquirydev.host
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -304,6 +307,32 @@ class TaskInspectorTest {
             }
         } finally {
             sdk { producer.cancel(interrupted.id) }
+        }
+    }
+
+    @Test
+    fun screenshotCapabilityAppearsOnlyWhenInstalled() {
+        val packages = shadowOf(host.packageManager)
+        val service = ServiceInfo().apply {
+            packageName = host.packageName
+            name = "io.github.inquirydev.ui.ScreenObservationService"
+            permission = Manifest.permission.BIND_ACCESSIBILITY_SERVICE
+            metaData = Bundle().apply { putString("io.github.inquirydev.ui.distribution", "NON_PLAY") }
+        }
+        packages.addOrUpdateService(service)
+        openInspector().use { screen ->
+            val view = screen.get()
+            view.tap("Capabilities & approvals")
+            assertFalse(view.labels().any { it.startsWith("Checked screenshots  ·  ") })
+        }
+
+        service.metaData.putBoolean("io.github.inquirydev.ui.screenshot", true)
+        packages.addOrUpdateService(service)
+        openInspector().use { screen ->
+            val view = screen.get()
+            view.tap("Capabilities & approvals")
+            assertTrue(view.has("Inquiry Logistics Reader  ·  Disabled"))
+            assertTrue(view.has("Checked screenshots  ·  Enable Inquiry Screen Reader."))
         }
     }
 

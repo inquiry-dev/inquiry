@@ -24,6 +24,7 @@ import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TaskState
 import io.github.inquirydev.Trace
 import io.github.inquirydev.TraceLevel
+import io.github.inquirydev.ScreenshotCapability
 import io.github.inquirydev.UiOperationCapability
 import java.io.IOException
 import kotlinx.coroutines.Job
@@ -211,6 +212,14 @@ class TaskInspectorActivity : Activity() {
                         UiOperationCapability.Available -> "Enabled"
                     }
                     if (reader != null) label("Inquiry Logistics Reader  ·  $reader", 14f, muted)
+                    val screenshot = when (val capability = ScreenshotCapability.query(this@TaskInspectorActivity)) {
+                        ScreenshotCapability.NotInstalled -> null
+                        is ScreenshotCapability.Unsupported -> capability.reason
+                        ScreenshotCapability.Initializing -> "Preparing on-device checks."
+                        ScreenshotCapability.Ready -> "Available on request."
+                        is ScreenshotCapability.Unavailable -> capability.reason
+                    }
+                    if (screenshot != null) label("Checked screenshots  ·  $screenshot", 14f, muted)
                 }
                 content.heading("Saved authorizations")
                 details = content.columnWithPadding(0, 0)
