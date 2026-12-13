@@ -19,11 +19,20 @@ android {
     flavorDimensions += "capabilities"
     productFlavors {
         create("core") { dimension = "capabilities" }
+        create("automation") {
+            dimension = "capabilities"
+            applicationIdSuffix = ".automation"
+            minSdk = 30
+            manifestPlaceholders["inquiryDistribution"] = "NON_PLAY"
+            ndk.abiFilters += setOf("arm64-v8a", "x86_64")
+        }
     }
 }
 
 dependencies {
     implementation(project(":inquiry-core"))
+    add("automationImplementation", project(":inquiry-ui-operation"))
+    add("automationImplementation", project(":inquiry"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")

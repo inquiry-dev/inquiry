@@ -50,6 +50,14 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
 
+    internal fun registerTargetAppReader(
+        name: String,
+        description: String,
+        available: () -> Boolean,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, """{"type":"object","additionalProperties":false}""",
+        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler, available)
+
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
     fun remove(name: String): Boolean = name !in builtIns && entries.remove(name) != null
@@ -60,6 +68,7 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         val timeoutMillis: Long,
         val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
+        val available: () -> Boolean,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
         val approvalKey by lazy {
@@ -203,18 +212,19 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         screen: Boolean,
         timeoutMillis: Long,
         handler: suspend (JsonObject) -> JsonElement?,
+        available: () -> Boolean = { true },
     ) {
         require(timeoutMillis > 0)
         require(name.isNotBlank() && name != askUserTool.name && name !in entries) {
             "Invalid, reserved or duplicate Host Tool name"
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
-        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler)
+        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler, available)
     }
 
     @Synchronized
     internal fun snapshot(disabled: Set<String>, structured: Boolean) =
-        entries.filter { (name, entry) -> name !in disabled && (structured || entry !== builtIns[name]) }
+        entries.filter { (name, entry) -> name !in disabled && (structured || entry !== builtIns[name]) && entry.available() }
 
     internal suspend fun dispatch(
         task: TaskHandle,
@@ -223,7 +233,7 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         entry: Entry?,
     ): ToolResult {
         val name = call.name
-        if (entry == null || synchronized(this) { entries[name] !== entry }) {
+        if (entry == null || synchronized(this) { entries[name] !== entry } || !entry.available()) {
             return ToolResult(error = "Tool not found")
         }
         val action = name to arguments

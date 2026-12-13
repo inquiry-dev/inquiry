@@ -36,9 +36,13 @@ public class LogisticsActivityTest {
     public void externalLinkResolvesAndShowsTheRequestedOrder() {
         try (ActivityController<LogisticsActivity> controller = openExternal("A17")) {
             assertTrue(visibleText(controller.get()).contains("Order A17"));
+            assertNotNull(controller.get().findViewById(R.id.fixture_lookup_a17));
+            assertNotNull(controller.get().findViewById(R.id.fixture_delivered_a17));
         }
         try (ActivityController<LogisticsActivity> controller = openExternal("B24")) {
             assertTrue(visibleText(controller.get()).contains("Order B24"));
+            assertNotNull(controller.get().findViewById(R.id.fixture_lookup_b24));
+            assertNotNull(controller.get().findViewById(R.id.fixture_not_delivered_b24));
         }
     }
 
@@ -69,9 +73,13 @@ public class LogisticsActivityTest {
             tap(activity, "Browse orders");
             assertTrue("The login screen is visible", visibleText(activity).contains("Demo account"));
             assertTrue(isProtected(activity));
+            assertNotNull(activity.findViewById(R.id.fixture_sign_in));
             tap(activity, "Sign in");
             assertTrue(visibleText(activity).contains("Verify your sign-in"));
             assertTrue(isProtected(activity));
+            assertNotNull(activity.findViewById(R.id.fixture_verification_code));
+            assertTrue(activity.findViewById(R.id.fixture_verification_code).createAccessibilityNodeInfo()
+                    .getExtras().getBoolean("dev.inquiry.logistics.PROTECTED_WINDOW"));
             EditText code = find(activity, EditText.class, input ->
                     "Verification code".contentEquals(input.getHint()));
             assertNotNull(code);
@@ -83,8 +91,10 @@ public class LogisticsActivityTest {
             assertTrue(visibleText(activity).contains("Verification complete"));
             assertFalse(visibleText(activity).contains("Order A17"));
             assertFalse(isProtected(activity));
+            assertNotNull(activity.findViewById(R.id.fixture_manual_continue));
             tap(activity, "Continue to orders");
             assertEquals(orderRows(), visibleText(activity));
+            assertNotNull(activity.findViewById(R.id.fixture_orders));
         }
     }
 
@@ -147,6 +157,7 @@ public class LogisticsActivityTest {
             tap(activity, "Delivery status image");
             assertEquals("The screen tree omits the delivery status",
                     List.of("Delivery status", "Order B24"), visibleText(activity));
+            assertNotNull(activity.findViewById(R.id.fixture_image_only));
             ImageView image = find(activity, ImageView.class, candidate ->
                     candidate.getDrawable() instanceof BitmapDrawable);
             assertNotNull(image);

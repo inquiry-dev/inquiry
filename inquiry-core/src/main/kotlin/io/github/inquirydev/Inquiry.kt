@@ -1,5 +1,6 @@
 package io.github.inquirydev
 
+import android.content.ComponentName
 import android.content.Context
 import java.io.File
 import java.io.IOException
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
 
 sealed interface FollowUpResult {
     data class Started(val task: TaskHandle) : FollowUpResult
@@ -25,7 +27,7 @@ sealed interface FollowUpResult {
 }
 
 class Inquiry private constructor(
-    context: Context?,
+    private val context: Context?,
     modelClients: Map<String, () -> ModelClient>,
     recordDirectory: File?,
     fixedUrls: Set<String>,
@@ -114,6 +116,22 @@ class Inquiry private constructor(
 
     fun submit(request: TaskRequest): TaskHandle =
         queue.enqueue(entry(TaskRecord(UUID.randomUUID().toString(), request.snapshot())))
+
+    /**
+     * Bridge for optional SDK modules. [awaitRead] may wait for foreground metadata and return
+     * a read callback. The SDK invokes that callback on the main thread under the live Grant.
+     */
+    fun registerTargetAppReader(
+        name: String,
+        description: String,
+        component: ComponentName,
+        available: () -> Boolean,
+        awaitRead: suspend () -> (() -> JsonObject)?,
+    ) {
+        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
+        TargetAppReader(app, authorizations, name, component, available, awaitRead)
+            .register(tools, description)
+    }
 
     private fun TaskRequest.snapshot() = copy(
         disabledHostTools = disabledHostTools.toSet(),

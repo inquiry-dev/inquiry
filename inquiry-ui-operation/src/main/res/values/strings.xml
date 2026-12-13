@@ -1,0 +1,4 @@
+<resources>
+    <string name="inquiry_ui_service_name">Inquiry Logistics Screen Reader</string>
+    <string name="inquiry_ui_service_description">Reads one visible screen of the synthetic Inquiry Logistics demo after you grant access and confirm the read. You can turn this service off at any time.</string>
+</resources>

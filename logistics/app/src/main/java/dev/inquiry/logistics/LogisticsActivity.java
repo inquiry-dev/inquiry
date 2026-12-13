@@ -11,6 +11,7 @@ import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -95,20 +96,21 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void showHome() {
-        LinearLayout content = page("Inquiry Logistics");
+        LinearLayout content = page("Inquiry Logistics", R.id.fixture_home);
         addButton(content, "Browse orders", () -> {
             boolean signedIn = getPreferences(MODE_PRIVATE).getBoolean(SIGNED_IN, false);
             show(signedIn ? Screen.ORDERS : Screen.LOGIN);
-        });
-        addButton(content, "Delivery status image", () -> show(Screen.STATUS_IMAGE));
+        }).setId(R.id.fixture_browse);
+        addButton(content, "Delivery status image", () -> show(Screen.STATUS_IMAGE))
+                .setId(R.id.fixture_status_image_button);
         addButton(content, "Reset demo", () -> {
             getPreferences(MODE_PRIVATE).edit().remove(SIGNED_IN).apply();
             Toast.makeText(this, "Demo reset", Toast.LENGTH_SHORT).show();
-        });
+        }).setId(R.id.fixture_reset);
     }
 
     private void showImageStatus() {
-        LinearLayout content = page("Delivery status");
+        LinearLayout content = page("Delivery status", R.id.fixture_image_only);
         addText(content, "Order B24", 20, INK);
         ImageView status = new ImageView(this);
         status.setImageResource(R.drawable.delivery_status_b24);
@@ -119,14 +121,14 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void showLogin() {
-        LinearLayout content = page("Sign in");
+        LinearLayout content = page("Sign in", R.id.fixture_sign_in);
         addText(content, "Demo account", 16, DETAIL);
         addText(content, "courier@example.test", 20, INK);
         addButton(content, "Sign in", () -> show(Screen.VERIFY));
     }
 
     private void showVerification() {
-        LinearLayout content = page("Verify your sign-in");
+        LinearLayout content = page("Verify your sign-in", R.id.fixture_verification_code);
         addText(content, "Use demo code " + DEMO_CODE + ".", 16, DETAIL);
         EditText code = new EditText(this);
         code.setSingleLine();
@@ -145,7 +147,7 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void showContinue() {
-        LinearLayout content = page("Verification complete");
+        LinearLayout content = page("Verification complete", R.id.fixture_manual_continue);
         addButton(content, "Continue to orders", () -> {
             getPreferences(MODE_PRIVATE).edit().putBoolean(SIGNED_IN, true).apply();
             show(Screen.ORDERS);
@@ -153,11 +155,12 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void showOrders() {
-        LinearLayout content = page("Orders");
+        LinearLayout content = page("Orders", R.id.fixture_orders);
         for (Order order : Order.values()) {
             TextView orderId = addText(content, "Order " + order.name(), 20, INK);
+            orderId.setId(order.labelId);
             orderId.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            addText(content, order.status, 16, DETAIL);
+            addText(content, order.status, 16, DETAIL).setId(order.statusId);
         }
     }
 
@@ -179,23 +182,36 @@ public final class LogisticsActivity extends Activity {
 
     private void showLookup(Order order) {
         if (order == null) {
-            LinearLayout content = page("Order not found");
-            addText(content, "Check the order number and try again.", 16, DETAIL);
+            LinearLayout content = page("Order not found", R.id.fixture_lookup_missing);
+            addText(content, "Check the order number and try again.", 16, DETAIL)
+                    .setId(R.id.fixture_try_again);
             return;
         }
-        LinearLayout content = page("Order " + order.name());
-        addText(content, order.status, 20, DETAIL);
+        LinearLayout content = page("Order " + order.name(), order.pageId);
+        addText(content, order.status, 20, DETAIL).setId(order.statusId);
     }
 
-    private LinearLayout page(String title) {
+    private LinearLayout page(String title, int fixturePageId) {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout content = new LinearLayout(this);
+        content.setId(fixturePageId);
+        content.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        content.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                boolean protectedWindow = (getWindow().getAttributes().flags
+                        & WindowManager.LayoutParams.FLAG_SECURE) != 0;
+                info.getExtras().putBoolean("dev.inquiry.logistics.PROTECTED_WINDOW", protectedWindow);
+            }
+        });
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(24), dp(24), dp(24), dp(24));
         scroll.addView(content);
         setContentView(scroll);
         TextView heading = addText(content, title, 28, INK);
+        heading.setId(R.id.fixture_heading);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         if (Build.VERSION.SDK_INT >= 28) {
             heading.setAccessibilityHeading(true);
@@ -215,7 +231,7 @@ public final class LogisticsActivity extends Activity {
         return label;
     }
 
-    private void addButton(LinearLayout content, String label, Runnable action) {
+    private Button addButton(LinearLayout content, String label, Runnable action) {
         Button button = new Button(this);
         button.setAllCaps(false);
         button.setText(label);
@@ -224,6 +240,7 @@ public final class LogisticsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(8);
         content.addView(button, params);
+        return button;
     }
 
     private int dp(int value) {
@@ -235,15 +252,21 @@ public final class LogisticsActivity extends Activity {
     }
 
     private enum Order {
-        A17("Delivered"),
-        B24("Not delivered"),
-        C31("Delivered"),
-        D42("Not delivered");
+        A17("Delivered", R.id.fixture_order_a17, R.id.fixture_lookup_a17, R.id.fixture_delivered_a17),
+        B24("Not delivered", R.id.fixture_order_b24, R.id.fixture_lookup_b24, R.id.fixture_not_delivered_b24),
+        C31("Delivered", R.id.fixture_order_c31, R.id.fixture_lookup_c31, R.id.fixture_delivered_c31),
+        D42("Not delivered", R.id.fixture_order_d42, R.id.fixture_lookup_d42, R.id.fixture_not_delivered_d42);
 
         final String status;
+        final int labelId;
+        final int pageId;
+        final int statusId;
 
-        Order(String status) {
+        Order(String status, int labelId, int pageId, int statusId) {
             this.status = status;
+            this.labelId = labelId;
+            this.pageId = pageId;
+            this.statusId = statusId;
         }
     }
 }

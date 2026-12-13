@@ -51,11 +51,12 @@ internal fun chooseUrlApp(
 internal fun grantUrlApp(
     activity: Activity,
     host: String,
-    url: String,
+    url: String?,
     target: UrlCandidate,
     reply: (ApprovalScope?) -> Unit,
 ): Dialog = UrlDialog(activity, host, "Target App Grant", reply).apply {
-    label("Allow $host to act on this app?")
+    label(if (url == null) "Allow $host to access this app? This request reads the visible demo screen."
+        else "Allow $host to act on this app?")
     target(target, url)
     val choices = RadioGroup(context)
     panel.addView(choices)
@@ -71,6 +72,18 @@ internal fun grantUrlApp(
     choices.check(scopes.keys.first())
     label("You can revoke a saved Grant. Switching apps still requires your confirmation.")
     actions("Reject", "Grant access") { scopes[choices.checkedRadioButtonId]?.first }
+}
+
+internal fun confirmTargetAppRead(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Read visible screen", reply).apply {
+    label("Read one visible synthetic demo screen?")
+    target(target, null)
+    label("After confirming, switch to the demo app yourself within 30 seconds.")
+    actions("Cancel", "Read once") { Unit }
 }
 
 internal fun confirmUrlTakeover(
@@ -138,13 +151,13 @@ private class UrlDialog<T : Any>(
         panel.addView(this)
     }
 
-    fun target(app: UrlCandidate, url: String) {
+    fun target(app: UrlCandidate, url: String?) {
         label(app.packageName, 18f).apply {
             textDirection = View.TEXT_DIRECTION_LTR
             setTypeface(null, Typeface.BOLD)
         }
         label("App name: ${app.label}", 14f)
-        detail(url)
+        if (url != null) detail(url)
     }
 
     fun detail(url: String) {
