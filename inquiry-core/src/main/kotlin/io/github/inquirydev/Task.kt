@@ -792,14 +792,13 @@ class TaskHandle internal constructor(
                 check(pendingHostUi == event.request)
                 copy(pendingHostUi = null)
             }
-            is TaskEvent.Tool.Result -> current.copy(steps = current.steps.clearHostUi())
             is TaskEvent.Tool -> updateStep(event.stepId) {
                 when (event) {
                     is TaskEvent.Tool.Call -> {
                         copy(toolCallIds = toolCallIds + event.toolCallId)
                     }
                     is TaskEvent.Tool.Result -> {
-                        copy(exchanges = exchanges + checkNotNull(exchange))
+                        copy(exchanges = exchanges + checkNotNull(exchange), pendingHostUi = null)
                     }
                     else -> this
                 }
