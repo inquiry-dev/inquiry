@@ -31,6 +31,10 @@ internal fun TaskEvent.toNativeMessage(taskId: String): JsonObject {
         is TaskEvent.Snapshot -> "snapshot"
         is TaskEvent.Step -> "step"
         is TaskEvent.TextDelta -> "textDelta"
+        is TaskEvent.NetworkWaiting -> "networkWaiting"
+        is TaskEvent.NetworkRestored -> "networkRestored"
+        is TaskEvent.Paused -> "paused"
+        is TaskEvent.Resumed -> "resumed"
         is TaskEvent.Tool.Call -> "toolCall"
         is TaskEvent.Tool.Result -> "toolResult"
         is TaskEvent.QuestionAsked -> "questionAsked"
@@ -52,8 +56,12 @@ internal fun TaskEvent.toNativeMessage(taskId: String): JsonObject {
                 value("pendingQuestion", pendingQuestion)
                 value("pendingApproval", pendingApproval)
                 value("pendingHostUi", pendingHostUi)
+                value("pendingNetworkWait", pendingNetworkWait)
+                value("pauseReason", pauseReason)
             }
             is TaskEvent.TextDelta -> put("text", text)
+            is TaskEvent.NetworkWaiting -> value("wait", wait)
+            is TaskEvent.Paused -> value("reason", reason)
             is TaskEvent.Tool.Call -> value("call", call)
             is TaskEvent.Tool.Result -> value("result", result)
             is TaskEvent.QuestionAsked -> value("question", question)
@@ -74,7 +82,7 @@ internal fun TaskEvent.toNativeMessage(taskId: String): JsonObject {
             is TaskEvent.HostUiRequested -> value("request", request)
             is TaskEvent.HostUiReturned -> value("request", request)
             is TaskEvent.Finished -> value("result", result)
-            is TaskEvent.Step, is TaskEvent.Tool -> Unit
+            is TaskEvent.Step, is TaskEvent.Tool, is TaskEvent.NetworkRestored, is TaskEvent.Resumed -> Unit
         }
     }
 }

@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(inquiry_weekly_pdf LANGUAGES C CXX)
+
+if(ANDROID)
+    find_package(inquiry REQUIRED CONFIG)
+else()
+    add_subdirectory(../../../../../inquiry-native/src/main/cpp inquiry)
+    add_library(inquiry::inquiry ALIAS inquiry)
+endif()
+
+add_library(inquiry_weekly_pdf SHARED weekly_pdf.cpp)
+target_compile_features(inquiry_weekly_pdf PRIVATE cxx_std_17)
+target_link_libraries(inquiry_weekly_pdf PRIVATE inquiry::inquiry)
+if(ANDROID)
+    target_link_options(inquiry_weekly_pdf PRIVATE "-Wl,-z,max-page-size=16384")
+else()
+    target_sources(inquiry_weekly_pdf PRIVATE ../../../../src/testNative/cpp/pdf_files.c)
+endif()

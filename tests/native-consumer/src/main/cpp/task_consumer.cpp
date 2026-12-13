@@ -1,11 +1,16 @@
 #include <inquiry.h>
 
 #include <atomic>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#ifdef _WIN32
+#define fileno _fileno
+#endif
 
 extern "C" inquiry_tasks task_consumer_open(JNIEnv *, jobject);
 extern "C" inquiry_task_operation task_consumer_submit(inquiry_tasks, const char *, const inquiry_task_listener *);
@@ -21,6 +26,10 @@ struct Inbox {
 
 using Owner = std::shared_ptr<Inbox>;
 std::atomic<int> tool_calls;
+std::mutex import_lock;
+std::string source_path;
+std::string imported_file;
+inquiry_call pending_import;
 
 struct Operation {
     Owner inbox;
@@ -51,6 +60,25 @@ void count_tool(inquiry_call call, const char *, void *) {
     ++tool_calls;
     inquiry_tool_complete(call, "{\"fromNative\":true}");
 }
+
+void import_tool(inquiry_call call, const char *, void *) {
+    std::lock_guard guard(import_lock);
+    auto *source = std::fopen(source_path.c_str(), "rb");
+    if (!source) {
+        inquiry_tool_fail(call, "Could not open fixture");
+        return;
+    }
+    char id[INQUIRY_FILE_ID_CAPACITY];
+    const bool imported = inquiry_file_import_fd(call, fileno(source), "native.txt", "text/plain", id);
+    const bool still_open = std::fseek(source, 0, SEEK_SET) == 0 && std::fgetc(source) == 'n';
+    std::fclose(source);
+    if (!imported || !still_open) {
+        inquiry_tool_fail(call, "Could not import fixture or source descriptor was closed");
+        return;
+    }
+    imported_file = id;
+    pending_import = call;
+}
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_registerTool(
@@ -64,6 +92,34 @@ extern "C" JNIEXPORT jboolean JNICALL Java_io_github_inquirydev_nativefixture_Ta
 
 extern "C" JNIEXPORT jint JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_toolCalls(JNIEnv *, jobject) {
     return tool_calls.load();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_registerImport(
+    JNIEnv *env, jobject, jobject registry, jbyteArray path) {
+    {
+        std::lock_guard guard(import_lock);
+        source_path = bytes(env, path);
+        if (env->ExceptionCheck()) return false;
+        imported_file.clear();
+        pending_import = 0;
+    }
+    const inquiry_tool tool = {
+        "native_import", "Import a file", "{\"type\":\"object\"}", nullptr,
+        nullptr, INQUIRY_APPROVAL_ONCE, 0, import_tool, nullptr,
+    };
+    return inquiry_tool_register(env, registry, &tool);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_importedFile(
+    JNIEnv *env, jobject) {
+    std::lock_guard guard(import_lock);
+    return imported_file.empty() ? nullptr : env->NewStringUTF(imported_file.c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_finishImport(
+    JNIEnv *, jobject) {
+    std::lock_guard guard(import_lock);
+    return inquiry_tool_complete(pending_import, "\"ok\"");
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_io_github_inquirydev_nativefixture_TaskConsumer_open(

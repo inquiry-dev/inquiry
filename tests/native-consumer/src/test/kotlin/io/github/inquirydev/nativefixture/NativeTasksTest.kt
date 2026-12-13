@@ -1,8 +1,12 @@
 package io.github.inquirydev.nativefixture
 
+import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.NetworkModelClient
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
@@ -10,14 +14,19 @@ import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.nativebridge.NativeHostTools
 import io.github.inquirydev.nativebridge.NativeTasks
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -34,6 +43,114 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE)
 class NativeTasksTest {
+    @Test
+    fun nativeObservationTracksNetworkPauseAndManualResumeWithoutReplayingTools() = runBlocking {
+        val online = MutableStateFlow(true)
+        val effect = AtomicInteger()
+        val runTool = CompletableDeferred<Unit>()
+        val remote = object : ToolModelClient, NetworkModelClient {
+            override suspend fun generate(
+                request: ModelRequest,
+                emit: suspend (ModelOutput) -> Unit,
+            ): TokenUsage {
+                if (request.history.isEmpty()) {
+                    runTool.await()
+                    emit(ModelOutput.Call(ToolCall("effect", "save", "{}")))
+                } else {
+                    assertEquals("effect", request.history.single().call.id)
+                    emit(ModelOutput.Text("Done"))
+                }
+                return TokenUsage(0, 0)
+            }
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { remote }), connectivity = online)
+        inquiry.tools.register("save", "Save an effect", "{}") {
+            effect.incrementAndGet()
+            online.value = false
+            null
+        }
+        val request = Json.encodeToString(TaskRequest("save", "fixture", limits = TaskLimits(networkWaitTimeoutMillis = 1_000)))
+        Session(TaskConsumer(), NativeTasks(inquiry)).use { native ->
+            val id = native.reply(Command.Submit, input = request).text("taskId")
+            native.start(Command.Observe, id).use { live ->
+                assertMessage(live.next(), "snapshot", id)
+                runTool.complete(Unit)
+                val wait = live.until("networkWaiting")
+                assertMessage(wait, "networkWaiting", id)
+                assertEquals("1000", wait.getValue("wait").jsonObject.text("timeoutMillis"))
+                val pause = live.until("paused")
+                assertMessage(pause, "paused", id)
+                assertEquals("NetworkTimeout", pause.text("reason"))
+
+                native.start(Command.Observe, id).use { reattached ->
+                    val snapshot = reattached.next()
+                    assertMessage(snapshot, "snapshot", id)
+                    assertEquals("NetworkTimeout", snapshot.text("pauseReason"))
+                    online.value = true
+                    val reply = native.reply(Command.Record, id)
+                    assertMessage(reply, "record", id)
+                    val record = reply.getValue("record").jsonObject
+                    assertTrue(record["networkCheckpoint"] is JsonObject)
+                    assertEquals(JsonNull, record["result"])
+                    assertNull(inquiry.get(id)?.state?.value?.result)
+                    assertEquals(1, effect.get())
+
+                    assertEquals(id, inquiry.resume(id)?.id)
+                    assertMessage(live.until("resumed"), "resumed", id)
+                    assertMessage(reattached.until("resumed"), "resumed", id)
+                    assertMessage(live.until("finished"), "finished", id)
+                    assertEquals("Done", native.reply(Command.Result, id).getValue("result").jsonObject.text("text"))
+                    assertEquals(1, effect.get())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nativeTaskCancellationRollsBackAFileImportedByItsNativeTool() = runBlocking {
+        val model = ToolModelClient { _, emit ->
+            emit(ModelOutput.Call(ToolCall("file", "native_import", "{}")))
+            TokenUsage(0, 0)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        val consumer = TaskConsumer()
+        val source = File.createTempFile("inquiry-import-", ".txt")
+        try {
+            source.writeText("native data")
+            assertTrue(consumer.registerImport(NativeHostTools(inquiry.tools), source.path.encodeToByteArray()))
+            Session(consumer, NativeTasks(inquiry)).use { native ->
+                val id = native.reply(Command.Submit, input = request("import")).text("taskId")
+                native.start(Command.Observe, id).use { observation ->
+                    assertMessage(observation.next(), "snapshot", id)
+                    val fileId = withTimeout(8_000) {
+                        var imported = consumer.importedFile()
+                        while (imported == null) {
+                            delay(10)
+                            imported = consumer.importedFile()
+                        }
+                        imported
+                    }
+                    val task = checkNotNull(inquiry.get(id))
+                    val files = inquiry.conversations.files(task.conversationId)
+                    val imported = files.openRead(fileId) as FileReadResult.Opened
+                    assertEquals("native data", imported.stream.bufferedReader().use { it.readText() })
+                    assertEquals("native data", source.readText())
+
+                    assertMessage(native.reply(Command.Cancel, id), "cancelled", id)
+                    val finished = observation.until("finished")
+                    assertMessage(finished, "finished", id)
+                    assertEquals("cancelled", finished.getValue("result").jsonObject.text("type"))
+                    observation.released()
+                    assertEquals(TaskResult.Cancelled, task.awaitResult())
+                    assertEquals(FileReadResult.Unavailable, files.openRead(fileId))
+                    assertFalse(consumer.finishImport())
+                }
+            }
+        } finally {
+            source.delete()
+        }
+    }
+
     @Test
     fun nativeAndKotlinSeeTheSameTaskAndRequests() = runBlocking {
         val start = CompletableDeferred<Unit>()
@@ -328,6 +445,9 @@ private class TaskConsumer {
     }
 
     external fun registerTool(registry: NativeHostTools): Boolean
+    external fun registerImport(registry: NativeHostTools, path: ByteArray): Boolean
+    external fun importedFile(): String?
+    external fun finishImport(): Boolean
     external fun toolCalls(): Int
     external fun open(adapter: NativeTasks): Long
     external fun close(session: Long)

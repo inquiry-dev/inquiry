@@ -27,18 +27,23 @@ internal const val SCRIPTED_QUESTION = "scripted-question"
 internal const val QUESTION_DEMO_INSTRUCTION = "Prepare notes for a week"
 internal const val SUMMARIZE_MEETINGS = "Summarize this week's meeting notes"
 internal const val LAST_MEETING = "What was the last meeting about?"
+internal const val CREATE_WEEKLY_PDF = "Create weekly PDF"
+internal const val WEEKLY_PDF_MODEL = "scripted-weekly-pdf"
 
 internal sealed interface Review {
     data object Idle : Review
     data object Starting : Review
-    data class Running(val id: String, val controlledNetwork: Boolean = false) : Review
+    data class Running(val id: String, val controlledNetwork: Boolean = false, val pdf: Boolean = false) : Review
     data class Paused(val id: String) : Review
     data object Blocked : Review
+    data object SummaryUnavailable : Review
 }
 
 class HostApplication : Application() {
     internal val review = MutableStateFlow<Review>(Review.Idle)
     internal val reviewOnline = MutableStateFlow(true)
+    internal var lastPdfTaskId: String? = null
+    internal val pdfReady by lazy { PdfDemo.install(this) }
     val notes = Notes()
     internal lateinit var recovery: RecoveryDemo
         private set
@@ -56,7 +61,7 @@ class HostApplication : Application() {
                 REVIEW to ::reviewModel,
                 RECOVERY to recovery::model,
                 NETWORK_REVIEW to ::networkReviewModel,
-            ),
+            ) + PdfDemo.models(this),
             noBackupFilesDir.resolve("tasks"),
             connectivity = reviewOnline,
         )

@@ -65,6 +65,23 @@ INQUIRY_API int inquiry_tool_fail(inquiry_call call, const char *public_reason);
 /* Returns 1 when the call can no longer accept work, including after cancellation or completion. */
 INQUIRY_API int inquiry_call_is_cancelled(inquiry_call call);
 
+#define INQUIRY_FILE_ID_CAPACITY 37
+
+/* File operations use the active call's Conversation and can block. Use a worker
+ * thread. Import copies from the fd's current position to EOF. The caller owns
+ * the source fd and must keep it open and avoid concurrent reads until return.
+ * On success (1), out_id receives the NUL-terminated ID. On failure (0), it is
+ * empty. Report a successful tool result to retain the import. */
+INQUIRY_API int inquiry_file_import_fd(inquiry_call call, int source_fd, const char *name,
+                                      const char *mime_type, char out_id[INQUIRY_FILE_ID_CAPACITY]);
+
+/* Returns a fresh read-only fd positioned at the start, or -1 on failure.
+ * The caller closes it. Only sequential reads are guaranteed. */
+INQUIRY_API int inquiry_file_open_read(inquiry_call call, const char *id);
+
+/* Returns 1 on release. Subsequent opens of this ID fail. */
+INQUIRY_API int inquiry_file_release(inquiry_call call, const char *id);
+
 /* Queues a main-thread callback. In the background the Task waits for a resumed Host Activity.
  * Both JNI arguments are callback-scoped. Return promptly and make no blocking calls.
  * If accepted (1), release runs exactly once after the callback or if the request is discarded.

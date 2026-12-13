@@ -35,9 +35,12 @@ Malformed requests return `invalidRequest`. Storage or execution errors at the b
 
 | Event kind | Fields |
 | --- | --- |
-| `snapshot` | `text`, `steps`, `pendingQuestion`, `pendingApproval`, `pendingHostUi` |
+| `snapshot` | `text`, `steps`, `pendingQuestion`, `pendingApproval`, `pendingHostUi`, `pendingNetworkWait`, `pauseReason` |
 | `step` | Common event fields |
 | `textDelta` | `text` |
+| `networkWaiting` | `wait` with `timeoutMillis` |
+| `networkRestored` / `resumed` | Common event fields |
+| `paused` | `reason`, currently `NetworkTimeout` |
 | `toolCall` / `toolResult` | `call` / `result` |
 | `questionAsked` / `questionAnswered` | `question` / `answer` |
 | `approvalRequested` / `approvalResolved` | `request` / `requestId` and `decision` |
@@ -45,6 +48,8 @@ Malformed requests return `invalidRequest`. Storage or execution errors at the b
 | `finished` | `result` |
 
 Observing a finished Task delivers a snapshot and its terminal event. An interrupted saved Task delivers a snapshot followed by `interrupted`. An unknown ID returns `notFound`.
+
+A live observation stays attached when a network wait expires. After Kotlin calls `Inquiry.resume(taskId)`, listeners see `resumed` on that same Task ID. Observation and record calls are passive. After a process restart, reattach to the Task after the Kotlin Host App resumes it.
 
 Use the question's `id` and plain UTF-8 answer text with `inquiry_task_answer`. Use the Host Tool Approval request's `id` with `inquiry_task_respond_to_approval` and send either `{"kind":"reject"}` or `{"kind":"allow","scope":"Once"}`. The approval request's `maximum` limits the allowed scope among `Once`, `Task` and `Always`. Expired, answered and mismatched request IDs return `noLongerPending`. Target App grants remain in the Android authorization flow.
 

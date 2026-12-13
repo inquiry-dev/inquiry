@@ -38,6 +38,20 @@ Use `#include <inquiry.h>` from C or C++. In Kotlin, construct `NativeHostTools(
 - Copy any arguments needed after the tool callback returns. Hand off long work to a worker and return promptly. Call `inquiry_tool_complete` with JSON or `NULL` for completion without a value. Use `inquiry_tool_fail` with a reason safe to show the model. A nonzero return means the report won the active call. Cancellation, timeout and an earlier report make later reports return zero. Poll `inquiry_call_is_cancelled` to stop work when the call is inactive. The handle is a process-local value and can be copied between threads.
 - Keep C++ exceptions inside your native code. Native worker callbacks and JNI operations run in the Host App process.
 
+## Read and write Conversation files
+
+- `inquiry_file_import_fd` copies from the caller's current descriptor offset to EOF. Keep the source open throughout the call. The SDK assigns a File ID only after copying succeeds, and the caller still owns the source descriptor. Use a `char id[INQUIRY_FILE_ID_CAPACITY]` buffer. The imported file is attached to the Task when the tool reports success and is released if the call fails or is cancelled.
+- `inquiry_file_open_read` opens a new read-only descriptor at the beginning of the file. Close that descriptor after reading. The API guarantees sequential reading. A Host Tool can use the same ID with Kotlin's `ConversationFiles.openRead`.
+- `inquiry_file_release` invalidates the File ID for later opens in that Conversation. Already-open read descriptors remain caller-owned. These operations can block, so call them on a worker thread before reporting the tool result.
+
+## Create the demo weekly PDF
+
+Install the API 26+ Native Host App with `./gradlew :host-app:installNativeDebug`. Tap **Summarize this week's meeting notes**, then **Create weekly PDF** when the summary is ready. The Host App starts its foreground service while visible. You can switch apps while the C++ tool writes the document. Return to Inquiry to see the completed Task and File ID. The PDF belongs to the summary's Conversation and is available to a later Task. PDF creation needs no receiver app.
+
+The demo writes the summary in a standard PDF font with Western European character support. The Kotlin-only Core Host App is available with `./gradlew :host-app:installCoreDebug`.
+
+For the Native Host App's JVM scenarios, use `host-app/native-pdf/src/main/cpp` as the desktop CMake source and run `./gradlew :host-app:testNativeDebugUnitTest` with `fixtureNativeLibraryPath` set to the resulting demo and bridge library directories. These scenarios use real desktop JNI and Robolectric's Activity and service lifecycle.
+
 ## Request the current Activity
 
 Call `inquiry_call_with_host_ui` with a short callback. The bridge schedules it and returns whether the request was accepted. The same [Host UI flow](background-review.md) saves and emits `HostUiRequested` while no eligible Activity is attached. The service can use it to post a return notification. Attach the eligible Activity in `onResume` and detach in `onPause`. When the Activity is available, the callback receives its JNI local reference and the main thread's `JNIEnv*`. Use both only during the callback. JNI global references require explicit ownership and release by the Host App. A global reference does not keep an Activity eligible after it pauses.
