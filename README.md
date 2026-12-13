@@ -46,6 +46,8 @@ Handlers run on `Dispatchers.Default`. Switch dispatcher for blocking I/O. Throw
 
 Register a `ToolModelClient` to receive the instruction, visible definitions and prior call results. Emit text and complete calls in order. The Harness dispatches calls only after generation returns successfully. Keep untrusted results separate from instructions when translating requests. A text-only `ModelClient` can still run when no tools are visible. Set `TaskRequest.disabledHostTools` to a set of names to exclude from that Task, or call `inquiry.tools.remove(name)` to unregister a tool.
 
+For C and C++ tools, add the optional [native bridge](docs/native-host-tools.md) and register them in the same `inquiry.tools` registry.
+
 ## Limit work and retry interrupted responses
 
 Pass per-Task budgets in the request. All configured limits must be positive.
