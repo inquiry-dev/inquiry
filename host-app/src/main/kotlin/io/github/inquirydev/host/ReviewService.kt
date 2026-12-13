@@ -52,7 +52,7 @@ class ReviewService : Service() {
             } else {
                 // Keep the new Task handle even if Android destroys the service during admission.
                 withContext(NonCancellable) {
-                    if (destroyed || !app.pdfReady) return@withContext null
+                    if (destroyed || !PdfDemo.enabled) return@withContext null
                     val followUp = app.inquiry.followUp(parent, TaskRequest(CREATE_WEEKLY_PDF, WEEKLY_PDF_MODEL))
                     val started = (followUp as? FollowUpResult.Started)?.task
                     if (destroyed && started != null) app.inquiry.cancel(started.id)

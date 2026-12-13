@@ -11,7 +11,9 @@ import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.withHostUi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 
@@ -39,21 +41,26 @@ class HostApplication : Application() {
     internal var lastPdfTaskId: String? = null
     internal val pdfReady by lazy { PdfDemo.install(this) }
     val notes = Notes()
+    internal lateinit var recovery: RecoveryDemo
+        private set
     lateinit var inquiry: Inquiry
         private set
 
     override fun onCreate() {
         super.onCreate()
+        recovery = RecoveryDemo(noBackupFilesDir.resolve("recovery-counter"))
         inquiry = Inquiry(
             mapOf(
                 SCRIPTED to ::ScriptedModelClient,
                 SCRIPTED_QUESTION to ::scriptedQuestionModel,
                 EDIT_DEMO to { editModel(notes) },
                 REVIEW to ::reviewModel,
-            ) + PdfDemo.models,
+                RECOVERY to recovery::model,
+            ) + PdfDemo.models(this),
             noBackupFilesDir.resolve("tasks"),
         )
         notes.register(inquiry)
+        recovery.register(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
             withHostUi { activity ->
                 activity.findViewById<TextView>(R.id.reply).apply {
@@ -64,6 +71,7 @@ class HostApplication : Application() {
             }
             null
         }
+        MainScope().launch { refreshRecoveryNotice() }
     }
 }
 

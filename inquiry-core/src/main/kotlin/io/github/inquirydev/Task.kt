@@ -168,7 +168,7 @@ sealed interface TaskResult {
     @Serializable
     @SerialName("failed")
     data class Failed(val reason: Reason) : TaskResult {
-        enum class Reason { ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired }
+        enum class Reason { ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, RecoveryUnavailable }
     }
 }
 
@@ -553,6 +553,8 @@ data class TaskRecord(
 class TaskHandle internal constructor(
     internal val initial: TaskRecord,
     private val records: TaskRecords? = null,
+    checkpoint: TaskCheckpoint = TaskCheckpoint(),
+    internal val recovering: Boolean = false,
 ) {
     internal val authorizations get() = checkNotNull(records).authorizations
     val id: String = initial.id
@@ -574,7 +576,9 @@ class TaskHandle internal constructor(
         return turns.asReversed()
     }
 
-    internal val trace = TaskTrace(id, records?.traces)
+    internal val trace = TaskTrace(id, records?.traces, recovering)
+    internal var checkpoint = checkpoint
+        private set
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
         initial.steps, initial.result,
@@ -587,7 +591,7 @@ class TaskHandle internal constructor(
     private val observers = mutableSetOf<Channel<TaskEvent>>()
 
     private val mutations = Mutex()
-    private val generatedFiles = mutableListOf<String>()
+    private val generatedFiles = checkpoint.generatedFiles.toMutableList()
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
@@ -796,7 +800,7 @@ class TaskHandle internal constructor(
             is TaskEvent.Tool -> updateStep(event.stepId) {
                 when (event) {
                     is TaskEvent.Tool.Call -> {
-                        copy(toolCallIds = toolCallIds + event.toolCallId)
+                        if (event.toolCallId in toolCallIds) this else copy(toolCallIds = toolCallIds + event.toolCallId)
                     }
                     is TaskEvent.Tool.Result -> {
                         copy(exchanges = exchanges + checkNotNull(exchange), pendingHostUi = null)
@@ -807,7 +811,28 @@ class TaskHandle internal constructor(
             is TaskEvent.Finished -> error("Finish the Task through finish()")
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
         }
-        persist(next, event)
+        val progress = if (event is TaskEvent.Tool.Result) {
+            check(checkpoint.calls.first().id == event.toolCallId)
+            checkpoint.copy(
+                calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
+                generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
+            )
+        } else checkpoint
+        persist(next, event, progress = progress)
+    }
+
+    internal suspend fun saveModelResponse(step: Int, calls: List<ToolCall>, usage: TokenUsage, total: TokenUsage) =
+        mutate {
+            execution.ensureActive()
+            save(current, checkpoint.copy(
+                calls = calls, modelStep = step, usage = total, lastUsage = usage, completed = calls.isEmpty(),
+            ))
+        }
+
+    internal suspend fun markHandlerStarted(call: ToolCall) = mutate {
+        execution.ensureActive()
+        check(checkpoint.calls.first() == call && !checkpoint.handlerStarted)
+        save(current, checkpoint.copy(handlerStarted = true))
     }
 
     internal suspend fun finish(result: TaskResult) = mutate {
@@ -825,8 +850,13 @@ class TaskHandle internal constructor(
             withContext(NonCancellable) { change() }.also { currentCoroutineContext().ensureActive() }
         }
 
-    private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
-        save(next)
+    private suspend fun persist(
+        next: TaskState,
+        event: TaskEvent,
+        following: TaskEvent? = null,
+        progress: TaskCheckpoint = checkpoint,
+    ) {
+        save(next, progress)
         if (next.result != null) authorizations.endTask(id)
         when (val change = following ?: event) {
             is TaskEvent.QuestionAsked -> trace.question(change.toolCallId)
@@ -841,12 +871,14 @@ class TaskHandle internal constructor(
         deliver(next, event, following)
     }
 
-    private suspend fun save(next: TaskState) {
+    private suspend fun save(next: TaskState, progress: TaskCheckpoint = checkpoint) {
         val record = initial.copy(
             steps = next.steps, result = next.result,
             pendingQuestion = next.pendingQuestion, pendingApproval = next.pendingApproval,
+            queueOrder = null,
         )
-        checkNotNull(records).save(record)
+        checkNotNull(records).save(record, if (next.result == null) progress else null)
+        checkpoint = progress
     }
 
     // A streamed prefix was visible before the client reported a broken response.

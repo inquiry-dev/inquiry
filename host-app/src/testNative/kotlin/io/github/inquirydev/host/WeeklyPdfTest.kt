@@ -9,11 +9,14 @@ import io.github.inquirydev.FileRef
 import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.ToolResult
 import io.github.inquirydev.nativebridge.NativeHostTools
 import java.io.File
 import kotlinx.coroutines.runBlocking
@@ -107,7 +110,6 @@ class WeeklyPdfTest {
     @Test
     fun unsupportedSummaryProducesNoFileAndDoesNotRetry() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as HostApplication
-        assertTrue(app.pdfReady)
         app.notes.save(null, Note("2026-12-09", "Team meeting — 討論"))
         val summary = app.inquiry.submit(TaskRequest(SUMMARIZE_MEETINGS, SCRIPTED))
         assertTrue(summary.awaitResult() is TaskResult.Completed)
@@ -118,6 +120,16 @@ class WeeklyPdfTest {
         assertTrue(result.fileIds.isEmpty())
         val record = checkNotNull(app.inquiry.record(started.task.id))
         assertEquals(listOf("weekly_pdf"), record.steps.flatMap { it.exchanges }.map { it.call.name })
+    }
+
+    @Test
+    fun resumedPdfModelReportsInterruptedToolOutcomeWithoutCallingItAgain() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as HostApplication
+        val model = PdfDemo.models(app).getValue(WEEKLY_PDF_MODEL)()
+        val output = mutableListOf<ModelOutput>()
+        val exchange = ToolExchange(ToolCall("weekly-pdf", "weekly_pdf", "{}"), ToolResult(interrupted = true))
+        model.generate(ModelRequest(CREATE_WEEKLY_PDF, emptyList(), listOf(exchange))) { output.add(it) }
+        assertEquals(listOf(ModelOutput.Text("PDF creation was interrupted. Its outcome is unknown.")), output)
     }
 
     @Test

@@ -11,7 +11,10 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal object PdfDemo {
     const val enabled = true
-    val models = mapOf(WEEKLY_PDF_MODEL to ::model)
+    fun models(app: HostApplication) = mapOf(WEEKLY_PDF_MODEL to {
+        check(app.pdfReady) { "Could not register the weekly PDF tool" }
+        model()
+    })
 
     fun install(app: HostApplication): Boolean {
         val adapter = NativeHostTools(app.inquiry.tools)
@@ -28,10 +31,14 @@ internal object PdfDemo {
         when {
             request.history.isNotEmpty() -> {
                 val result = request.history.single().result
+                val error = result.error
                 val fileId = (result.value as? JsonObject)?.get("id") as? JsonPrimitive
-                val message = result.error ?: if (fileId?.isString == true) {
-                    "Weekly meeting PDF created."
-                } else "Could not create the weekly PDF."
+                val message = when {
+                    result.interrupted -> "PDF creation was interrupted. Its outcome is unknown."
+                    error != null -> error
+                    fileId?.isString == true -> "Weekly meeting PDF created."
+                    else -> "Could not create the weekly PDF."
+                }
                 emit(ModelOutput.Text(message))
             }
             summary.isBlank() -> emit(ModelOutput.Text("Summarize this week's meetings before creating a PDF."))

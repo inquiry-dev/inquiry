@@ -1,6 +1,7 @@
 package io.github.inquirydev.host
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -23,6 +24,7 @@ import io.github.inquirydev.UserQuestion
 import io.github.inquirydev.showApprovals
 import java.io.IOException
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
@@ -31,6 +33,12 @@ class MainActivity : Activity() {
     private var taskId: String? = null
     private var resumed = false
     private var refreshQuestion: (() -> Unit)? = null
+    private var browseSavedTasks: (() -> Unit)? = null
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == OPEN_SAVED_TASKS) browseSavedTasks?.invoke()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -120,7 +128,15 @@ class MainActivity : Activity() {
         val reviewHint = label(16f).apply {
             text = "Review meetings while you use other apps. Tap the notification to return."
         }
-        val launchers = listOf(intro, find, summarize, instruction, submit, questionDemo, approvalDemo, review, reviewHint)
+        val recoveryDemo = Button(this).apply {
+            text = "Start process recovery demo"
+            form.addView(this)
+        }
+        val savedTasks = Button(this).apply {
+            text = "Review saved tasks"
+            form.addView(this)
+        }
+        val launchers = listOf(intro, find, summarize, instruction, submit, questionDemo, approvalDemo, review, reviewHint, recoveryDemo, savedTasks)
         val reviewTitle = label(24f).apply {
             text = "Meeting summary"
             setTypeface(typeface, Typeface.BOLD)
@@ -161,6 +177,12 @@ class MainActivity : Activity() {
         val questionViews = listOf(questionLabel, answerInput, sendAnswer)
         questionViews.forEach { it.visibility = View.GONE }
         val result = label(14f, R.id.result)
+        val resumeTask = Button(this).apply {
+            text = "Resume task"
+            visibility = View.GONE
+            form.addView(this)
+        }
+        val recoveryCount = label(14f).apply { visibility = View.GONE }
         val follow = Button(this).apply {
             id = R.id.follow_up
             text = LAST_MEETING
@@ -190,6 +212,7 @@ class MainActivity : Activity() {
 
         val host = application as HostApplication
         val inquiry = host.inquiry
+        screen.launch { host.recovery.count.collect { recoveryCount.text = "Demo counter: $it" } }
         fun refreshApproval() {
             screen.launch {
                 try {
@@ -220,10 +243,17 @@ class MainActivity : Activity() {
             questionDemo.isEnabled = enabled
             approvalDemo.isEnabled = enabled
             review.isEnabled = enabled
+            recoveryDemo.isEnabled = enabled
         }
+        var observing: Job? = null
         fun showTask(id: String) {
             if (taskId == id) return
+            observing?.cancel()
+            refreshQuestion = null
             taskId = id
+            resumeTask.visibility = View.GONE
+            recoveryCount.visibility = View.GONE
+            questionViews.forEach { it.visibility = View.GONE }
             enableSubmission(false)
             follow.visibility = View.GONE
             follow.isEnabled = false
@@ -232,13 +262,14 @@ class MainActivity : Activity() {
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
-            screen.launch {
+            observing = screen.launch {
                 val task = inquiry.get(id)
                 if (task == null) {
                     progress.text = "Task unavailable"
                     enableSubmission(true)
                     return@launch
                 }
+                recoveryCount.visibility = if (task.instruction == RECOVERY_INSTRUCTION) View.VISIBLE else View.GONE
                 launch { task.showApprovals(this@MainActivity) }
                 var showingQuestionId: String? = null
                 fun renderQuestion(question: UserQuestion?) {
@@ -291,7 +322,11 @@ class MainActivity : Activity() {
                 task.observe().collect { event ->
                     when (event) {
                         is TaskEvent.Snapshot -> {
-                            if (event.step > 0) progress.text = "Step ${event.step}"
+                            if (task.state.value.isQueued) {
+                                progress.text = "Queued"
+                            } else if (event.step > 0) {
+                                progress.text = "Step ${event.step}"
+                            }
                             reply.text = event.text
                             renderQuestion(event.pendingQuestion)
                             if (event.pendingApproval != null) progress.text = "Waiting for approval"
@@ -324,7 +359,30 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                if (task.state.value.isInterrupted) result.text = "Interrupted"
+                if (task.state.value.isInterrupted) {
+                    val state = task.state.value
+                    val unknown = state.steps.flatMap { it.exchanges }.filter { it.result.interrupted }
+                    result.text = buildString {
+                        append(if (state.isQueued) "Saved in queue" else "Interrupted")
+                        unknown.forEach { append("\n${it.call.name}: Interrupted, outcome unknown") }
+                    }
+                    resumeTask.visibility = View.VISIBLE
+                    resumeTask.setOnClickListener {
+                        resumeTask.isEnabled = false
+                        screen.launch {
+                            try {
+                                inquiry.resume(id)
+                                taskId = null
+                                showTask(id)
+                                host.refreshRecoveryNotice()
+                            } catch (_: IOException) {
+                                result.text = "Could not save the task for resume. Try again."
+                            } finally {
+                                resumeTask.isEnabled = true
+                            }
+                        }
+                    }
+                }
                 refreshQuestion = null
                 enableSubmission(true)
             }
@@ -332,6 +390,26 @@ class MainActivity : Activity() {
 
         val active = (host.review.value as? Review.Running)?.id
         (active ?: savedInstanceState?.getString("taskId") ?: host.lastPdfTaskId)?.let(::showTask)
+        fun selectSavedTask() {
+            screen.launch {
+                val saved = inquiry.awaitingResume()
+                if (saved.isEmpty()) {
+                    AlertDialog.Builder(this@MainActivity).setMessage("No saved tasks awaiting resume.")
+                        .setPositiveButton("OK", null).show()
+                } else {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Saved tasks")
+                        .setItems(saved.map { it.request.instruction }.toTypedArray()) { _, index ->
+                            showTask(saved[index].id)
+                        }.setNegativeButton("Close", null).show()
+                }
+            }
+        }
+        browseSavedTasks = ::selectSavedTask
+        savedTasks.setOnClickListener { selectSavedTask() }
+        if (intent.action == OPEN_SAVED_TASKS && savedInstanceState == null) selectSavedTask()
+        recoveryDemo.setOnClickListener {
+            showTask(inquiry.submit(TaskRequest(RECOVERY_INSTRUCTION, RECOVERY)).id)
+        }
         summarize.setOnClickListener {
             instruction.setText(SUMMARIZE_MEETINGS)
             submit.performClick()
@@ -447,3 +525,5 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 }
+
+private const val RECOVERY_INSTRUCTION = "Test recovery after a counter update"

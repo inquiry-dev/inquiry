@@ -1,6 +1,12 @@
 package io.github.inquirydev
 
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.Collections
@@ -8,6 +14,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
@@ -18,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 
 data class TraceRetention(
     val maxAgeMillis: Long = 7L * 24 * 60 * 60 * 1000,
@@ -30,31 +39,66 @@ data class TraceRetention(
 }
 
 class Traces internal constructor(private val directory: File?) {
+    private data class DetailConfig(
+        val level: TraceLevel,
+        val review: TraceDetailReview?,
+        val retention: TraceDetailRetention,
+    )
+
     private val lock = Mutex()
     private val memory = mutableMapOf<String, Trace>()
     private val json = Json { ignoreUnknownKeys = true }
     private val live = ConcurrentHashMap<String, MutableStateFlow<Trace?>>()
     private val finished = linkedMapOf<String, Long>()
     private var indexed = false
+    private val details = directory?.parentFile?.resolve("trace-details")?.let(::TraceDetailStore)
+    @Volatile private var detailConfig: DetailConfig? = null
 
     /** Shared by Inquiry instances using this store. Set before submission. */
     @Volatile var retention = TraceRetention()
 
+    /** Configure collection for this Task store. Detailed collection starts after opt-in. */
+    suspend fun configureDetails(
+        context: Context,
+        level: TraceLevel,
+        review: TraceDetailReview? = null,
+        retention: TraceDetailRetention = TraceDetailRetention(),
+    ) = lock.withLock {
+        if (level == TraceLevel.Standard) {
+            detailConfig = null
+            return@withLock
+        }
+        check(BuildConfig.DEBUG) { "Detailed Trace diagnostics require a debug Inquiry build" }
+        val app = context.applicationContext
+        check(app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            "Detailed Trace diagnostics require a debuggable Host App"
+        }
+        withContext(Dispatchers.IO) {
+            val root = directory?.parentFile?.canonicalFile
+            check(root != null && listOf(app.filesDir, app.noBackupFilesDir).any {
+                root.toPath().startsWith(it.canonicalFile.toPath())
+            }) { "Detailed Trace diagnostics require an app-private Task record directory" }
+            requireNotNull(details).rotate(retention)
+        }
+        detailConfig = DetailConfig(level, review, retention)
+    }
+
     /** Deleting a live Trace also stops further collection for that Task. */
     suspend fun delete(taskId: String): Boolean = lock.withLock {
-        if (read(taskId) == null) return false
+        if (!taskId.matches(taskIdPattern)) return false
+        if (read(taskId) == null && taskId !in detailIds()) return false
         remove(taskId)
     }
 
     suspend fun clear() = lock.withLock {
-        for (id in diskIds() + memory.keys + live.keys) remove(id)
+        for (id in diskIds() + detailIds() + memory.keys + live.keys) remove(id)
     }
 
     internal suspend fun deleteForTask(id: String): Boolean = lock.withLock {
         id.matches(taskIdPattern) && remove(id)
     }
 
-    private suspend fun remove(id: String): Boolean {
+    private suspend fun remove(id: String, includeDetails: Boolean = true): Boolean {
         live.remove(id)?.value = null
         memory.remove(id)
         finished.remove(id)
@@ -66,10 +110,20 @@ class Traces internal constructor(private val directory: File?) {
                     directory.resolve("$id.tmp"),
                     directory.parentFile!!.resolve("$id.trace-gap"),
                 )
-                files.all { !it.exists() || it.delete() }
+                val removed = files.map { !it.exists() || it.delete() }.all { it }
+                if (includeDetails) details?.remove(id)
+                removed
             } catch (_: Exception) {
                 false
             }
+        }
+    }
+
+    private suspend fun detailIds(): Set<String> = withContext(Dispatchers.IO) {
+        try {
+            details?.taskIds().orEmpty()
+        } catch (_: IOException) {
+            emptySet()
         }
     }
 
@@ -98,12 +152,20 @@ class Traces internal constructor(private val directory: File?) {
         val ordered = finished.entries.sortedBy { it.value }
         for ((index, entry) in ordered.withIndex()) {
             if (index >= ordered.size - policy.maxTasks && entry.value > cutoff) break
-            remove(entry.key)
+            remove(entry.key, includeDetails = false)
         }
     }
 
     internal fun begin(trace: Trace) {
         live[trace.taskId] = MutableStateFlow(trace.snapshot())
+    }
+
+    internal suspend fun resumeRecording(id: String): Trace? = lock.withLock {
+        if (!retention.enabled) return null
+        val previous = read(id)?.takeIf { it.spans.isNotEmpty() } ?: return null
+        val spans = previous.spans.toMutableList()
+        spans[0] = spans[0].copy(status = SpanStatus.Running, error = null, durationMillis = null)
+        previous.copy(spans = spans, finishedAtEpochMillis = null).also(::begin)
     }
 
     internal fun recording(id: String) = live.containsKey(id)
@@ -122,17 +184,129 @@ class Traces internal constructor(private val directory: File?) {
     }.onCompletion { cause ->
         // first(), take() and cancelled screens aren't failed receivers.
         if (cause != null && cause !is CancellationException) withContext(NonCancellable) {
-            lock.withLock {
-                val trace = read(taskId) ?: return@withLock
-                val marked = write(trace.copy(incomplete = true))
-                live[taskId]?.value = marked
-            }
+            lock.withLock { markIncomplete(taskId) }
         }
     }
 
     suspend fun get(taskId: String): Trace? = lock.withLock {
         rotate()
+        if (!rotateDetails()) markIncomplete(taskId)
         read(taskId)
+    }
+
+    /** Write one JSON document or a Full ZIP. The caller retains ownership of destination. */
+    suspend fun export(
+        taskId: String,
+        destination: OutputStream,
+        level: TraceLevel = TraceLevel.Standard,
+    ): Boolean {
+        val (trace, records) = lock.withLock {
+            val config = detailConfig
+            if (level != TraceLevel.Standard) {
+                check(BuildConfig.DEBUG && config != null && config.level >= level) {
+                    "Requested Trace export level is disabled"
+                }
+            }
+            rotate()
+            if (!rotateDetails()) markIncomplete(taskId)
+            if (read(taskId) == null) return false
+            val saved = if (level == TraceLevel.Standard) emptyList() else withContext(Dispatchers.IO) {
+                try {
+                    requireNotNull(details).read(taskId, level)
+                } catch (_: Exception) {
+                    emptyList<StoredTraceDetail>().also { markIncomplete(taskId) }
+                }
+            }
+            requireNotNull(read(taskId)) to saved
+        }
+        try {
+            withContext(Dispatchers.IO) { writeTraceExport(destination, trace, level, records) }
+        } catch (failure: IOException) {
+            lock.withLock { markIncomplete(taskId) }
+            throw failure
+        }
+        return true
+    }
+
+    private suspend fun rotateDetails(): Boolean =
+        try {
+            withContext(Dispatchers.IO) {
+                details?.rotate(detailConfig?.retention ?: TraceDetailRetention())
+            }
+            true
+        } catch (_: IOException) {
+            false
+        }
+
+    private suspend fun markIncomplete(taskId: String) {
+        val trace = read(taskId) ?: return
+        val marked = write(trace.copy(incomplete = true))
+        live[taskId]?.value = marked
+    }
+
+    internal suspend fun reviewDetail(taskId: String, spanId: Int, kind: TraceDetailKind, candidate: JsonElement) {
+        val config = detailConfig ?: return
+        val review = config.review ?: return
+        if (!recording(taskId)) return
+        val value = try {
+            review.project(kind, candidate) ?: return
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            lock.withLock { if (recording(taskId)) markIncomplete(taskId) }
+            return
+        }
+        lock.withLock {
+            if (detailConfig !== config || !recording(taskId)) return
+            try {
+                writeDetail(taskId, StoredTraceDetail(spanId, kind, value), config.retention)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                markIncomplete(taskId)
+            }
+        }
+    }
+
+    // The screen producer must complete its Sensitive Screen check before providing
+    // a tree, and all screenshot safety checks before supplying a Bitmap. There is
+    // deliberately no raw OCR input or public API for attaching arbitrary captures.
+    @JvmSynthetic
+    internal suspend fun recordScreen(
+        taskId: String,
+        spanId: Int,
+        tree: JsonElement?,
+        screenshot: Bitmap?,
+        screenCheck: ScreenDiagnosticCheck,
+        screenshotCheck: ScreenDiagnosticCheck,
+    ) {
+        if (screenCheck != ScreenDiagnosticCheck.Passed || screenshotCheck == ScreenDiagnosticCheck.Sensitive) return
+        tree?.let { reviewDetail(taskId, spanId, TraceDetailKind.ScreenTree, it) }
+        if (screenshot == null || screenshotCheck != ScreenDiagnosticCheck.Passed) return
+        lock.withLock {
+            val config = detailConfig ?: return
+            if (config.level != TraceLevel.Full || !recording(taskId)) return
+            try {
+                withContext(Dispatchers.IO) {
+                    if (screenshot.width.toLong() * screenshot.height > 2_000_000) {
+                        throw IOException("Trace screenshot exceeds size limit")
+                    }
+                    val png = ByteArrayOutputStream()
+                    if (!screenshot.compress(Bitmap.CompressFormat.PNG, 100, png)) {
+                        throw IOException("Could not encode Trace screenshot")
+                    }
+                    requireNotNull(details).write(
+                        taskId, StoredTraceDetail(spanId, TraceDetailKind.ScreenTree, png = png.toByteArray()),
+                        config.retention,
+                    )
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                markIncomplete(taskId)
+            }
+        }
+    }
+
+    private suspend fun writeDetail(taskId: String, detail: StoredTraceDetail, retention: TraceDetailRetention) {
+        withContext(Dispatchers.IO) { requireNotNull(details).write(taskId, detail, retention) }
     }
 
     private suspend fun read(taskId: String): Trace? {
@@ -175,7 +349,8 @@ class Traces internal constructor(private val directory: File?) {
 
     private suspend fun complete(trace: Trace): Trace {
         val now = System.currentTimeMillis()
-        val saved = write(trace.copy(finishedAtEpochMillis = now))
+        val detailsRotated = rotateDetails()
+        val saved = write(trace.copy(finishedAtEpochMillis = now, incomplete = trace.incomplete || !detailsRotated))
         finished[trace.taskId] = now
         rotate()
         return saved
@@ -213,6 +388,8 @@ class Traces internal constructor(private val directory: File?) {
         }
     }
 }
+
+internal enum class ScreenDiagnosticCheck { Passed, Sensitive, Incomplete }
 
 private val taskIdPattern = Regex("[0-9a-f-]{36}")
 private val Trace.running get() = spans.firstOrNull()?.status == SpanStatus.Running

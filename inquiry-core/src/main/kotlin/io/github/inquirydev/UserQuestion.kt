@@ -17,7 +17,10 @@ internal suspend fun TaskHandle.askUser(step: Int, call: ToolCall, arguments: Js
         publish(TaskEvent.Tool.Call(step, call))
         return ToolExchange(call, ToolResult(error = "Invalid arguments"))
     }
-    return ToolExchange(call, ToolResult(), askUser(prompt.content, call))
+    val saved = state.value.steps.last()
+    val question = saved.userQuestions.lastOrNull { it.toolCallId == call.id }
+    val answer = saved.userAnswers.firstOrNull { it.questionId == question?.id }
+    return ToolExchange(call, ToolResult(), answer ?: askUser(prompt.content, call))
 }
 
 @Serializable
