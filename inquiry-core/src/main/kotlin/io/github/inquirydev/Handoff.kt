@@ -28,13 +28,23 @@ internal enum class HandoffAction(
 }
 
 internal class Handoff(
-    val action: HandoffAction,
+    val name: String,
+    val title: String,
     val intent: Intent,
     val fields: List<Pair<String, String>>,
     val proposal: HandoffProposal,
     val fixedUrl: Boolean = false,
+    val candidatePackages: Set<String>? = null,
 ) {
-    val description get() = if (action == HandoffAction.OpenUrl) fields.single().second else action.title
+    constructor(
+        action: HandoffAction,
+        intent: Intent,
+        fields: List<Pair<String, String>>,
+        proposal: HandoffProposal,
+        fixedUrl: Boolean = false,
+    ) : this(action.toolName, action.title, intent, fields, proposal, fixedUrl)
+
+    val description get() = if (name == OPEN_URL) fields.single().second else title
 }
 
 internal interface HandoffProposal {

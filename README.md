@@ -22,6 +22,7 @@ Tap **Start background review** to try a [foreground service with question and s
 Tap **Start process recovery demo** to try an interrupted tool with a visible counter. Follow the [Android process recovery procedure](docs/process-recovery.md) to inspect the saved Task and resume it explicitly.
 
 See [Open content in another app](docs/open-url.md) for the Android SDK's handoff tools and approval flow.
+See [Kotlin App Integrations](docs/app-integrations.md) to register a named action and try the core sample's order lookup.
 
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 

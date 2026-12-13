@@ -26,7 +26,7 @@ class ToolRejection : Exception("User refused")
 
 class HostTools internal constructor(
     private val conversations: Conversations?,
-    urlTools: UrlTools?,
+    private val urlTools: UrlTools?,
     private val documentTools: DocumentTools?,
 ) {
     constructor() : this(null, null, null)
@@ -64,7 +64,7 @@ class HostTools internal constructor(
         schema: String,
         approval: Approval = Approval.None,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
+    ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler)
 
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
@@ -76,6 +76,7 @@ class HostTools internal constructor(
         val timeoutMillis: Long,
         val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
+        val integration: RegisteredAppIntegration? = null,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
         val approvalKey by lazy {
@@ -92,6 +93,42 @@ class HostTools internal constructor(
         documentTools?.install(this)
         entries.toMap()
     }
+
+    @PublishedApi
+    internal fun <A : Any> registerAppIntegration(
+        name: String,
+        description: String,
+        candidatePackages: Set<String>,
+        result: ActivityResultSemantics,
+        arguments: KSerializer<A>,
+        prepare: (A) -> ActivityRequest,
+    ) {
+        val handoffs = checkNotNull(urlTools) { "App Integration requires an Android Inquiry instance" }
+        require(name.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "Invalid App Integration name" }
+        val packages = candidatePackages.toSet()
+        require(packages.isNotEmpty() && packages.none(String::isBlank)) { "Declare candidate packages" }
+        val descriptor = arguments.descriptor
+        require(descriptor.kind == StructureKind.CLASS || descriptor.kind == StructureKind.OBJECT) {
+            "App Integration arguments must be an object"
+        }
+        val resultDescription = when (result) {
+            ActivityResultSemantics.Unconfirmed ->
+                "Opening the screen returns unconfirmed. Ask the User to confirm any outcome later work depends on."
+        }
+        val integration = RegisteredAppIntegration(name, description, packages) { input ->
+            try {
+                prepare(Json.decodeFromJsonElement(arguments, input))
+            } catch (_: IllegalArgumentException) {
+                throw ToolFailure("Invalid arguments")
+            }
+        }
+        add(name, "$description One-time approval is required. $resultDescription",
+            descriptor.schema().toString(), ApprovalPolicy(Approval.None), false, DEFAULT_TOOL_TIMEOUT_MILLIS,
+            integration = integration) { input -> handoffs.openIntegration(integration, input) }
+    }
+
+    @Synchronized
+    internal fun appIntegration(name: String) = entries[name]?.integration
 
     inline fun <reified A : Any, reified R> register(
         name: String,
@@ -212,7 +249,7 @@ class HostTools internal constructor(
         approval: ApprovalPolicy,
         timeoutMillis: Long,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, schema, approval, false, timeoutMillis, handler)
+    ) = add(name, description, schema, approval, false, timeoutMillis, handler = handler)
 
     @Synchronized
     private fun add(
@@ -222,6 +259,7 @@ class HostTools internal constructor(
         approval: ApprovalPolicy,
         screen: Boolean,
         timeoutMillis: Long,
+        integration: RegisteredAppIntegration? = null,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(timeoutMillis > 0)
@@ -229,12 +267,22 @@ class HostTools internal constructor(
             "Invalid, reserved or duplicate Host Tool name"
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
-        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler)
+        entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler,
+            integration)
     }
 
     @Synchronized
-    internal fun snapshot(disabled: Set<String>, structured: Boolean) =
-        entries.filter { (name, entry) -> name !in disabled && (structured || entry !== builtIns[name]) }
+    internal fun snapshot(request: TaskRequest, structured: Boolean): Map<String, Entry> {
+        val offered = entries.filter { (name, entry) ->
+            val integration = entry.integration != null || entry === builtIns[name]
+            name !in request.disabledHostTools &&
+                (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name)))
+        }
+        if (FIND_APPS !in builtIns || request.integrations == null || offered.any { (name, entry) ->
+                name != FIND_APPS && (entry.integration != null || entry === builtIns[name])
+            }) return offered
+        return offered - FIND_APPS
+    }
 
     internal suspend fun dispatch(
         task: TaskHandle,

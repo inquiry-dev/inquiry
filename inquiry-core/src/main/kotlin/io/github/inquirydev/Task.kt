@@ -41,7 +41,37 @@ data class TaskRequest(
     val targetApps: Map<String, String> = emptyMap(),
     /** Exact URLs supplied directly by the User through a dedicated Host input. */
     val directUrls: Set<String> = emptySet(),
+    /** Names of App Integration actions available to this Task. Null allows every registered action. */
+    val integrations: Set<String>? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        instruction: String,
+        modelClientId: String,
+        disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long = Long.MAX_VALUE,
+        limits: TaskLimits = TaskLimits(),
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+        allowedApps: Set<String>? = null,
+        targetApps: Map<String, String> = emptyMap(),
+        directUrls: Set<String> = emptySet(),
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+        limits: TaskLimits = this.limits,
+        approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
+        allowedApps: Set<String>? = this.allowedApps,
+        targetApps: Map<String, String> = this.targetApps,
+        directUrls: Set<String> = this.directUrls,
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         instruction: String,
@@ -62,7 +92,7 @@ data class TaskRequest(
         limits: TaskLimits = this.limits,
         approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
     ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -81,7 +111,7 @@ data class TaskRequest(
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
         approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
     ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     @JvmName("component5")
@@ -104,7 +134,7 @@ data class TaskRequest(
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
         limits: TaskLimits = this.limits,
     ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     // Preserve the original constructors and copy defaults for already compiled callers.
     @JvmOverloads
@@ -130,7 +160,7 @@ data class TaskRequest(
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
     ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -139,7 +169,7 @@ data class TaskRequest(
         disabledHostTools: Set<String> = this.disabledHostTools,
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
     ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -148,7 +178,7 @@ data class TaskRequest(
         disabledHostTools: Set<String> = this.disabledHostTools,
         limits: TaskLimits = this.limits,
     ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
 
     // Older limits-only clients destructured the fourth field as TaskLimits.
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
@@ -1094,11 +1124,11 @@ class TaskHandle internal constructor(
         deliver(next, TaskEvent.Resumed(next.step))
     }
 
-    internal suspend fun lockHandoffTarget(action: HandoffAction, target: UrlTarget) = mutate {
+    internal suspend fun lockHandoffTarget(action: String, target: UrlTarget) = mutate {
         val locked = checkpoint.targetFor(action)
         check(locked == null || locked == target)
         if (locked == null) {
-            save(current, checkpoint.copy(handoffTargets = checkpoint.handoffTargets + (action.toolName to target)))
+            save(current, checkpoint.copy(handoffTargets = checkpoint.handoffTargets + (action to target)))
         }
     }
 
@@ -1106,9 +1136,9 @@ class TaskHandle internal constructor(
         save(current, checkpoint.copy(rejectedTransfers = checkpoint.rejectedTransfers + key))
     }
 
-    internal suspend fun handoffLaunched(action: HandoffAction) = mutate {
-        check(checkpoint.handlerStarted && checkpoint.calls.first().name == action.toolName && !checkpoint.handoffLaunched)
-        save(current, checkpoint.copy(handoffActions = checkpoint.handoffActions + action.toolName, handoffLaunched = true))
+    internal suspend fun handoffLaunched(action: String) = mutate {
+        check(checkpoint.handlerStarted && checkpoint.calls.first().name == action && !checkpoint.handoffLaunched)
+        save(current, checkpoint.copy(handoffActions = checkpoint.handoffActions + action, handoffLaunched = true))
     }
 
     internal suspend fun lockDocumentTarget(action: String, target: UrlTarget) = mutate {
