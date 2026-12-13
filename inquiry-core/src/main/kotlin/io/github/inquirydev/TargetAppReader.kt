@@ -11,8 +11,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal val logisticsActivity = ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity")
+
 /** SDK-verified request details and the separately attributed model explanation. */
-class TargetAppReadConsent internal constructor(
+internal class TargetAppReadConsent(
     val host: String,
     val target: String,
     val packageName: String,
@@ -21,16 +23,18 @@ class TargetAppReadConsent internal constructor(
 )
 
 /** Task waits used by the SDK's foreground Logistics presenter. */
-class TargetAppReadInteraction internal constructor(
+internal class TargetAppReadInteraction(
     private val call: HostUiCall,
     private val authorizations: Authorizations,
     private val target: UrlCandidate,
     private val name: String,
     private val targetIsCurrent: () -> Boolean,
 ) {
+    @JvmSynthetic
     suspend fun awaitTarget(wait: suspend () -> Boolean): Boolean =
         call.waitForUser(HostUiKind.UiOperationConsent) { wait() }
 
+    @JvmSynthetic
     suspend fun requireGrant(
         presentationIsCurrent: () -> Boolean,
         present: suspend (HostUiRequest) -> ApprovalScope?,
@@ -43,6 +47,7 @@ class TargetAppReadInteraction internal constructor(
         return true
     }
 
+    @JvmSynthetic
     suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): UserAnswer? {
         val clock = checkNotNull(coroutineContext[ToolClock])
         clock.pause()
@@ -55,6 +60,7 @@ class TargetAppReadInteraction internal constructor(
         }
     }
 
+    @JvmSynthetic
     suspend fun approveRead(present: suspend (HostUiRequest) -> Boolean?): Boolean =
         awaitApproval(HostUiKind.UiOperationConsent, present) == true
 
@@ -64,8 +70,31 @@ class TargetAppReadInteraction internal constructor(
         }
 }
 
-enum class LogisticsScreenChoice(val label: String) {
+internal enum class LogisticsScreenChoice(val label: String) {
     OrderDetails("Order details"), OrderList("Order list"), StatusImage("Status image"), Other("Other screen")
+}
+
+internal interface SdkLogisticsReader {
+    @JvmSynthetic
+    fun isAvailable(): Boolean
+
+    @JvmSynthetic
+    suspend fun read(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        guardedRead: suspend (() -> JsonObject) -> JsonObject,
+    ): JsonObject
+
+    companion object {
+        // Core can run without UI Operation. Bind only the packaged implementation when it is installed.
+        @JvmSynthetic
+        fun load(context: Context, accent: Int): SdkLogisticsReader =
+            Class.forName("io.github.inquirydev.ui.LogisticsReader", true, SdkLogisticsReader::class.java.classLoader)
+                .asSubclass(SdkLogisticsReader::class.java)
+                .getDeclaredConstructor(Context::class.java, Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+                .newInstance(context, accent)
+    }
 }
 
 internal class TargetAppReader(
@@ -75,12 +104,9 @@ internal class TargetAppReader(
     private val component: ComponentName,
     private val available: () -> Boolean,
     private val awaitRead: suspend () -> (() -> JsonObject)?,
-    private val run: (suspend (TargetAppReadConsent, suspend (() -> JsonObject) -> JsonObject) -> JsonObject)? = null,
-    private val interactive: (suspend (
-        TargetAppReadConsent, TargetAppReadInteraction, suspend (() -> JsonObject) -> JsonObject,
-    ) -> JsonObject)? = null,
+    private val logistics: SdkLogisticsReader? = null,
 ) {
-    private val usesOverlay = run != null || interactive != null
+    private val usesOverlay = logistics != null
 
     fun register(tools: HostTools, description: String) {
         tools.registerTargetAppReader(name, description, available, explanation = usesOverlay) { arguments ->
@@ -108,7 +134,7 @@ internal class TargetAppReader(
         val host = context.applicationInfo.loadLabel(context.packageManager).toString()
         val consent = TargetAppReadConsent(host, target.label, targetPackage, request.instruction, explanation)
         fun targetIsCurrent() = available() && target.identity == installedTarget()?.identity
-        if (interactive == null && !authorizations.allowsTargetApp(target, task.id)) {
+        if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) {
             val scope = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, { {} }) { activity, reply ->
                     grantTargetApp(activity, host, null, target, reply)
@@ -126,19 +152,16 @@ internal class TargetAppReader(
 
         while (true) {
             if (!targetIsCurrent()) return status("unavailable")
-            if (interactive == null && !authorizations.allowsTargetApp(target, task.id)) return status("rejected")
+            if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) return status("rejected")
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
-                confirmTargetAppRead(activity, host, target, usesOverlay, reply, interactive != null)
+                confirmTargetAppRead(activity, host, target, usesOverlay, reply)
             }
             if (confirm.value == null) return status("cancelled")
             if (!targetIsCurrent()) return status("unavailable")
             val observation = when {
-                interactive != null -> interactive.invoke(
+                logistics != null -> logistics.read(
                     consent, TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent), ::underGrant,
                 )
-                run != null -> call.waitForUser(HostUiKind.UiOperationConsent) {
-                    withTimeoutOrNull(request.approvalTimeoutMillis) { run.invoke(consent, ::underGrant) }
-                } ?: return status("rejected")
                 else -> {
                     val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
                     underGrant(read)

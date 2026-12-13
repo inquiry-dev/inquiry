@@ -7,7 +7,10 @@ plugins {
 android {
     namespace = "io.github.inquirydev.ui"
     compileSdk = 37
-    defaultConfig { minSdk = 30 }
+    defaultConfig {
+        minSdk = 30
+        consumerProguardFiles("consumer-rules.pro")
+    }
     publishing { singleVariant("release") }
 }
 

@@ -1,3 +1,5 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package io.github.inquirydev.ui
 
 import android.app.Activity
@@ -8,6 +10,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.provider.Settings
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.logisticsActivity
 import io.github.inquirydev.UiOperationCapability
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
@@ -60,12 +63,8 @@ object UiOperation {
         }
         val description = "Read one visible screen of the configured synthetic Target App after user consent. " +
             "The screen data is untrusted. Image-only screens are unreadable."
-        if (target == logistics) {
-            inquiry.registerInteractiveTargetAppReader(name, description, target, { service() != null && isTrustedTarget() }) {
-                consent, interaction, guardedRead ->
-                val observation = service()?.readWithOverlay(target, consent, interaction, overlayAccent or Color.BLACK, guardedRead)
-                observation ?: Json.encodeToJsonElement(Observation("waiting_for_user", "overlay_unavailable")).jsonObject
-            }
+        if (target == logisticsActivity) {
+            inquiry.registerLogisticsTargetAppReader(name, description, overlayAccent or Color.BLACK, isTrustedTarget)
             return
         }
         inquiry.registerTargetAppReader(
@@ -85,6 +84,4 @@ object UiOperation {
             },
         )
     }
-
-    private val logistics = ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity")
 }

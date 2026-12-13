@@ -1,3 +1,5 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package io.github.inquirydev.ui
 
 import android.accessibilityservice.AccessibilityService
@@ -105,6 +107,7 @@ class ScreenObservationService : AccessibilityService() {
             }
         }
 
+    @JvmSynthetic
     internal suspend fun readWithOverlay(
         target: ComponentName,
         consent: TargetAppReadConsent,

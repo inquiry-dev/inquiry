@@ -901,6 +901,7 @@ class TaskHandle internal constructor(
         }
     }
 
+    @JvmSynthetic
     internal suspend fun askOnTarget(
         prompt: String,
         toolCallId: String,

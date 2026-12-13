@@ -153,6 +153,7 @@ class Inquiry private constructor(
     /**
      * Bridge for optional SDK modules. [awaitRead] may wait for foreground metadata and return
      * a read callback. The SDK invokes that callback on the main thread under the live Grant.
+     * The Logistics demo has its own registration in the UI Operation module.
      */
     fun registerTargetAppReader(
         name: String,
@@ -161,40 +162,30 @@ class Inquiry private constructor(
         available: () -> Boolean,
         awaitRead: suspend () -> (() -> JsonObject)?,
     ) {
+        require(component.packageName != logisticsActivity.packageName) {
+            "Logistics observation requires UiOperation.install"
+        }
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
         TargetAppReader(app, authorizations, name, component, available, awaitRead)
             .register(tools, description)
     }
 
-    /** SDK module bridge for a foreground read that needs its own on-screen consent. */
-    fun registerConsentedTargetAppReader(
+    @JvmSynthetic
+    internal fun registerLogisticsTargetAppReader(
         name: String,
         description: String,
-        component: ComponentName,
-        available: () -> Boolean,
-        run: suspend (TargetAppReadConsent, suspend (() -> JsonObject) -> JsonObject) -> JsonObject,
+        accent: Int,
+        isTrustedTarget: () -> Boolean,
     ) {
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
-        TargetAppReader(app, authorizations, name, component, available, { null }, run)
-            .register(tools, description)
-    }
-
-    /** SDK module bridge for the interactive, same-signed Logistics demo. */
-    fun registerInteractiveTargetAppReader(
-        name: String,
-        description: String,
-        component: ComponentName,
-        available: () -> Boolean,
-        run: suspend (TargetAppReadConsent, TargetAppReadInteraction, suspend (() -> JsonObject) -> JsonObject) -> JsonObject,
-    ) {
-        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
-        require(component == ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity"))
+        require(app.packageName != logisticsActivity.packageName) { "The Target App must be separate from the Host App" }
+        val reader = SdkLogisticsReader.load(app, accent)
         val trusted = {
             UiOperationCapability.query(app) == UiOperationCapability.Available &&
-                app.packageManager.checkSignatures(app.packageName, component.packageName) ==
-                android.content.pm.PackageManager.SIGNATURE_MATCH && available()
+                app.packageManager.checkSignatures(app.packageName, logisticsActivity.packageName) ==
+                android.content.pm.PackageManager.SIGNATURE_MATCH && reader.isAvailable() && isTrustedTarget()
         }
-        TargetAppReader(app, authorizations, name, component, trusted, { null }, interactive = run)
+        TargetAppReader(app, authorizations, name, logisticsActivity, trusted, { null }, logistics = reader)
             .register(tools, description)
     }
 
