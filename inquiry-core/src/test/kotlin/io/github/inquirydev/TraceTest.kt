@@ -223,6 +223,57 @@ class TraceTest {
     }
 
     @Test(timeout = 10000)
+    fun deletionPreservesConversationHistoryAndNeverReissuesAFollowUp() = runBlocking {
+        for (persist in listOf(false, true)) {
+            val store = if (persist) directory.newFolder() else null
+            val wait = CompletableDeferred<Unit>()
+            val client = ToolModelClient { input, emit ->
+                if (input.instruction == "C") wait.await()
+                emit(ModelOutput.Text(input.instruction))
+                TokenUsage(1, 1)
+            }
+            val factories = mapOf("local" to { client })
+            val inquiry = Inquiry(factories, store)
+            val a = inquiry.submit(request.copy(instruction = "A"))
+            assertTrue(a.awaitResult() is TaskResult.Completed)
+            val b = (inquiry.followUp(a.id, request.copy(instruction = "B")) as FollowUpResult.Started).task
+            assertTrue(b.awaitResult() is TaskResult.Completed)
+            val c = (inquiry.followUp(b.id, request.copy(instruction = "C")) as FollowUpResult.Started).task
+            try {
+                assertEquals(a.conversationId, b.conversationId)
+                assertEquals(a.conversationId, c.conversationId)
+                assertEquals(listOf(a.id, b.id, c.id), listOf(a, b, c).map { inquiry.traces.get(it.id)?.taskId })
+                assertTrue(inquiry.traces.delete(b.id))
+                assertFalse("Live C still needs B's history", inquiry.delete(b.id))
+                assertFalse("Live C cannot be deleted", inquiry.delete(c.id))
+                assertEquals(FollowUpResult.NotLatest(c.id), inquiry.followUp(a.id, request))
+                wait.complete(Unit)
+                assertTrue(c.awaitResult() is TaskResult.Completed)
+                assertFalse("C still needs A's history", inquiry.delete(a.id))
+                assertTrue(inquiry.traces.get(a.id) != null)
+                assertTrue(inquiry.delete(c.id))
+                assertEquals(null, inquiry.traces.get(c.id))
+
+                val reopened = if (store == null) inquiry else {
+                    val copy = directory.newFolder()
+                    store.copyRecursively(copy)
+                    Inquiry(factories, copy)
+                }
+                assertEquals(null, reopened.get(c.id))
+                assertEquals(null, reopened.traces.get(b.id))
+                assertEquals(FollowUpResult.Unavailable, reopened.followUp(b.id, request))
+                assertEquals(FollowUpResult.Unavailable, reopened.followUp(a.id, request))
+                assertTrue(reopened.delete(b.id))
+                assertEquals(FollowUpResult.Unavailable, reopened.followUp(a.id, request))
+                assertTrue(reopened.delete(a.id))
+            } finally {
+                wait.complete(Unit)
+                inquiry.cancel(c.id)
+            }
+        }
+    }
+
+    @Test(timeout = 10000)
     fun timeoutRefusalAndPublicErrorHaveDistinctCategoriesEvenWithIdenticalText() = runBlocking {
         val client = ToolModelClient { input, emit ->
             if (input.history.isEmpty()) {

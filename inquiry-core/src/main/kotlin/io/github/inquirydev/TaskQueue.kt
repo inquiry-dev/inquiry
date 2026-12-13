@@ -51,12 +51,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     suspend fun record(id: String) = lock.withLock { records.read(id) }
     suspend fun unfinished() = lock.withLock { records.unfinished() }
 
-    suspend fun delete(id: String): Boolean = lock.withLock {
-        if (records.read(id)?.result == null) return false
-        withContext(NonCancellable) {
-            records.traces.deleteForTask(id) && records.delete(id)
-        }
-    }
+    suspend fun delete(id: String): Boolean = lock.withLock { records.delete(id) }
 
     suspend fun cancel(id: String): Boolean {
         val execution: Deferred<TaskResult>?

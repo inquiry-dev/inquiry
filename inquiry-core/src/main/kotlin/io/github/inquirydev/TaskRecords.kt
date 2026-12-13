@@ -23,6 +23,7 @@ internal class TaskRecords(private val directory: File?) {
     class WriteFailure(cause: IOException) : IOException(cause)
 
     private val memory = ConcurrentHashMap<String, TaskRecord>()
+    private val deletedSuccessors = mutableSetOf<String>()
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun unfinished(): List<TaskRecord> {
@@ -48,16 +49,20 @@ internal class TaskRecords(private val directory: File?) {
         start: suspend (TaskRecord) -> TaskHandle,
     ): FollowUpResult =
         withContext(Dispatchers.IO) {
-            val parent = read(id) ?: return@withContext FollowUpResult.Unavailable
-            if (parent.result == null) return@withContext FollowUpResult.Unfinished
-            // File locks coordinate processes. The mutex prevents overlapping locks in one JVM.
-            appendLock.withLock {
-                if (directory == null) return@withLock appendLocked(parent, request, order, start)
-                RandomAccessFile(directory.resolve("conversation.lock"), "rw").use { file ->
-                    file.channel.lock().use { appendLocked(parent, request, order, start) }
-                }
+            if (read(id) == null) return@withContext FollowUpResult.Unavailable
+            withConversationLock {
+                val parent = read(id) ?: return@withConversationLock FollowUpResult.Unavailable
+                if (parent.result == null) return@withConversationLock FollowUpResult.Unfinished
+                appendLocked(parent, request, order, start)
             }
         }
+
+    private suspend fun <T> withConversationLock(action: suspend () -> T): T = appendLock.withLock {
+        if (directory == null) return@withLock action()
+        RandomAccessFile(directory.resolve("conversation.lock"), "rw").use { file ->
+            file.channel.lock().use { action() }
+        }
+    }
 
     private suspend fun appendLocked(
         parent: TaskRecord,
@@ -68,7 +73,7 @@ internal class TaskRecords(private val directory: File?) {
         var latest = parent
         while (true) {
             val next = successor(latest.id)
-            val missing = if (directory == null) !memory.containsKey(next)
+            val missing = if (directory == null) !memory.containsKey(next) && next !in deletedSuccessors
                 else Files.notExists(directory.resolve("$next.json").toPath())
             if (missing) break
             val child = read(next) ?: return FollowUpResult.Unavailable
@@ -90,6 +95,7 @@ internal class TaskRecords(private val directory: File?) {
 
     private companion object {
         val appendLock = Mutex()
+        const val DELETED_SUCCESSOR = "{\"deletedSuccessor\":true}"
         // Windows cannot always replace an open record. Serialize only the read and rename,
         // across all Inquiry instances, leaving encoding and temporary writes outside.
         val fileAccess = Any()
@@ -114,29 +120,62 @@ internal class TaskRecords(private val directory: File?) {
         }
     }
 
-    suspend fun delete(id: String): Boolean {
-        if (directory == null) return memory.remove(id) != null
-        if (!id.matches(Regex("[0-9a-f-]{36}"))) return false
-        return withContext(Dispatchers.IO) { directory.resolve("$id.json").delete() }
+    suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+        if (read(id)?.result == null) return@withContext false
+        try {
+            deleteFinished(id)
+        } catch (_: IOException) {
+            false
+        }
     }
+
+    private suspend fun deleteFinished(id: String): Boolean =
+        withConversationLock {
+            val record = read(id) ?: return@withConversationLock false
+            val next = successor(id)
+            val hasSuccessor = if (directory == null) memory.containsKey(next) else {
+                val child = directory.resolve("$next.json")
+                synchronized(fileAccess) {
+                    !Files.notExists(child.toPath()) && child.readText() != DELETED_SUCCESSOR
+                }
+            }
+            if (record.result == null || hasSuccessor) return@withConversationLock false
+            withContext(NonCancellable) erase@{
+                if (!traces.deleteForTask(id)) return@erase false
+                // Preserve the occupied successor ID while erasing all Task data.
+                // The same file remains the append commit point across process restarts.
+                if (directory == null) {
+                    if (record.previousTaskId != null) deletedSuccessors.add(id)
+                    memory.remove(id) != null
+                } else if (record.previousTaskId != null) {
+                    replace(id, DELETED_SUCCESSOR)
+                    true
+                } else {
+                    synchronized(fileAccess) { directory.resolve("$id.json").delete() }
+                }
+            }
+        }
 
     suspend fun save(record: TaskRecord) {
         if (directory == null) {
             memory[record.id] = record
             return
         }
-        withContext(Dispatchers.IO) {
-            directory.mkdirs()
-            val target = directory.resolve("${record.id}.json")
-            val pending = directory.resolve("${record.id}.tmp")
-            try {
-                pending.writeText(json.encodeToString(record))
-                synchronized(fileAccess) { Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE) }
-            } catch (error: IOException) {
-                throw WriteFailure(error)
-            } finally {
-                pending.delete()
-            }
+        withContext(Dispatchers.IO) { replace(record.id, json.encodeToString(record)) }
+    }
+
+    private fun replace(id: String, contents: String) {
+        val store = checkNotNull(directory)
+        store.mkdirs()
+        val target = store.resolve("$id.json")
+        val pending = store.resolve("$id.tmp")
+        try {
+            pending.writeText(contents)
+            synchronized(fileAccess) { Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE) }
+        } catch (error: IOException) {
+            throw WriteFailure(error)
+        } finally {
+            pending.delete()
         }
     }
 }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -155,6 +156,9 @@ class ApprovalTest {
         assertEquals(AnswerResult.NoLongerPending, cancelled.respond(old.id, ApprovalDecision.Allow()))
         assertNull(inquiry.record(cancelled.id)?.pendingApproval)
         assertTrue(history.isEmpty())
+        val stopped = requireNotNull(inquiry.traces.get(cancelled.id))
+        assertEquals(SpanStatus.Cancelled, stopped.spans.single { it.waitReason == WaitReason.Approval }.status)
+        assertEquals(SpanStatus.Cancelled, stopped.spans.single { it.operation == SpanOperation.Tool }.status)
 
         val expiring = inquiry.submit(request.copy(approvalTimeoutMillis = 400))
         val pending = expiring.pending()
@@ -164,6 +168,12 @@ class ApprovalTest {
         assertNull(inquiry.record(expiring.id)?.pendingApproval)
         assertEquals(List(2) { ToolResult(error = "Rejected", rejected = true) }, history.map { it.result })
         assertEquals(0, writes.get())
+        val trace = requireNotNull(inquiry.traces.get(expiring.id))
+        val approval = trace.spans.single { it.waitReason == WaitReason.Approval }
+        assertEquals(SpanError.ApprovalExpired, approval.error)
+        assertEquals(trace.callKey(pending.toolCallId), approval.toolCallId)
+        assertEquals(SpanError.Rejected, trace.spans.first { it.id == approval.parentId }.error)
+        assertFalse(trace.toString().contains(pending.message))
     }
 
     @Test(timeout = 10000)

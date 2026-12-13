@@ -9,6 +9,8 @@ import android.widget.EditText
 import android.widget.TextView
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.SpanOperation
+import io.github.inquirydev.WaitReason
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
@@ -167,6 +169,12 @@ class BackgroundReviewTest {
             assertEquals(wait, runBlocking { app.inquiry.record(review.id)?.pendingHostUi })
             val snapshot = runBlocking { review.observe().first() as TaskEvent.Snapshot }
             assertEquals(wait, snapshot.pendingHostUi)
+            val trace = runBlocking { checkNotNull(app.inquiry.traces.get(review.id)) }
+            val waits = trace.spans.filter { it.operation == SpanOperation.Wait }
+            assertEquals(listOf(WaitReason.Question, WaitReason.HostUi),
+                waits.map { it.waitReason })
+            assertEquals(trace.callKey(wait.toolCallId), waits.last().toolCallId)
+            assertTrue(!trace.toString().contains("Planning"))
             assertTrue(next.state.value.isQueued)
             assertNull(shadowOf(app).nextStartedActivity)
             assertTrue(notification().actions.isNullOrEmpty())

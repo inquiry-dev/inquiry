@@ -32,7 +32,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
 
     suspend fun record(id: String): TaskRecord? = queue.record(id)
 
-    /** Delete a finished Task and its Trace. Live and unfinished Tasks are protected. */
+    /** Delete a finished Task and its Trace if no retained follow-up depends on its history. */
     suspend fun delete(id: String): Boolean {
         if (!queue.delete(id)) return false
         tasks.remove(id)
