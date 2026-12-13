@@ -359,6 +359,7 @@ class TaskInspectorTest {
                     assertEquals(listOf(first.id, second.id), sdk { testInquiry.queue().map { it.id } })
                     assertTrue(task === sdk { testInquiry.resume(task.id) })
                     assertTrue(sdk { testInquiry.authorizations.list().isEmpty() })
+                    screen.capture("12-logistics-grant")
 
                     grant.performClick()
                     assertTrue(sdk { testInquiry.authorizations.list().isEmpty() })
@@ -376,6 +377,7 @@ class TaskInspectorTest {
                         assertFalse(mainScreen.findViewById<Button>(R.id.send_answer).isShown)
                     }
                     assertEquals(AnswerResult.NoLongerPending, sdk { task.answer(question.id, "Order details") })
+                    screen.capture("13-logistics-question")
                     touchOverlay(choice)
                     val approve = overlayLabel("Approve one read")
                     await("Inspector reports the window consent") { screen.has("Waiting for screen reading consent") }
