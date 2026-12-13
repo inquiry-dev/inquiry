@@ -26,12 +26,13 @@ Use `allowedApps` to limit the entire Task. Omit it to allow any eligible app or
 | --- | --- | --- |
 | `open_url` | `url` | The supplied HTTP or HTTPS page |
 | `share_text` | `text` | A text share destination |
+| `share_file` | `fileId` | A compatible app with temporary read access to the approved copy |
 | `compose_email` | `to`, optional `subject` and `body` | A draft for one email address |
 | `compose_sms` | `to`, optional `body` | A draft for one phone number |
 | `dial` | `number` | A dialer with the number filled in |
 | `open_map` | `query` | A map with the supplied search query |
 
-The User sends messages or places calls from the receiving app. An optional `suggestedApp` package can preselect an eligible option. Use `find_apps_for_action` with an `action` from the table to list eligible handlers. For `open_url`, supply the exact `url` too. The SDK scopes Android package visibility to the supported Intent actions and data types.
+The User sends messages or places calls from the receiving app. For tools that accept `suggestedApp`, that package can preselect an eligible option. Use `find_apps_for_action` with an `action` from the table to list eligible handlers. For `open_url`, supply the exact `url`. For `share_file`, supply the file's `mimeType` when looking up handlers. The SDK scopes Android package visibility to the supported Intent actions and data types.
 
 The SDK checks the Target App Grant and shows a cancellable Screen Takeover prompt. Fixed pages and exact `directUrls` need those two checks. Every other handoff also opens **Data Transfer Approval** before Android receives the Intent, even with an Always Grant. The preview shows the receiving package, app name, original Task, and the actual proposed data. Optional `modelExplanation` appears separately as model text. The prompt accepts one decision and expires at `TaskRequest.approvalTimeoutMillis`. Detaching the screen invalidates its prompt. If the locked receiver becomes unavailable, the SDK returns `unavailable` and keeps the original selection for the Task.
 
@@ -43,6 +44,18 @@ Use `inquiry.authorizations.list()` and `revoke(id)` to manage Grants. A Grant e
 
 Use `TaskRequest.disabledHostTools` to disable an SDK handoff tool for a Task. The SDK reserves these names and `find_apps_for_action` in the Android registry.
 
+## Share a registered file
+
+Register a file in the Conversation with `ConversationFiles.register` or create it with `ConversationFiles.create`. Pass its File ID to the model as part of the `FileRef`. The `share_file` call takes the File ID as its only argument. Set the receiving package through `TaskRequest.targetApps["share_file"]` when the User has already made a structured choice.
+
+The SDK streams the file into a private copy before showing the recipient, file name, MIME type, size, and SHA-256 in the Once Approval prompt. It rechecks the source bytes and receiver before launch. If either changes, the pending handoff is discarded. Each share needs a fresh Approval, including repeated shares under an Always Grant. The SDK grants temporary Android read access to the approved copy upon launch. Releasing the File ID or closing the Conversation leaves the recipient's copy available for the remaining grant lifetime.
+
+Set `TaskLimits(maxSharedFileBytes = …)` to cap the bytes copied for one share. The default is unlimited. If the actual stream is too large or the device runs out of space, the tool returns `status: failed` with `reason: size_limit_exceeded` or `reason: insufficient_space`. The Task can continue after either result. A changed source returns `status: unavailable` with `reason: source_changed`.
+
+In the core demo, tap **Share a sample PDF** to register the bundled synthetic PDF and run the share flow. The test APK built by `:host-app:assembleCoreDebugAndroidTest` includes **Inquiry test handoff receiver**, which reads an approved PDF and displays its SHA-256. Use that receiver for an on-device test with the sample. A successful handoff is shown as `unconfirmed` in the Host App.
+
 The [review recording](examples/open-url-robolectric.mp4) uses Robolectric native graphics. It shows the live SDK dialogs from `UrlOpenTest` as the test selects a different app, grants access, cancels one takeover, and confirms a later one. The test observes the requested Android launch and the `unconfirmed` result. Device behavior remains untested.
 
 The [data transfer approval preview](examples/data-transfer-approval.png) captures the live SDK dialog for a composed link on Robolectric API 34 with native graphics. To reproduce it, set `INQUIRY_URL_REVIEW_FRAMES` to an existing writable directory and run `./gradlew :host-app:testCoreDebugUnitTest --tests '*UrlOpenTest.aComposedUrlReachesTheExactReceiverOnlyAfterItsOnceApproval' --rerun-tasks`. The capture includes the rendered dialog content. The test exercises the Android handoff without an external app or network request.
+
+The [file transfer approval preview](examples/file-transfer-approval.png) shows the SDK prompt for the sample PDF. Use the same directory variable and run `./gradlew :host-app:testCoreDebugUnitTest --tests '*UrlOpenTest.aRegisteredPdfReachesTheReceiverOnlyAfterItsOwnOnceApproval' --rerun-tasks` to regenerate it. Robolectric executes the SDK provider and receiver Activity and observes the bytes read. Testing Android's cross-app URI grant requires running the receiver on a device.

@@ -269,6 +269,14 @@ class ConversationFiles private constructor(
         }
     }
 
+    internal suspend fun reference(id: String): FileRef? = withContext(Dispatchers.IO) {
+        if (!isFileId(id) || !isFileId(conversationId)) return@withContext null
+        records.withConversationLock {
+            ensureActive()
+            if (!isOpen()) null else store.read(store.entry(conversationId, id), id)?.ref
+        }
+    }
+
     /** Reopen the file for a fresh sequential read. */
     suspend fun openRead(id: String): FileReadResult {
         if (!isFileId(id) || !isFileId(conversationId)) return FileReadResult.Unavailable

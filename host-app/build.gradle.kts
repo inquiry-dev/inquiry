@@ -37,6 +37,7 @@ android {
 
     sourceSets {
         getByName("test").java.directories.add("src/handoffFixture/java")
+        getByName("test").resources.directories.add("src/core/assets")
         getByName("androidTest").java.directories.add("src/handoffFixture/java")
     }
 }

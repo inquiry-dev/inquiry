@@ -54,6 +54,7 @@ class HostApplication : Application() {
         super.onCreate()
         recovery = RecoveryDemo(noBackupFilesDir.resolve("recovery-counter"))
         inquiry = Inquiry(
+            this,
             mapOf(
                 SCRIPTED to ::ScriptedModelClient,
                 SCRIPTED_QUESTION to ::scriptedQuestionModel,
@@ -61,12 +62,13 @@ class HostApplication : Application() {
                 REVIEW to ::reviewModel,
                 RECOVERY to recovery::model,
                 NETWORK_REVIEW to ::networkReviewModel,
-            ) + PdfDemo.models(this),
+            ) + PdfDemo.models(this) + ShareDemo.models(),
             noBackupFilesDir.resolve("tasks"),
             connectivity = reviewOnline,
         )
         notes.register(inquiry)
         recovery.register(this)
+        ShareDemo.install(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
             withHostUi { activity ->
                 activity.findViewById<TextView>(R.id.reply).apply {
