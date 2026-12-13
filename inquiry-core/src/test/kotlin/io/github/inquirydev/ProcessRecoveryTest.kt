@@ -9,6 +9,9 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -211,6 +214,47 @@ class ProcessRecoveryTest {
         } finally {
             inquiry.cancel(id)
         }
+    }
+
+    @Test(timeout = 30_000)
+    fun anIncompatibleCheckpointLeavesTheSavedApprovalReadableAndCannotStartWork() = runBlocking {
+        assertRecoveryUnavailable("checkpointVersion", JsonPrimitive(99))
+    }
+
+    @Test(timeout = 30_000)
+    fun aMalformedCheckpointLeavesTheSavedApprovalReadableAndCannotStartWork() = runBlocking {
+        assertRecoveryUnavailable("checkpoint", JsonPrimitive("unreadable checkpoint"))
+    }
+
+    private suspend fun assertRecoveryUnavailable(field: String, value: JsonElement) {
+        val root = directory.root
+        val (id) = killWriter(root, "approval")
+        val file = root.resolve("records/$id.json")
+        val savedData = Json.decodeFromString<JsonObject>(file.readText())
+        val incompatible = JsonObject(savedData + (field to value)).toString()
+        file.writeText(incompatible)
+        var modelStarts = 0
+        val inquiry = Inquiry(mapOf("test" to {
+            modelStarts++
+            ToolModelClient { _, _ -> TokenUsage(1, 2) }
+        }), root.resolve("records"))
+        inquiry.tools.register("count", "Increment the counter", "{}") {
+            increment(root)
+            null
+        }
+        val saved = requireNotNull(inquiry.record(id))
+        val approval = requireNotNull(saved.pendingApproval)
+        assertEquals(saved, inquiry.awaitingResume().single())
+        assertEquals(incompatible, file.readText())
+
+        val resumed = requireNotNull(inquiry.resume(id))
+        val failed = TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
+        assertEquals(failed, resumed.awaitResult())
+        assertEquals(saved.copy(result = failed, queueOrder = null), inquiry.record(id))
+        assertNull(resumed.state.value.pendingApproval)
+        assertEquals(AnswerResult.NoLongerPending, resumed.respond(approval.id, ApprovalDecision.Allow()))
+        assertEquals(0, modelStarts)
+        assertFalse(root.resolve("counter").exists())
     }
 
     @Test(timeout = 30_000)

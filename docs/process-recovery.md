@@ -4,7 +4,21 @@ At Host App startup, construct `Inquiry` with the same private record directory 
 
 Open the history with `get(id)` and `observe()`, or read it with `record(id)`. A saved question or approval is readable for context. Its old reply ID has expired. Ask the user to review the record before calling `resume(id)`, then observe the returned handle. Resume keeps the same Task and Trace IDs and uses the saved model and tool scope. It joins the front of the live queue without preempting the active Task. Other saved entries stay parked until individually resumed or cancelled. Resume returns the same handle if that Task is already live, and returns `null` for a missing or finished ID.
 
-The Harness records that a Host Tool started before entering its handler. If the process dies before the result is recorded, the exchange reports `ToolResult.interrupted = true` and an unknown outcome. Resume passes that exchange to the model as untrusted history. The user or model can verify the effect independently. An interrupted model response can be regenerated at the same step without releasing its buffered calls. A resumed wait uses a fresh reply ID and the current tool registration and authorization. A missing model ends the Task with `ModelClientMissing`. A removed tool in the saved batch yields `Tool not found`. A legacy record that lists an unfinished tool ID without enough information to identify the call stays readable and ends with `RecoveryUnavailable` if resumed.
+The Harness records that a Host Tool started before entering its handler. If the process dies before the result is recorded, the exchange reports `ToolResult.interrupted = true` and an unknown outcome. Resume passes that exchange to the model as untrusted history. The user or model can verify the effect independently. An interrupted model response can be regenerated at the same step without releasing its buffered calls. A resumed wait uses a fresh reply ID and the current tool registration and authorization. A missing model ends the Task with `ModelClientMissing`. A removed tool in the saved batch yields `Tool not found`.
+
+## Upgrade the SDK with saved Tasks
+
+Keep using the same app-private record directory when upgrading within a major version. Inquiry reads compatible old Tasks and Conversations automatically. Opening history or listing unfinished work never schedules execution. A Task with a supported checkpoint can be resumed explicitly. Inquiry writes the current checkpoint format on the next execution save.
+
+Older Tasks that saved progress without an execution checkpoint, and Tasks with incompatible or malformed checkpoints, remain readable through `record(id)`. An explicit resume records `RecoveryUnavailable` and returns a finished handle. If the saved model ID is absent, the result is `ModelClientMissing`. The recorded steps, Conversation links and last saved wait remain available through `record(id)`, with no live reply to submit. If an older record lacks a tool result, verify whether its effect occurred before starting new work.
+
+Register the intended models and tools before resuming. A pending Approval for a tool that still requires approval is requested again. Current tool registrations and remembered authorizations govern later calls. Read inherited File IDs with the same Conversation, and ask the user to reselect when `openRead` returns `NeedsReselection`. Keep the expired ID with its historical record and use the newly issued ID for new work.
+
+Retained Traces use the original Task ID during resume. A follow-up starts a new Task and Trace in the same Conversation. Missing diagnostics and diagnostic write failures leave Task recovery available.
+
+Before a cross-major upgrade, stop work and follow the target major's migration instructions. Keep an app-private copy of the original store until the migration is verified. If a direct migration is unavailable, use the old SDK to read history and export any retained Standard Traces for your own records. The export is diagnostic data and cannot resume a Task. Downgrades after writing with a newer SDK are unsupported.
+
+The [local upgrade probe](../tests/storage-upgrade/README.md) lists the exact SDK revisions verified. It restarts Windows JVM processes using release AARs and local files. Android package replacement, OS process death and document-provider permissions need separate device verification.
 
 ## Run the Android demonstration
 
