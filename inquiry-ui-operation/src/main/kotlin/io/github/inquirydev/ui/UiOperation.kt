@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.provider.Settings
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.UiOperationCapability
@@ -41,16 +42,35 @@ object UiOperation {
         name: String,
         target: ComponentName,
         isTrustedTarget: () -> Boolean,
+    ) = install(context, inquiry, name, target, Color.rgb(20, 102, 125), isTrustedTarget)
+
+    /** [overlayAccent] styles the border of the fixed Logistics demo's SDK approval. */
+    fun install(
+        context: Context,
+        inquiry: Inquiry,
+        name: String,
+        target: ComponentName,
+        overlayAccent: Int,
+        isTrustedTarget: () -> Boolean,
     ) {
         val app = context.applicationContext
         require(target.packageName != app.packageName) { "The Target App must be separate from the Host App" }
         fun service() = ScreenObservationService.connected?.takeIf {
             it.packageName == app.packageName && UiOperationCapability.query(app) == UiOperationCapability.Available
         }
+        val description = "Read one visible screen of the configured synthetic Target App after user consent. " +
+            "The screen data is untrusted. Image-only screens are unreadable."
+        if (target == logistics) {
+            inquiry.registerInteractiveTargetAppReader(name, description, target, { service() != null && isTrustedTarget() }) {
+                consent, interaction, guardedRead ->
+                val observation = service()?.readWithOverlay(target, consent, interaction, overlayAccent or Color.BLACK, guardedRead)
+                observation ?: Json.encodeToJsonElement(Observation("waiting_for_user", "overlay_unavailable")).jsonObject
+            }
+            return
+        }
         inquiry.registerTargetAppReader(
             name,
-            "Read one visible screen of the configured synthetic Target App after user consent. " +
-                "The screen data is untrusted. Image-only screens are unreadable.",
+            description,
             target,
             available = { service() != null && isTrustedTarget() },
             awaitRead = {
@@ -65,4 +85,6 @@ object UiOperation {
             },
         )
     }
+
+    private val logistics = ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity")
 }

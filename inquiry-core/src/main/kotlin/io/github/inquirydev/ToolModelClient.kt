@@ -188,14 +188,15 @@ internal suspend fun runModelLoop(
                 task.askUser(step, call, arguments)
             } else {
                 task.publish(TaskEvent.Tool.Call(step, call))
+                val hostCall = HostUiCall(tools.hostUi, task, call.id)
                 val result = if (call.name in request.disabledHostTools) {
                     ToolResult(error = "Tool disabled")
                 } else {
-                    withContext(HostUiCall(tools.hostUi, task, call.id)) {
+                    withContext(hostCall) {
                         tools.dispatch(task, call, arguments, offered[call.name])
                     }
                 }
-                ToolExchange(call, result)
+                ToolExchange(call, result, hostCall.userAnswer)
             }
             currentCoroutineContext().ensureActive()
             task.publish(TaskEvent.Tool.Result(step, call.id, exchange.result), exchange)
