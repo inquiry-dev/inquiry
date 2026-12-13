@@ -46,6 +46,7 @@ internal class ScreenshotReaderInstallation(private val app: Context) {
 
     fun available(): Boolean = platform?.available() == true
 
+    @JvmSynthetic
     fun newReader(): TargetAppScreenshotReader? =
         runCatching { constructor?.newInstance(app, state) }.getOrNull()
 }
@@ -54,8 +55,11 @@ internal class ModelScreens : AbstractCoroutineContextElement(Key), AutoCloseabl
     companion object Key : CoroutineContext.Key<ModelScreens>
 
     private val readers = mutableMapOf<String, TargetAppScreenshotReader>()
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var image: ModelImage? = null
 
+    @JvmSynthetic
     fun reader(name: String, factory: () -> TargetAppScreenshotReader?): TargetAppScreenshotReader? =
         readers[name] ?: factory()?.also { readers[name] = it }
 
@@ -69,5 +73,7 @@ internal class ModelScreens : AbstractCoroutineContextElement(Key), AutoCloseabl
 /** A pending attachment is visible only to its own handler until that handler succeeds. */
 internal class ScreenAttachment : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ScreenAttachment>
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var image: ModelImage? = null
 }

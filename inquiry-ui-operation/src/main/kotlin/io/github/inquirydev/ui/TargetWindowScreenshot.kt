@@ -17,7 +17,7 @@ data class ScreenMarker(val number: Int, val bounds: Rect)
 /** One consented frame, scoped to the approved foreground window. The caller owns the bitmap. */
 @InternalScreenCaptureApi
 sealed interface TargetWindowCapture {
-    data class Frame(@get:JvmSynthetic val bitmap: Bitmap, val markers: List<ScreenMarker>) : TargetWindowCapture
+    class Frame(@get:JvmSynthetic val bitmap: Bitmap, val markers: List<ScreenMarker>) : TargetWindowCapture
     data class Failed(val reason: String) : TargetWindowCapture
 }
 

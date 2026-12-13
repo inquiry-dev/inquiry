@@ -1,6 +1,7 @@
 package io.github.inquirydev.ui.screenshot
 
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.HostTools
 import io.github.inquirydev.ui.ScreenObservationService
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,5 +27,18 @@ class ScreenshotPublicApiTest {
                 exposed.joinToString(),
             exposed.isEmpty(),
         )
+    }
+
+    @Test fun sdkImageRegistrationAndAttachmentAreHiddenFromJavaCallers() {
+        val core = Inquiry::class.java.packageName
+        val exposed = listOf(
+            HostTools::class.java to "registerTargetAppReader",
+            Class.forName("$core.TargetAppReader") to "register",
+            Class.forName("$core.ScreenAttachment") to "setImage",
+            Class.forName("$core.ModelScreens") to "setImage",
+        ).flatMap { (type, prefix) ->
+            type.methods.filter { !it.isSynthetic && it.name.startsWith(prefix) }
+        }
+        assertTrue("Java callers can replace a reader or set the SDK image: $exposed", exposed.isEmpty())
     }
 }

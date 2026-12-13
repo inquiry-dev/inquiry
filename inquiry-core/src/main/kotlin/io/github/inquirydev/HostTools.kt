@@ -67,6 +67,7 @@ class HostTools internal constructor(
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler)
 
+    @JvmSynthetic
     internal fun registerTargetAppReader(
         name: String,
         description: String,

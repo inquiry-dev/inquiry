@@ -22,6 +22,7 @@ internal class TargetAppReader(
     private val screenshot: Boolean,
     private val awaitRead: suspend () -> (suspend () -> CheckedTargetAppScreen)?,
 ) {
+    @JvmSynthetic
     fun register(tools: HostTools, description: String) {
         tools.registerTargetAppReader(name, description, available, component.packageName.takeIf { screenshot }) { arguments ->
             if (arguments.isEmpty()) observe() else status("invalid_arguments")
