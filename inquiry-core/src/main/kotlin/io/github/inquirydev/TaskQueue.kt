@@ -53,15 +53,14 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     private fun active(id: String) = running?.entry?.takeIf { it.task.id == id && it.owner === this }
         ?: waiting.firstOrNull { it.task.id == id && it.owner === this }
 
-    suspend fun record(id: String): TaskRecord? = lock.withLock {
-        val saved = records.readSaved(id) ?: return@withLock null
-        if (active(id) == null) saved.parked().record else saved.record
-    }
+    private fun visibleRecord(saved: SavedTask): TaskRecord =
+        if (active(saved.record.id) == null) saved.parked().record
+        else saved.record.copy(networkCheckpoint = null)
+
+    suspend fun record(id: String): TaskRecord? = lock.withLock { records.readSaved(id)?.let(::visibleRecord) }
 
     suspend fun unfinished(): List<TaskRecord> = lock.withLock {
-        records.unfinishedSaved().map { saved ->
-            if (active(saved.record.id) == null) saved.parked().record else saved.record
-        }
+        records.unfinishedSaved().map(::visibleRecord)
     }
 
     suspend fun parked(): List<TaskRecord> = lock.withLock {
@@ -72,7 +71,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
 
     suspend fun resume(id: String, entry: (SavedTask, Boolean, TaskHandle?) -> Entry): TaskHandle? = lock.withLock {
         if (id in cancelling) return@withLock null
-        active(id)?.let { return@withLock it.task }
+        active(id)?.let { return@withLock it.task.takeIf { task -> task.state.value.result == null } }
         val saved = records.readSaved(id) ?: return@withLock null
         if (saved.record.result != null) return@withLock null
         val recovered = saved.forResume()

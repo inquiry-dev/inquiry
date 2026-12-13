@@ -16,12 +16,22 @@ import java.net.URISyntaxException
 import java.security.MessageDigest
 import java.util.Base64
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal const val OPEN_URL = "open_url"
+
+internal val unconfirmedUrlHandoff = ToolResult(buildJsonObject {
+    put("status", "unconfirmed")
+    put("candidates", JsonNull)
+})
 
 @Serializable
 internal enum class UrlStatus {
@@ -40,10 +50,16 @@ internal class UrlCandidate(
     private val lastUpdateTime: Long,
 ) {
     val packageName: String get() = component.packageName
-
-    fun sameHandler(other: UrlCandidate) = component == other.component &&
-        installationKey == other.installationKey && lastUpdateTime == other.lastUpdateTime
+    val identity get() = UrlTarget(packageName, component.className, installationKey, lastUpdateTime)
 }
+
+@Serializable
+internal data class UrlTarget(
+    val packageName: String,
+    val activityName: String,
+    val installationKey: String,
+    val lastUpdateTime: Long,
+)
 
 internal class UrlTools(
     private val context: Context,
@@ -80,7 +96,7 @@ internal class UrlTools(
         val request = task.initial.request
         if (outsideScope(request)) return Result(UrlStatus.Rejected)
         val url = verifiedUrl(request, input.url) ?: return Result(UrlStatus.Rejected)
-        val candidates = candidates(request, url, task.urlTarget)
+        val candidates = candidates(request, url, task.checkpoint.urlTarget)
             .distinctBy { it.packageName }.map { App(it.packageName, it.label) }
         return if (candidates.isEmpty()) Result(UrlStatus.Unavailable)
         else Result(UrlStatus.Available, candidates)
@@ -99,7 +115,7 @@ internal class UrlTools(
         }
 
         val notify = { notifyForeground(call) }
-        val eligible = candidates(request, url, task.urlTarget).distinctBy { it.packageName }
+        val eligible = candidates(request, url, task.checkpoint.urlTarget).distinctBy { it.packageName }
         val target = when (eligible.size) {
             0 -> return UrlStatus.Unavailable
             1 -> eligible.single()
@@ -107,15 +123,16 @@ internal class UrlTools(
                 chooseUrlApp(activity, hostLabel(), input.url, eligible, input.suggestedApp, reply)
             }.value ?: return declined(UrlStatus.Cancelled)
         }
-        task.urlTarget = target
-        if (candidates(request, url, target).isEmpty()) return UrlStatus.Unavailable
+        val identity = target.identity
+        task.lockUrlTarget(identity)
+        if (candidates(request, url, identity).isEmpty()) return UrlStatus.Unavailable
         if (!authorizations.allowsTargetApp(target, task.id)) {
             val choice = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, notify) { activity, reply ->
                     grantUrlApp(activity, hostLabel(), input.url, target, reply)
                 }
             }?.value ?: return declined(UrlStatus.Rejected)
-            if (candidates(request, url, target).isEmpty()) return UrlStatus.Unavailable
+            if (candidates(request, url, identity).isEmpty()) return UrlStatus.Unavailable
             authorizations.rememberTargetApp(target, choice, task.id)
         }
 
@@ -127,11 +144,14 @@ internal class UrlTools(
             val status = authorizations.withTargetGrant(target, task.id) {
                 when {
                     call.ui.current() !== takeover.screen -> null
-                    candidates(request, url, target).isEmpty() -> UrlStatus.Unavailable
+                    candidates(request, url, identity).isEmpty() -> UrlStatus.Unavailable
                     else -> {
                         coroutineContext.ensureActive()
                         launch(takeover.screen.activity, url, target).also {
-                            if (it == UrlStatus.Unconfirmed) task.urlLaunched()
+                            if (it == UrlStatus.Unconfirmed) {
+                                // Once Android accepts the dispatch, a cancellation cannot erase it.
+                                withContext(NonCancellable) { task.urlLaunched() }
+                            }
                         }
                     }
                 }.let(::Dispatch)
@@ -165,7 +185,7 @@ internal class UrlTools(
     private fun intent(url: Uri) = Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE)
 
     @Suppress("DEPRECATION")
-    private fun candidates(request: TaskRequest, url: Uri, locked: UrlCandidate?): List<UrlCandidate> {
+    private fun candidates(request: TaskRequest, url: Uri, locked: UrlTarget?): List<UrlCandidate> {
         val selected = locked?.packageName ?: request.targetApps[OPEN_URL]
         val manager = context.packageManager
         val lockedInfo = if (locked == null) null else packageInfo(manager, locked.packageName) ?: return emptyList()
@@ -193,7 +213,7 @@ internal class UrlTools(
                 "${app.uid}:${info.firstInstallTime}:$signer",
                 info.lastUpdateTime,
             )
-            candidate.takeIf { locked == null || locked.sameHandler(it) }
+            candidate.takeIf { locked == null || locked == it.identity }
         }
     }
 

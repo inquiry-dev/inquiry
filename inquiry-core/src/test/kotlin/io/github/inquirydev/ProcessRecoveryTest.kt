@@ -6,6 +6,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -40,6 +41,43 @@ class ProcessRecoveryTest {
         assertEquals(setOf(id, parkedQueueId), inquiry.awaitingResume().map { it.id }.toSet())
         assertEquals(0, modelStarts)
         assertEquals("1", root.resolve("counter").readText())
+    }
+
+    @Test(timeout = 30_000)
+    fun processDeathWhileAResumedNetworkTaskIsQueuedKeepsItsCheckpoint() = runBlocking {
+        val root = directory.root
+        val (id, fileId, remaining, activeId) = killWriter(root, "network")
+        var modelCalls = 0
+        val client = ToolModelClient { request, emit ->
+            modelCalls++
+            check(request.history.single().call.id == "file")
+            check(request.history.single().result.error == null)
+            emit(ModelOutput.Text("Recovered the file"))
+            TokenUsage(3, 4)
+        }
+        val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+        inquiry.tools.register("save_file", "Save the file", "{}") {
+            increment(root)
+            error("The saved tool must not execute again")
+        }
+        val task = requireNotNull(inquiry.get(id))
+        assertTrue(task.state.value.isInterrupted)
+        assertTrue(task.state.value.isQueued)
+        assertEquals(TaskPauseReason.NetworkTimeout, task.state.value.pauseReason)
+        assertEquals(setOf(activeId, id), inquiry.awaitingResume().map { it.id }.toSet())
+        val record = requireNotNull(inquiry.record(id))
+        assertEquals(NetworkCheckpoint(TokenUsage(2, 3), TokenUsage(2, 3), 0, listOf(fileId), remaining.toLong()),
+            record.networkCheckpoint)
+        assertEquals(0, modelCalls)
+        val resumed = requireNotNull(inquiry.resume(id))
+        val completed = resumed.awaitResult() as TaskResult.Completed
+        assertEquals(TaskResult.Completed("Recovered the file", emptyList(), listOf(fileId), 2, TokenUsage(5, 7)), completed)
+        assertEquals(listOf(activeId), inquiry.awaitingResume().map { it.id })
+        assertEquals("1", root.resolve("counter").readText())
+        assertEquals(1, modelCalls)
+        val trace = requireNotNull(inquiry.traces.get(id))
+        assertEquals(1, trace.spans.count { it.waitReason == WaitReason.Network })
+        assertEquals(1, trace.spans.count { it.toolName == "save_file" })
     }
 
     @Test(timeout = 30_000)
@@ -271,6 +309,10 @@ object RecoveryWriter {
     fun main(args: Array<String>) = runBlocking<Unit> {
         val root = File(args[0])
         val scenario = args[1]
+        if (scenario == "network") {
+            queueNetworkResume(root)
+            return@runBlocking
+        }
         val interrupted = CompletableDeferred<Unit>()
         val client = ToolModelClient { _, emit ->
             if (scenario == "question") {
@@ -304,6 +346,41 @@ object RecoveryWriter {
             " ${next.id}"
         } else ""
         println("ready ${task.id}$queued")
+        awaitCancellation()
+    }
+
+    private suspend fun queueNetworkResume(root: File): Nothing {
+        val online = MutableStateFlow(true)
+        val active = CompletableDeferred<Unit>()
+        val remote = object : ToolModelClient, NetworkModelClient {
+            override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+                check(request.history.isEmpty())
+                emit(ModelOutput.Call(ToolCall("file", "save_file", "{}")))
+                return TokenUsage(2, 3)
+            }
+        }
+        val local = ToolModelClient { _, _ ->
+            active.complete(Unit)
+            awaitCancellation()
+        }
+        val inquiry = Inquiry(mapOf("test" to { remote }, "local" to { local }), root.resolve("records"), online)
+        inquiry.tools.register("save_file", "Save the file", "{}") {
+            increment(root)
+            inquiry.tools.files().create("draft.txt", "text/plain") { it.write(42) }
+            online.value = false
+            null
+        }
+        val task = inquiry.submit(TaskRequest("Save the file", "test",
+            limits = TaskLimits(totalTimeoutMillis = 20_000, networkWaitTimeoutMillis = 150)))
+        task.state.first { it.pauseReason == TaskPauseReason.NetworkTimeout }
+        val checkpoint = requireNotNull(inquiry.record(task.id)?.networkCheckpoint)
+        check(checkpoint.remainingRunMillis in 1 until 20_000L)
+        val activeTask = inquiry.submit(TaskRequest("Hold the queue", "local"))
+        active.await()
+        online.value = true
+        check(inquiry.resume(task.id) === task)
+        check(inquiry.queue().single().id == task.id)
+        println("ready ${task.id} ${checkpoint.fileIds.single()} ${checkpoint.remainingRunMillis} ${activeTask.id}")
         awaitCancellation()
     }
 }

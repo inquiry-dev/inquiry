@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -147,7 +148,7 @@ class NetworkRecoveryTest {
     }
 
     @Test(timeout = 10_000)
-    fun aSavedPauseCanBeOpenedPassivelyAndResumedFromItsRecordedScope() = runBlocking {
+    fun aLegacyNetworkCheckpointCanBeOpenedPassivelyAndResumedFromItsRecordedScope() = runBlocking {
         val original = directory.newFolder("original")
         val reopened = directory.newFolder("reopened")
         val online = MutableStateFlow(false)
@@ -169,6 +170,8 @@ class NetworkRecoveryTest {
         val task = before.submit(request)
         task.state.first { it.pauseReason != null }
         assertTrue(original.copyRecursively(reopened, overwrite = true))
+        // Older stores wrote only the TaskRecord and its networkCheckpoint.
+        reopened.resolve("${task.id}.json").writeText(Json.encodeToString(requireNotNull(before.record(task.id))))
         online.value = true
 
         val after = Inquiry(registration, reopened, online)

@@ -646,7 +646,7 @@ data class TaskRecord(
     val isQueued: Boolean get() = queueOrder != null
     val pendingHostUi: HostUiRequest? get() = steps.lastOrNull()?.pendingHostUi
     val pauseReason: TaskPauseReason?
-        get() = if (result == null && queueOrder == null && networkCheckpoint != null) TaskPauseReason.NetworkTimeout else null
+        get() = if (result == null && networkCheckpoint != null) TaskPauseReason.NetworkTimeout else null
 
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
         this(id, request, steps, result, null, null)
@@ -715,7 +715,7 @@ class TaskHandle internal constructor(
         isQueued = records != null || initial.isQueued,
         pendingApproval = initial.pendingApproval,
         pendingNetworkWait = initial.pendingNetworkWait,
-        pauseReason = initial.pauseReason,
+        pauseReason = initial.pauseReason.takeIf { records == null },
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
@@ -746,9 +746,7 @@ class TaskHandle internal constructor(
 
     // The loop dispatches serially. JSON object equality ignores key order and whitespace.
     internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
-    internal var urlTarget: UrlCandidate? = null
     internal val declinedUrls = mutableMapOf<String, UrlStatus>()
-    private val unconfirmedActions = mutableListOf<String>()
 
     private class WaitingApproval(
         val owner: Job,
@@ -950,6 +948,7 @@ class TaskHandle internal constructor(
             checkpoint.copy(
                 calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
                 generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
+                urlHandlerLaunched = false,
             )
         } else checkpoint
         persist(next, event, progress = progress)
@@ -1072,7 +1071,7 @@ class TaskHandle internal constructor(
 
     internal fun completed(usage: TokenUsage): TaskResult.Completed {
         val snapshot = state.value
-        return TaskResult.Completed(snapshot.text, unconfirmedActions.toList(), fileIds(), snapshot.step, usage)
+        return TaskResult.Completed(snapshot.text, List(checkpoint.urlHandoffs) { OPEN_URL }, fileIds(), snapshot.step, usage)
     }
 
     internal fun fileIds(): List<String> = synchronized(generatedFiles) { generatedFiles.toList() }
@@ -1091,8 +1090,14 @@ class TaskHandle internal constructor(
         deliver(next, TaskEvent.Resumed(next.step))
     }
 
-    internal fun urlLaunched() {
-        unconfirmedActions.add(OPEN_URL)
+    internal suspend fun lockUrlTarget(target: UrlTarget) = mutate {
+        check(checkpoint.urlTarget == null || checkpoint.urlTarget == target)
+        if (checkpoint.urlTarget == null) save(current, checkpoint.copy(urlTarget = target))
+    }
+
+    internal suspend fun urlLaunched() = mutate {
+        check(checkpoint.handlerStarted && checkpoint.calls.first().name == OPEN_URL && !checkpoint.urlHandlerLaunched)
+        save(current, checkpoint.copy(urlHandoffs = checkpoint.urlHandoffs + 1, urlHandlerLaunched = true))
     }
 
     internal fun fileCreated(id: String) {

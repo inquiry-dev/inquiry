@@ -12,6 +12,7 @@ import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
+import java.io.IOException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -55,7 +56,13 @@ class ReviewService : Service() {
         val simulated = intent?.action == OFFLINE_REVIEW_ACTION || resumeId != null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val task = when {
-                resumeId != null -> withContext(Dispatchers.IO) { app.inquiry.resume(resumeId) }
+                resumeId != null -> withContext(Dispatchers.IO) {
+                    try {
+                        app.inquiry.resume(resumeId)
+                    } catch (_: IOException) {
+                        null
+                    }
+                }
                 simulated -> {
                     app.reviewOnline.value = false
                     app.inquiry.submit(TaskRequest(

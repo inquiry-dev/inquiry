@@ -15,6 +15,9 @@ internal data class TaskCheckpoint(
     val generatedFiles: List<String> = emptyList(),
     val partialRetries: Int = 0,
     val remainingRunMillis: Long? = null,
+    val urlTarget: UrlTarget? = null,
+    val urlHandoffs: Int = 0,
+    val urlHandlerLaunched: Boolean = false,
 )
 
 internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {
@@ -24,12 +27,18 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
         if (!progress.handlerStarted) return this
         val call = progress.calls.first()
         val step = record.steps.last()
-        val interrupted = ToolExchange(call, ToolResult(error = "Interrupted: outcome unknown", interrupted = true))
+        val result = if (progress.urlHandlerLaunched && call.name == OPEN_URL) {
+            unconfirmedUrlHandoff
+        } else {
+            ToolResult(error = "Interrupted: outcome unknown", interrupted = true)
+        }
         return SavedTask(
             record.copy(steps = record.steps.dropLast(1) + step.copy(
-                exchanges = step.exchanges + interrupted, pendingHostUi = null,
+                exchanges = step.exchanges + ToolExchange(call, result), pendingHostUi = null,
             )),
-            progress.copy(calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false),
+            progress.copy(
+                calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, urlHandlerLaunched = false,
+            ),
         )
     }
 
