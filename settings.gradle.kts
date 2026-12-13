@@ -19,3 +19,6 @@ include(":inquiry-core", ":host-app")
 include(":inquiry-bom", ":inquiry-gradle-plugin")
 include(":inquiry-model-anthropic")
 include(":inquiry-model-openai")
+// AGP uses the project name as the Prefab package name.
+include(":inquiry")
+project(":inquiry").projectDir = file("inquiry-native")
