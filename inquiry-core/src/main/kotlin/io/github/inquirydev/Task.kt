@@ -346,7 +346,7 @@ data class TaskStep(
         toolCallIds: List<String> = emptyList(),
         exchanges: List<ToolExchange> = emptyList(),
         summarized: Boolean = false,
-    ) : this(stepId, text, toolCallIds, emptyList(), emptyList(), exchanges, summarized, pendingHostUi)
+    ) : this(stepId, text, toolCallIds, emptyList(), emptyList(), exchanges, summarized, null)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -572,6 +572,7 @@ class TaskHandle internal constructor(
         return turns.asReversed()
     }
 
+    internal val trace = TaskTrace(id, records?.traces)
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
         initial.steps, initial.result,
@@ -638,7 +639,7 @@ class TaskHandle internal constructor(
         AnswerResult.Applied
     }
 
-    private suspend fun resolve(wait: WaitingApproval, decision: ApprovalDecision) {
+    private suspend fun resolve(wait: WaitingApproval, decision: ApprovalDecision, expired: Boolean = false) {
         val request = wait.request
         val next = current.copy(pendingApproval = null)
         save(next)
@@ -651,6 +652,7 @@ class TaskHandle internal constructor(
                 throw error
             }
         }
+        trace.approvalResolved(decision, expired)
         deliver(next, TaskEvent.ApprovalResolved(request.id, decision, request.toolCallId, current.step))
         wait.reply.complete(decision)
     }
@@ -680,7 +682,7 @@ class TaskHandle internal constructor(
             // A reply accepted before expiry may still have been saving when the timer fired.
             if (wait.reply.isCompleted) return@mutate wait.reply.await()
             if (waitingApproval !== wait) throw CancellationException("The Task has finished")
-            resolve(wait, ApprovalDecision.Reject)
+            resolve(wait, ApprovalDecision.Reject, expired = true)
             ApprovalDecision.Reject
         }
     }
@@ -824,6 +826,16 @@ class TaskHandle internal constructor(
     private suspend fun persist(next: TaskState, event: TaskEvent, following: TaskEvent? = null) {
         save(next)
         if (next.result != null) authorizations.endTask(id)
+        when (val change = following ?: event) {
+            is TaskEvent.QuestionAsked -> trace.question(change.toolCallId)
+            is TaskEvent.QuestionAnswered -> trace.answered()
+            is TaskEvent.ApprovalRequested -> trace.waitForUser(WaitReason.Approval, change.toolCallId)
+            is TaskEvent.HostUiRequested -> trace.waitForUser(WaitReason.HostUi, change.toolCallId)
+            is TaskEvent.HostUiReturned -> trace.answered()
+            is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
+            is TaskEvent.Finished -> trace.finish(change.result)
+            else -> Unit
+        }
         deliver(next, event, following)
     }
 
@@ -853,6 +865,7 @@ class TaskHandle internal constructor(
     internal suspend fun recordFailed() = mutate {
         if (current.result != null) return@mutate
         val failure = TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)
+        trace.finish(failure)
         waitingAnswer = null
         waitingApproval = null
         authorizations.endTask(id)

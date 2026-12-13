@@ -141,6 +141,7 @@ internal suspend fun runModelLoop(
     for (step in 1..limits.maxSteps) {
         currentCoroutineContext().ensureActive()
         task.publish(TaskEvent.Step(step))
+        task.trace.model(step, request.modelClientId, retries + 1)
         val offered = tools.snapshot(request.disabledHostTools)
         val calls = mutableListOf<ToolCall>()
         val usage = try {
@@ -166,6 +167,7 @@ internal suspend fun runModelLoop(
             }
         } catch (partial: PartialModelResponseException) {
             currentCoroutineContext().ensureActive()
+            task.trace.partial(step < limits.maxSteps && retries < 3)
             task.discardPartialText()
             if (step == limits.maxSteps) return TaskResult.LimitReached
             if (retries == 3) throw partial
@@ -176,6 +178,7 @@ internal suspend fun runModelLoop(
         currentCoroutineContext().ensureActive()
         retries = 0
         check(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        task.trace.modelFinished(usage)
         if (step == limits.maxSteps) return TaskResult.LimitReached
         limits.maxTokens?.let { limit ->
             // Subtract from the remaining budget so even an oversized report cannot wrap the sum.
@@ -198,6 +201,8 @@ internal suspend fun runModelLoop(
         }
         for ((call, arguments) in batch) {
             currentCoroutineContext().ensureActive()
+            val name = if (call.name == askUserTool.name) askUserTool.name else offered[call.name]?.definition?.name
+            task.trace.tool(call.id, name)
             val exchange = if (call.name == askUserTool.name) {
                 task.askUser(step, call, arguments)
             } else {

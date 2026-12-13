@@ -63,5 +63,6 @@ internal suspend fun runHandler(timeoutMillis: Long, block: suspend () -> ToolRe
         }
     } catch (_: ToolExpired) {
         currentCoroutineContext().ensureActive()
+        recordToolTimeout()
         ToolResult(error = "Tool timed out")
     }

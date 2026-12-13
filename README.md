@@ -148,6 +148,8 @@ Set `contextWindowTokens` to the model's window size. Near 80% of that window, t
 
 ## Keep records across launches
 
+To diagnose a Task after it runs, see [Inspect a Task Trace](docs/traces.md).
+
 Pass a dedicated app-private directory to `Inquiry` to keep records across launches. Omitting it keeps records in memory for the lifetime of the instance. The sample uses the following setup in its Application.
 
 ```kotlin

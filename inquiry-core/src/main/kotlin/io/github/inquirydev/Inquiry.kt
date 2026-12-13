@@ -20,6 +20,7 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     val authorizations get() = queue.records.authorizations
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
+    val traces: Traces = queue.records.traces
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
 
     init {
@@ -30,6 +31,13 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     suspend fun get(id: String): TaskHandle? = tasks[id] ?: record(id)?.let { TaskHandle(it) }
 
     suspend fun record(id: String): TaskRecord? = queue.record(id)
+
+    /** Delete a finished Task and its Trace. Live and unfinished Tasks are protected. */
+    suspend fun delete(id: String): Boolean {
+        if (!queue.delete(id)) return false
+        tasks.remove(id)
+        return true
+    }
 
     /** Saved Tasks still awaiting their turn, in submission order. */
     suspend fun queue(): List<TaskRecord> = unfinished().filter { it.isQueued }

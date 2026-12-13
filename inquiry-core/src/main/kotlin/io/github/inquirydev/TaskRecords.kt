@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
     val authorizations = Authorizations(directory)
+    val traces = Traces(directory?.resolve("traces"))
 
     class WriteFailure(cause: IOException) : IOException(cause)
 
@@ -44,7 +45,7 @@ internal class TaskRecords(private val directory: File?) {
         id: String,
         request: TaskRequest,
         order: Long?,
-        start: (TaskRecord) -> TaskHandle,
+        start: suspend (TaskRecord) -> TaskHandle,
     ): FollowUpResult =
         withContext(Dispatchers.IO) {
             val parent = read(id) ?: return@withContext FollowUpResult.Unavailable
@@ -62,7 +63,7 @@ internal class TaskRecords(private val directory: File?) {
         parent: TaskRecord,
         request: TaskRequest,
         order: Long?,
-        start: (TaskRecord) -> TaskHandle,
+        start: suspend (TaskRecord) -> TaskHandle,
     ): FollowUpResult {
         var latest = parent
         while (true) {
@@ -111,6 +112,12 @@ internal class TaskRecords(private val directory: File?) {
                 null
             }
         }
+    }
+
+    suspend fun delete(id: String): Boolean {
+        if (directory == null) return memory.remove(id) != null
+        if (!id.matches(Regex("[0-9a-f-]{36}"))) return false
+        return withContext(Dispatchers.IO) { directory.resolve("$id.json").delete() }
     }
 
     suspend fun save(record: TaskRecord) {

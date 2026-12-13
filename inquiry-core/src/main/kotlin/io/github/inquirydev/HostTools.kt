@@ -224,7 +224,7 @@ class HostTools {
                 return ToolResult(error = "Rejected", rejected = true)
             }
         }
-        return execute(name, arguments, entry)
+        return task.trace.handler { execute(name, arguments, entry) }
     }
 
     private suspend fun execute(name: String, arguments: JsonObject, entry: Entry): ToolResult {

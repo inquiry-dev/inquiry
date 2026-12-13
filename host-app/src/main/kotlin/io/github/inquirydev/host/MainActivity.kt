@@ -186,7 +186,8 @@ class MainActivity : Activity() {
             screen.launch {
                 try {
                     val grant = inquiry.authorizations.list().firstOrNull { it.toolName == "edit_note" && it.taskId == null }
-                    forgetEdit.visibility = if (grant == null) View.GONE else View.VISIBLE
+                    val reviewing = host.review.value.let { it == Review.Starting || it is Review.Running }
+                    forgetEdit.visibility = if (grant == null || reviewing) View.GONE else View.VISIBLE
                     forgetEdit.setOnClickListener {
                         if (grant != null) screen.launch {
                             try {
@@ -344,6 +345,7 @@ class MainActivity : Activity() {
                 val busy = reviewState == Review.Starting || reviewState is Review.Running
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
+                if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
                 cancel.visibility = if (reviewState is Review.Running) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
                 launchers.forEach { it.visibility = if (busy) View.GONE else View.VISIBLE }
