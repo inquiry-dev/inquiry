@@ -107,16 +107,17 @@ tree path. Record these checks against the same commit as the matrix.
 ## Single-ABI size and release report
 
 Build both APKs with the same JDK, Android SDK, NDK, debug signing key and
-revision. Keep each copy before building the next. The init script changes only
+revision. Use fresh build outputs for each APK and keep each copy before
+building the next. The init script changes only
 the Automation build's ABI filter and, when requested, its screenshot
 dependency. It leaves the app sources, application ID, SDK levels and build
 type the same. Use `-PocrMeasurementAbi=x86_64` in both commands to evaluate
 that ABI instead.
 
 ```sh
-./gradlew -I inquiry-ui-screenshot/measurement/apk-size.gradle :host-app:assembleAutomationDebug
+./gradlew --rerun-tasks --no-build-cache -I inquiry-ui-screenshot/measurement/apk-size.gradle -PocrMeasurementAbi=arm64-v8a :host-app:assembleAutomationDebug
 cp host-app/build/outputs/apk/automation/debug/host-app-automation-debug.apk automation-arm64.apk
-./gradlew -I inquiry-ui-screenshot/measurement/apk-size.gradle -PocrMeasurementWithScreenshot :host-app:assembleAutomationDebug
+./gradlew --rerun-tasks --no-build-cache -I inquiry-ui-screenshot/measurement/apk-size.gradle -PocrMeasurementAbi=arm64-v8a -PocrMeasurementWithScreenshot :host-app:assembleAutomationDebug
 cp host-app/build/outputs/apk/automation/debug/host-app-automation-debug.apk screenshot-arm64.apk
 ```
 
@@ -142,12 +143,30 @@ verify the report logic without a device.
 
 ## Local measurement
 
-The matched arm64-v8a Automation debug APKs measured 12,564,847 bytes without
-screenshots and 33,368,295 bytes with screenshots. The increase was 20,803,448
-bytes, exceeding the 20 MB target by 803,448 bytes. Record this as an
-engineering miss and evaluate release APK size and packaging overhead with the
-same single-ABI comparison before deciding how to address it. Keep the
-recognizer set and full-frame checks intact.
+The clean run at revision `7c7fc20bb15da4a2e79b223b38e53088989333ce` used
+`:host-app:assembleAutomationDebug` with the measurement init script and
+the arm64-v8a filter. Both APKs used the same app ID
+(`io.github.inquirydev.host.automation`), debug signing key, JBR 21.0.11,
+Android SDK platform 37 and NDK 25.2.9519653. The two inputs to the reporter
+were the signed `host-app-automation-debug.apk` copied after each command,
+first with the standard Automation dependencies and then with
+`-PocrMeasurementWithScreenshot`.
+
+| Build | Baseline | With screenshot OCR | Increase |
+| --- | ---: | ---: | ---: |
+| Fresh build directories | 12,564,855 bytes | 32,866,099 bytes | 20,301,244 bytes |
+| Earlier clean run | 12,564,847 bytes | 32,866,099 bytes | 20,301,252 bytes |
+| Earlier incremental | 12,564,847 bytes | 33,368,295 bytes | 20,803,448 bytes |
+
+The earlier clean and incremental OCR APKs each had 32,746,467 bytes of
+compressed ZIP entries. DEX ordering differed, and the incremental OCR APK
+had 502,196 more bytes of ZIP overhead. The fresh build repeated the same
+commands in separate empty build directories at the same app and SDK source.
+Both fresh APKs gained 16 bytes in their uncompressed Inquiry and weekly PDF
+libraries. ZIP overhead fell by 8 bytes in the baseline and by 16 bytes in
+the OCR APK. The fresh increase still misses the 20 MB target by 301,244 bytes.
+Evaluate release APK size and packaging overhead using the same single-ABI
+comparison, with the recognizer set and full-frame checks intact.
 
 The instrumentation APK was built. Physical device checks were unrun across
 the four matrix cells. Cold startup, full-frame P95, process memory, offline

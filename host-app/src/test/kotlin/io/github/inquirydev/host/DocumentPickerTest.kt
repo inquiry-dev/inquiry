@@ -15,6 +15,7 @@ import android.content.pm.Signature
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -44,6 +45,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -68,10 +70,19 @@ import org.robolectric.shadows.ShadowDialog
 class DocumentPickerTest {
     @get:Rule val directory = TemporaryFolder()
     private val app get() = RuntimeEnvironment.getApplication()
+    private val tasks = mutableListOf<Pair<Inquiry, TaskHandle>>()
 
     @Before
     fun permitSdkDialogs() {
         shadowOf(app).grantPermissions("android.permission.HIDE_OVERLAY_WINDOWS")
+    }
+
+    @After
+    fun cancelUnfinishedTasks() {
+        for ((inquiry, task) in tasks) {
+            if (task.state.value.result == null) runBlocking { inquiry.cancel(task.id) }
+        }
+        await { tasks.all { (_, task) -> task.state.value.result != null } }
     }
 
     @Test
@@ -95,7 +106,7 @@ class DocumentPickerTest {
                 TokenUsage(1, 1)
             }
         }))
-        val task = inquiry.submit(TaskRequest("Choose a document", "script", allowedApps = emptySet()))
+        val task = inquiry.submitTracked(TaskRequest("Choose a document", "script", allowedApps = emptySet()))
         val result = withTimeout(5_000) { task.awaitResult() } as TaskResult.Completed
         assertEquals("rejected,rejected,rejected", result.text)
     }
@@ -116,12 +127,12 @@ class DocumentPickerTest {
                 TokenUsage(1, 1)
             }
         }))
-        val task = inquiry.submit(TaskRequest("Find a picker", "script",
+        val task = inquiry.submitTracked(TaskRequest("Find a picker", "script",
             allowedApps = setOf(target.packageName, wrongAction.packageName)))
         val candidates = outcome(task, "available").getValue("candidates").jsonArray
         assertEquals(listOf(target.packageName), candidates.map { it.jsonObject.getValue("packageName").jsonPrimitive.content })
         assertFalse(candidates.toString().contains(excluded.packageName))
-        val disabled = inquiry.submit(TaskRequest("Find a disabled picker", "script",
+        val disabled = inquiry.submitTracked(TaskRequest("Find a disabled picker", "script",
             disabledHostTools = setOf("pick_content"), allowedApps = setOf(target.packageName)))
         assertFalse(outcome(disabled, "unavailable").toString().contains(target.packageName))
         assertNull(shadowOf(app).nextStartedActivity)
@@ -138,7 +149,7 @@ class DocumentPickerTest {
         val records = directory.newFolder("records")
         val copied = directory.newFolder("interrupted-records")
         val inquiry = open(action, records, suggestedApp = alternative.packageName)
-        val task = inquiry.submit(TaskRequest("Open a document", "script",
+        val task = inquiry.submitTracked(TaskRequest("Open a document", "script",
             allowedApps = setOf(selected.packageName, alternative.packageName)))
         await { task.state.value.pendingHostUi?.kind == HostUiKind.Foreground }
         assertNull(shadowOf(app).nextStartedActivity)
@@ -166,7 +177,8 @@ class DocumentPickerTest {
         }
 
         val value = outcome(task, "completed")
-        val resumed = runBlocking { open(action, copied).resume(task.id) }!!
+        val interrupted = open(action, copied)
+        val resumed = interrupted.track(runBlocking { interrupted.resume(task.id) }!!)
         await { resumed.state.value.result != null }
         val resumedResult = resumed.state.value.result as TaskResult.Completed
         assertTrue(resumedResult.fileIds.isEmpty())
@@ -182,11 +194,12 @@ class DocumentPickerTest {
         val review = runBlocking {
             val next = reopened.followUp(task.id, TaskRequest("Review", "script",
                 disabledHostTools = setOf(action))) as FollowUpResult.Started
+            reopened.track(next.task)
             assertTrue(next.task.awaitResult() is TaskResult.Completed)
             val files = reopened.conversations.files(next.task.conversationId)
             val opened = files.openRead(id) as FileReadResult.Opened
             assertEquals("Selected contents", opened.stream.bufferedReader().use { it.readText() })
-            val unrelated = reopened.submit(TaskRequest("Unrelated", "script", disabledHostTools = setOf(action)))
+            val unrelated = reopened.submitTracked(TaskRequest("Unrelated", "script", disabledHostTools = setOf(action)))
             unrelated.awaitResult()
             assertEquals(FileReadResult.Unavailable, reopened.conversations.files(unrelated.conversationId).openRead(id))
             app.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -199,7 +212,7 @@ class DocumentPickerTest {
             val reselection = runBlocking {
                 reopened.followUp(review.id, TaskRequest("Select again", "script",
                     targetApps = mapOf(action to selected.packageName))) as FollowUpResult.Started
-            }.task
+            }.task.let { reopened.track(it) }
             approve()
             launch(reopened, reselection, host.get(), selected, Intent.ACTION_OPEN_DOCUMENT).use {
                 it.returnResult(Activity.RESULT_OK, documentResult())
@@ -222,7 +235,7 @@ class DocumentPickerTest {
         val inquiry = open("create_document", records)
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             inquiry.tools.hostUi.attach(host.get())
-            val task = inquiry.submit(TaskRequest("Create a document", "script"))
+            val task = inquiry.submitTracked(TaskRequest("Create a document", "script"))
             approve()
             launch(inquiry, task, host.get(), target, Intent.ACTION_CREATE_DOCUMENT).use {
                 assertEquals("Draft.txt", it.intent.getStringExtra(Intent.EXTRA_TITLE))
@@ -248,7 +261,7 @@ class DocumentPickerTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             inquiry.tools.hostUi.attach(host.get())
             for ((code, expected) in listOf(Activity.RESULT_OK to "failed", Activity.RESULT_CANCELED to "cancelled")) {
-                val task = inquiry.submit(TaskRequest("Pick an item", "script"))
+                val task = inquiry.submitTracked(TaskRequest("Pick an item", "script"))
                 approve()
                 launch(inquiry, task, host.get(), target, Intent.ACTION_GET_CONTENT).use {
                     it.returnResult(code, Intent())
@@ -269,7 +282,7 @@ class DocumentPickerTest {
         val inquiry = open("pick_content", records)
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             inquiry.tools.hostUi.attach(host.get())
-            val task = inquiry.submit(TaskRequest("Import content", "script"))
+            val task = inquiry.submitTracked(TaskRequest("Import content", "script"))
             approve()
             launch(inquiry, task, host.get(), target, Intent.ACTION_GET_CONTENT).use {
                 it.returnResult(Activity.RESULT_OK, Intent().setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
@@ -292,7 +305,7 @@ class DocumentPickerTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             inquiry.tools.hostUi.attach(host.get())
             for (cancelTask in listOf(true, false)) {
-                val task = inquiry.submit(TaskRequest("Select a document", "script",
+                val task = inquiry.submitTracked(TaskRequest("Select a document", "script",
                     limits = TaskLimits(totalTimeoutMillis = if (cancelTask) 30_000 else 3_500)))
                 approve()
                 launch(inquiry, task, host.get(), target, Intent.ACTION_OPEN_DOCUMENT).use {
@@ -317,7 +330,7 @@ class DocumentPickerTest {
         val inquiry = open(action, directory.newFolder("records"))
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             inquiry.tools.hostUi.attach(host.get())
-            val task = inquiry.submit(TaskRequest("Open a document", "script"))
+            val task = inquiry.submitTracked(TaskRequest("Open a document", "script"))
             approve()
             launch(inquiry, task, host.get(), target, Intent.ACTION_OPEN_DOCUMENT).use {
                 runBlocking {
@@ -348,6 +361,13 @@ class DocumentPickerTest {
             }
         }), records)
 
+    private fun Inquiry.submitTracked(request: TaskRequest): TaskHandle = track(submit(request))
+
+    private fun Inquiry.track(task: TaskHandle): TaskHandle {
+        tasks += this to task
+        return task
+    }
+
     private fun approve() = dialog("Target App Grant").click("Grant access")
 
     private fun launch(
@@ -358,22 +378,36 @@ class DocumentPickerTest {
         val hostShadow = shadowOf(host)
         assertNull(hostShadow.nextStartedActivity)
         takeover.click("Switch apps")
-        var relayIntent: Intent? = null
-        await { hostShadow.nextStartedActivity?.also { relayIntent = it } != null }
+        await { hostShadow.peekNextStartedActivity() != null }
+        val relayIntent = checkNotNull(hostShadow.nextStartedActivity)
+        val type = Class.forName(checkNotNull(relayIntent.component).className).asSubclass(Activity::class.java)
+        // Robolectric records even the relay's startActivity in the shared for-result queue.
+        assertEquals(relayIntent, hostShadow.nextStartedActivityForResult?.intent)
+        val relay = Robolectric.buildActivity(type, relayIntent)
         inquiry.tools.hostUi.detach(host)
-        val type = Class.forName(checkNotNull(relayIntent!!.component).className).asSubclass(Activity::class.java)
-        val relay = Robolectric.buildActivity(type, relayIntent).setup()
-        var started: Intent? = null
-        await { shadowOf(relay.get()).nextStartedActivityForResult?.also { started = it.intent } != null }
-        val picker = checkNotNull(started)
-        assertEquals(picker, hostShadow.nextStartedActivity)
-        assertEquals(action, picker.action)
-        assertEquals("text/plain", picker.type)
-        assertEquals(setOf(Intent.CATEGORY_OPENABLE), picker.categories)
-        assertEquals(target, picker.component)
-        assertEquals(HostUiKind.FileSelection, task.state.value.pendingHostUi?.kind)
-        assertTrue(runBlocking { inquiry.traces.get(task.id) }!!.spans.any { it.waitReason == WaitReason.FileSelection })
-        return Launch(relay, picker) { inquiry.tools.hostUi.attach(host) }
+        try {
+            // Make relay activation a separate main-loop turn so this also covers delayed dispatch.
+            Handler(Looper.getMainLooper()).post { relay.setup() }
+            await { hostShadow.peekNextStartedActivity() != null }
+            val picker = checkNotNull(hostShadow.nextStartedActivity)
+            val relayShadow = shadowOf(relay.get())
+            assertEquals(picker, relayShadow.nextStartedActivityForResult?.intent)
+            assertNull(hostShadow.nextStartedActivity)
+            assertNull(relayShadow.nextStartedActivityForResult)
+            assertEquals(action, picker.action)
+            assertEquals("text/plain", picker.type)
+            assertEquals(setOf(Intent.CATEGORY_OPENABLE), picker.categories)
+            assertEquals(target, picker.component)
+            assertEquals(HostUiKind.FileSelection, task.state.value.pendingHostUi?.kind)
+            assertTrue(runBlocking { inquiry.traces.get(task.id) }!!.spans.any { it.waitReason == WaitReason.FileSelection })
+            return Launch(relay, picker) { inquiry.tools.hostUi.attach(host) }
+        } catch (failure: Throwable) {
+            try {
+                relay.use { throw failure }
+            } finally {
+                inquiry.tools.hostUi.attach(host)
+            }
+        }
     }
 
     private class Launch(
@@ -381,8 +415,11 @@ class DocumentPickerTest {
     ) : AutoCloseable {
         fun returnResult(code: Int, result: Intent) = shadowOf(relay.get()).receiveResult(intent, code, result)
         override fun close() {
-            relay.close()
-            reattach()
+            try {
+                relay.close()
+            } finally {
+                reattach()
+            }
         }
     }
 
