@@ -27,6 +27,7 @@ import io.github.inquirydev.ToolModelClient
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -174,15 +175,33 @@ class TaskInspectorTest {
 
     @Test
     fun taskRecordStreamsTextAndLinksAResultToItsTraceWithoutDependingOnRetention() {
-        openInspector().use { screen ->
-            val activity = screen.get()
-            val streaming = inquiry.submit(TaskRequest("Friday notes", SCRIPTED))
-            await("Live Task listed") { activity.buttons("Inspect Task").isNotEmpty() }
-            activity.tap("Inspect Task")
-            await("Model stream") { activity.has("Offline reply: ") && activity.has("Running") }
-            assertNull(streaming.state.value.result)
-            await("Model result") { activity.has("Offline reply: Friday notes") && activity.has("Completed") }
-            assertTrue(activity.has("2 input · 4 output tokens"))
+        val release = CompletableDeferred<Unit>()
+        val demo = inquiry
+        val controlled = Inquiry(mapOf(SCRIPTED to {
+            ToolModelClient { _, emit ->
+                emit(ModelOutput.Text("Offline reply: "))
+                release.await()
+                emit(ModelOutput.Text("Friday notes"))
+                TokenUsage(2, 4)
+            }
+        }), host.cacheDir.resolve("inspector-stream"))
+        host.inquiry = controlled
+        val streaming = controlled.submit(TaskRequest("Friday notes", SCRIPTED))
+        try {
+            openInspector().use { screen ->
+                val activity = screen.get()
+                await("Live Task listed") { activity.buttons("Inspect Task").isNotEmpty() }
+                activity.tap("Inspect Task")
+                await("Model stream") { activity.has("Offline reply: ") && activity.has("Running") }
+                assertNull(streaming.state.value.result)
+                release.complete(Unit)
+                await("Model result") { activity.has("Offline reply: Friday notes") && activity.has("Completed") }
+                assertTrue(activity.has("2 input · 4 output tokens"))
+            }
+        } finally {
+            release.complete(Unit)
+            sdk { controlled.cancel(streaming.id) }
+            host.inquiry = demo
         }
         val search = inquiry.submit(TaskRequest(FIND_MEETINGS, SCRIPTED))
         await("Host tool result") { search.state.value.result is TaskResult.Completed }
