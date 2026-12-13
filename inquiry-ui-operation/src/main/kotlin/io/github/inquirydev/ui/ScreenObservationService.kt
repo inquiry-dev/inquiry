@@ -12,12 +12,18 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import io.github.inquirydev.ApprovalScope
+import io.github.inquirydev.LogisticsScreenChoice
 import io.github.inquirydev.TargetAppReadConsent
+import io.github.inquirydev.TargetAppReadInteraction
 import io.github.inquirydev.UiOperationCapability
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -102,11 +108,13 @@ class ScreenObservationService : AccessibilityService() {
     internal suspend fun readWithOverlay(
         target: ComponentName,
         consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
         accent: Int,
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject = withContext(Dispatchers.Main.immediate) {
         val request = OverlayRead(target)
         fun paused(reason: String) = Observation("waiting_for_user", reason, target.packageName).json()
+        fun noReply() = request.reason?.let(::paused) ?: Observation("rejected").json()
         if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
             return@withContext paused("overlay_unavailable")
         }
@@ -119,38 +127,23 @@ class ScreenObservationService : AccessibilityService() {
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                 packageNames = null
             }
-            if (deviceLocked()) return@withContext paused("system_authentication")
-            if (withTimeoutOrNull(30_000) { request.arrived.await() } != true) {
-                return@withContext paused(request.reason ?: "unexpected_window")
+            val ready = interaction.awaitTarget {
+                prepareOverlay(request, consent, accent)
             }
-            val bounds = targetBounds(request) ?: return@withContext paused(request.reason ?: "unexpected_window")
-            request.bounds = bounds
-            val preflight = guardedRead {
-                request.reason?.let(::paused) ?: observe(target, request.windowId).copy(tree = null).json()
+            if (!ready) return@withContext noReply()
+            val overlay = checkNotNull(request.overlay)
+            val granted = interaction.requireGrant({ canReply(request) }) {
+                prompt<ApprovalScope>(request, overlay::grant)
             }
-            when (preflight["status"]?.jsonPrimitive?.content) {
-                "observed", "unreadable" -> Unit
-                "unexpected_screen" -> return@withContext paused("unexpected_window")
-                else -> return@withContext preflight
+            if (!granted) return@withContext noReply()
+            val answer = interaction.askScreenQuestion { question ->
+                prompt<LogisticsScreenChoice>(request) { reply -> overlay.question(question, reply) }
             }
-            if (!sameWindow(request)) return@withContext paused(request.reason ?: "unexpected_window")
-            val manager = getSystemService(WindowManager::class.java)
-                ?: return@withContext paused("overlay_unavailable")
-            val overlay = ConsentOverlay(this@ScreenObservationService, manager, bounds, consent, accent) { approved ->
-                if (!approved) request.stop("ui_operation_paused")
-                else if (!sameWindow(request)) request.stop(request.reason ?: "unexpected_window")
-                else if (!panelVisible(request)) request.stop("overlay_unavailable")
-                else request.answer.complete(true)
+            if (answer == null) return@withContext noReply()
+            val approved = interaction.approveRead {
+                prompt<Boolean>(request) { reply -> overlay.approval(reply) }
             }
-            request.overlay = overlay
-            if (!overlay.show()) return@withContext paused("overlay_unavailable")
-            if (withTimeoutOrNull(1_500) {
-                    while (request.reason == null && !panelVisible(request)) delay(50)
-                    request.reason == null
-                } != true
-            ) return@withContext paused(request.reason ?: "overlay_unavailable")
-
-            if (!request.answer.await()) return@withContext paused(checkNotNull(request.reason))
+            if (!approved) return@withContext noReply()
             guardedRead {
                 when {
                     !sameWindow(request) -> paused(request.reason ?: "unexpected_window")
@@ -168,6 +161,53 @@ class ScreenObservationService : AccessibilityService() {
                 if (connected === this@ScreenObservationService) setTransitionEvents(0, target.packageName)
             }
         }
+    }
+
+    private suspend fun prepareOverlay(request: OverlayRead, consent: TargetAppReadConsent, accent: Int): Boolean {
+        if (deviceLocked()) request.stop("system_authentication")
+        if (withTimeoutOrNull(30_000) { request.arrived.await() } != true) {
+            request.stop("unexpected_window")
+            return false
+        }
+        val bounds = targetBounds(request)
+        if (bounds == null) {
+            request.stop("unexpected_window")
+            return false
+        }
+        request.bounds = bounds
+        val manager = getSystemService(WindowManager::class.java)
+        if (manager == null) {
+            request.stop("overlay_unavailable")
+            return false
+        }
+        val overlay = ConsentOverlay(this, manager, bounds, consent, accent) { request.stop("ui_operation_paused") }
+        request.overlay = overlay
+        overlay.preparing()
+        val visible = overlay.show() && withTimeoutOrNull(1_500) {
+            while (request.reason == null && !panelVisible(request)) delay(50)
+            request.reason == null
+        } == true
+        if (!visible) request.stop("overlay_unavailable")
+        return visible
+    }
+
+    private suspend fun <T : Any> prompt(request: OverlayRead, render: ((T?) -> Unit) -> Unit): T? {
+        if (!canReply(request)) return null
+        val owner = currentCoroutineContext().job
+        val reply = CompletableDeferred<T?>()
+        render { choice ->
+            if (owner.isActive && !reply.isCompleted && canReply(request)) reply.complete(choice)
+        }
+        return select {
+            request.stopped.onAwait { null }
+            reply.onAwait { it.takeIf { canReply(request) } }
+        }
+    }
+
+    private fun canReply(request: OverlayRead): Boolean {
+        if (!sameWindow(request)) request.stop("unexpected_window")
+        else if (!panelVisible(request)) request.stop("overlay_unavailable")
+        return request.reason == null
     }
 
     private fun handleOverlayEvent(request: OverlayRead, event: AccessibilityEvent) {
@@ -326,7 +366,7 @@ class ScreenObservationService : AccessibilityService() {
 
     private class OverlayRead(val target: ComponentName) {
         val arrived = CompletableDeferred<Boolean>()
-        val answer = CompletableDeferred<Boolean>()
+        val stopped = CompletableDeferred<Unit>()
         var windowId = -1
         var bounds: Rect? = null
         var overlay: ConsentOverlay? = null
@@ -339,7 +379,7 @@ class ScreenObservationService : AccessibilityService() {
             this.reason = reason
             overlay?.close()
             arrived.complete(false)
-            answer.complete(false)
+            stopped.complete(Unit)
         }
     }
 

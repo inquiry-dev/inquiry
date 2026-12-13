@@ -19,7 +19,10 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import io.github.inquirydev.ApprovalScope
+import io.github.inquirydev.LogisticsScreenChoice
 import io.github.inquirydev.TargetAppReadConsent
+import io.github.inquirydev.UserQuestion
 import java.util.UUID
 
 /** Service-owned windows. Only the approval panel receives input. */
@@ -27,9 +30,9 @@ internal class ConsentOverlay(
     private val context: Context,
     private val windows: WindowManager,
     private val bounds: Rect,
-    consent: TargetAppReadConsent,
+    private val consent: TargetAppReadConsent,
     accent: Int,
-    reply: (Boolean) -> Unit,
+    stop: () -> Unit,
 ) : AutoCloseable {
     private val windowTitlePrefix = "Inquiry SDK ${UUID.randomUUID()}"
     private val frame = View(context).apply {
@@ -39,6 +42,9 @@ internal class ConsentOverlay(
         }
         isSoundEffectsEnabled = false
     }
+    private val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val scroll = ScrollView(context).apply { addView(body) }
+    private val actions = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val panel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(10), dp(16), dp(10))
@@ -46,24 +52,62 @@ internal class ConsentOverlay(
             setColor(Color.rgb(248, 251, 255))
             setStroke(dp(3), accent)
         }
-        label("Inquiry SDK  ·  Screen read", 19, bold = true)
-        addView(ScrollView(context).apply {
-            isFillViewport = false
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                label("SDK-verified facts", 13, bold = true)
-                label("Host app · ${plain(consent.host)}\nTarget app · ${plain(consent.target)}\n${consent.packageName}")
-                label("Your task", 13, bold = true)
-                label(plain(consent.instruction))
-                label("Agent explanation", 13, bold = true)
-                label(consent.explanation?.let(::plain) ?: "No explanation supplied.")
-                label("External data", 13, bold = true)
-                label("Allow Inquiry to read the visible labels in the outlined screen once?")
-            })
-        }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         addView(LinearLayout(context).apply {
-            addView(button("Stop & pause", false) { reply(false) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(button("Approve one read", true) { reply(true) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply {
+                text = "Inquiry SDK\nUI Operation active"
+                textSize = 16f
+                setTextColor(Color.rgb(16, 35, 54))
+                setTypeface(typeface, Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(button("Stop & pause", false, stop))
+        })
+        addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        addView(actions)
+    }
+
+    fun preparing() = content("Preparing Logistics read")
+
+    fun grant(reply: (ApprovalScope?) -> Unit) {
+        content("Target App Grant", "Allow supported reads for this installation? Every read still requires approval.")
+        actionRow(
+            button("Reject", false) { reply(null) },
+            button("Grant for this task", true) { reply(ApprovalScope.Task) },
+        )
+        actionRow(button("Always allow", false) { reply(ApprovalScope.Always) })
+    }
+
+    fun question(question: UserQuestion, reply: (LogisticsScreenChoice) -> Unit) {
+        content("Question from Inquiry", plain(question.prompt))
+        LogisticsScreenChoice.entries.chunked(2).forEach { row ->
+            actionRow(*row.map { choice -> button(choice.label, false) { reply(choice) } }.toTypedArray())
+        }
+    }
+
+    fun approval(reply: (Boolean) -> Unit) {
+        content("Read visible screen")
+        body.label("Agent explanation", 13, bold = true)
+        body.label(consent.explanation?.let(::plain) ?: "No explanation supplied.")
+        body.label("External data", 13, bold = true)
+        body.label("Allow Inquiry to read the visible labels in the outlined screen once?")
+        actionRow(button("Approve one read", true) { reply(true) })
+    }
+
+    private fun content(title: String, prompt: String? = null) {
+        body.removeAllViews()
+        actions.removeAllViews()
+        scroll.scrollTo(0, 0)
+        body.label(title, 19, bold = true)
+        if (prompt != null) body.label(prompt)
+        body.label("SDK-verified facts", 13, bold = true)
+        body.label("Host app · ${plain(consent.host)}\nTarget app · ${plain(consent.target)}\n${consent.packageName}")
+        body.label("Your task", 13, bold = true)
+        body.label(plain(consent.instruction))
+    }
+
+    private fun actionRow(vararg buttons: Button) {
+        actions.addView(LinearLayout(context).apply {
+            buttons.forEach { addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
         })
     }
 
@@ -79,8 +123,8 @@ internal class ConsentOverlay(
             )
             val content = Rect(display.bounds).apply { inset(bars.left, bars.top, bars.right, bars.bottom) }
             if (!content.intersect(bounds)) return false
-            val panelHeight = minOf(dp(360), content.height() * 3 / 5)
-            if (content.width() < dp(280) || panelHeight < dp(235)) return false
+            val panelHeight = minOf(dp(410), content.height() * 3 / 5)
+            if (content.width() < dp(280) || panelHeight < dp(300)) return false
             windows.addView(frame, params(bounds, "outline",
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE))
             frameAdded = true
@@ -140,7 +184,7 @@ internal class ConsentOverlay(
             textSize = size.toFloat()
             setTextColor(Color.rgb(16, 35, 54))
             if (bold) setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(3), 0, dp(3))
+            setPadding(0, dp(2), 0, dp(2))
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG
         })
     }

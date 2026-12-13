@@ -171,6 +171,25 @@ class Inquiry private constructor(
             .register(tools, description)
     }
 
+    /** SDK module bridge for the interactive, same-signed Logistics demo. */
+    fun registerInteractiveTargetAppReader(
+        name: String,
+        description: String,
+        component: ComponentName,
+        available: () -> Boolean,
+        run: suspend (TargetAppReadConsent, TargetAppReadInteraction, suspend (() -> JsonObject) -> JsonObject) -> JsonObject,
+    ) {
+        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
+        require(component == ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity"))
+        val trusted = {
+            UiOperationCapability.query(app) == UiOperationCapability.Available &&
+                app.packageManager.checkSignatures(app.packageName, component.packageName) ==
+                android.content.pm.PackageManager.SIGNATURE_MATCH && available()
+        }
+        TargetAppReader(app, authorizations, name, component, trusted, { null }, interactive = run)
+            .register(tools, description)
+    }
+
     private fun TaskRequest.snapshot() = copy(
         disabledHostTools = disabledHostTools.toSet(),
         allowedApps = allowedApps?.let { Collections.unmodifiableSet(it.toSet()) },

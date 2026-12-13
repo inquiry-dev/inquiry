@@ -67,6 +67,7 @@ internal class HostUiCall(val ui: HostUi, val task: TaskHandle, val callId: Stri
     AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<HostUiCall>
     val lock = Mutex()
+    var userAnswer: UserAnswer? = null
 }
 
 /**

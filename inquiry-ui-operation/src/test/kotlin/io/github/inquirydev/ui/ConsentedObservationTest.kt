@@ -5,6 +5,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.Dialog
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
@@ -33,6 +35,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.LinearLayout
 import android.widget.TextView
+import io.github.inquirydev.AnswerResult
 import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
@@ -46,6 +49,7 @@ import io.github.inquirydev.UiOperationCapability
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -87,7 +91,7 @@ class ConsentedObservationTest {
                             """{"explanation":"I need the delivery status to answer your request."}""")))
                         else {
                             toolOutput.incrementAndGet()
-                            emit(ModelOutput.Text(previous.result.value.toString()))
+                            emit(ModelOutput.Text("${previous.userAnswer?.text}\n${previous.result.value}"))
                         }
                         TokenUsage(1, 1)
                     }
@@ -105,17 +109,42 @@ class ConsentedObservationTest {
                     await { service.serviceInfo.eventTypes != 0 }
                     inquiry.tools.hostUi.detach(host)
                 }
-                fun showConsent(expose: Boolean = true, handle: TaskHandle = task): List<TextView> {
-                    showWindow(service, target, deliveryStatus)
-                    fun overlay() = overlayWindows().flatMap(::labels)
-                    await { overlay().any { it.text == "Approve one read" } ||
+                fun overlayLabel(text: String, handle: TaskHandle = task): TextView {
+                    fun buttons() = overlayWindows().flatMap(::labels)
+                    await { buttons().any { it.text == text || (text == "Grant for this task" && it.text == "Approve one read") } ||
                         handle.state.value.pendingHostUi?.kind in setOf(HostUiKind.UiOperationPaused, HostUiKind.SensitiveScreen) ||
                         handle.state.value.result != null }
-                    assertTrue("${handle.state.value}: ${overlay().map { it.text }}",
-                        overlay().any { it.text == "Approve one read" })
-                    if (expose) exposeOverlayWindows(service)
-                    val views = overlay()
-                    await { views.single { it.text == "Approve one read" }.width > 0 }
+                    val view = buttons().singleOrNull { it.text == text }
+                        ?: error("Expected on-target $text after entering Logistics: ${handle.state.value}")
+                    exposeOverlayWindows(service)
+                    await { view.width > 0 }
+                    assertTrue(buttons().any { it.text == "Stop & pause" })
+                    return view
+                }
+                fun answerQuestion(handle: TaskHandle = task) {
+                    val choice = overlayLabel("Order details", handle)
+                    val question = checkNotNull(handle.state.value.pendingQuestion)
+                    assertEquals("Which Logistics screen are you checking?", question.prompt)
+                    assertEquals(AnswerResult.NoLongerPending, runBlocking {
+                        handle.answer(question.id, "Order details")
+                    })
+                    choice.performClick()
+                    touch(choice, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)
+                    assertEquals(question.id, handle.state.value.pendingQuestion?.id)
+                    touch(choice)
+                    await { handle.state.value.pendingQuestion == null }
+                    assertEquals(question.id, handle.state.value.steps.flatMap { it.userAnswers }.last().questionId)
+                }
+                fun showConsent(expose: Boolean = true, handle: TaskHandle = task): List<TextView> {
+                    showWindow(service, target, deliveryStatus, includeTree = false)
+                    if (!expose) {
+                        await { overlayWindows().isNotEmpty() }
+                        return emptyList()
+                    }
+                    overlayLabel("Preparing Logistics read", handle)
+                    answerQuestion(handle)
+                    overlayLabel("Approve one read", handle)
+                    val views = overlayWindows().flatMap(::labels)
                     assertTrue(views.any { it.text == "SDK-verified facts" })
                     assertTrue(views.any { it.text == "Check synthetic order A17" })
                     assertTrue(views.any { it.text == "Agent explanation" })
@@ -129,16 +158,62 @@ class ConsentedObservationTest {
                     assertEquals(0, service.serviceInfo.eventTypes)
                     assertTrue(overlayWindows().isEmpty())
                     assertEquals(0, toolOutput.get())
+                    val notifications = host.getSystemService(NotificationManager::class.java)
+                    await { notifications.activeNotifications.isNotEmpty() }
+                    val notice = notifications.activeNotifications.single().notification
+                    assertTrue(notice.extras.getCharSequence(Notification.EXTRA_TITLE).toString().startsWith("Return to"))
                     inquiry.tools.hostUi.attach(host)
                     val dialog = dialog(title)
+                    assertTrue(notifications.activeNotifications.isEmpty())
                     assertTrue(labels(dialog.window!!.decorView).any { it.text == reason })
                     if (frame != null) captureDialog(frame, dialog)
                     click(title, "Continue")
                 }
-                captureDialog("01-grant", dialog("Target App Grant"))
-                click("Target App Grant", "Grant access")
+                // Navigate the old Host-only flow too so the regression reaches the target window.
+                await { task.state.value.pendingHostUi?.kind in setOf(HostUiKind.TargetAppGrant, HostUiKind.ScreenTakeover) }
+                val oldHostGrant = task.state.value.pendingHostUi?.kind == HostUiKind.TargetAppGrant
+                if (oldHostGrant) click("Target App Grant", "Grant access")
+                captureDialog("01-host-confirm", dialog("Read visible screen"))
+                assertEquals(0, service.serviceInfo.eventTypes)
+                assertTrue(overlayWindows().isEmpty())
                 openTarget()
-                val first = showConsent()
+                showWindow(service, target, deliveryStatus, includeTree = oldHostGrant)
+                if (!oldHostGrant) {
+                    await { overlayWindows().flatMap(::labels).any { it.text == "Preparing Logistics read" } }
+                    captureTarget("02-active", fixture)
+                    exposeOverlayWindows(service)
+                }
+                val grant = overlayLabel("Grant for this task")
+                assertEquals(HostUiKind.TargetAppGrant, task.state.value.pendingHostUi?.kind)
+                captureTarget("02-grant", fixture)
+                grant.performClick()
+                touch(grant, MotionEvent.FLAG_WINDOW_IS_OBSCURED)
+                assertEquals(HostUiKind.TargetAppGrant, task.state.value.pendingHostUi?.kind)
+                touch(grant)
+                val abandonedChoice = overlayLabel("Order details")
+                val abandonedId = checkNotNull(task.state.value.pendingQuestion).id
+                captureTarget("03-question", fixture)
+                sendTransition(service, ComponentName("test.synthetic.other", "test.synthetic.other.Window"), 9)
+                touch(abandonedChoice)
+                expectPaused(HostUiKind.UiOperationPaused, "Screen reading paused",
+                    "The expected Logistics window changed or is covered.")
+                assertNull(task.state.value.pendingQuestion)
+                assertEquals(AnswerResult.NoLongerPending, runBlocking { task.answer(abandonedId, "Order details") })
+                assertTrue(task.state.value.steps.flatMap { it.userAnswers }.isEmpty())
+
+                openTarget()
+                showWindow(service, target, deliveryStatus, includeTree = false)
+                overlayLabel("Preparing Logistics read")
+                val freshChoice = overlayLabel("Order details")
+                val freshId = checkNotNull(task.state.value.pendingQuestion).id
+                assertFalse(freshId == abandonedId)
+                touch(abandonedChoice)
+                touch(grant)
+                assertEquals(freshId, task.state.value.pendingQuestion?.id)
+                answerQuestion()
+                overlayLabel("Approve one read")
+                assertFalse(freshChoice.isAttachedToWindow || freshChoice.isShown)
+                val first = overlayWindows().flatMap(::labels)
                 captureTarget("02-consent", fixture)
                 val approve = first.single { it.text == "Approve one read" }
                 approve.performClick()
@@ -169,6 +244,8 @@ class ConsentedObservationTest {
                 openTarget()
                 val current = showConsent().single { it.text == "Approve one read" }
                 captureTarget("06-fresh-consent", fixture)
+                showWindow(service, target, deliveryStatus, sendEvent = false)
+                exposeOverlayWindows(service)
                 touch(current)
                 touch(current)
                 await { task.state.value.result != null || task.state.value.pendingHostUi?.kind in
@@ -179,8 +256,10 @@ class ConsentedObservationTest {
                         "Sensitive screen" else "Screen reading paused")
                     error(labels(fallback.window!!.decorView).map { it.text }.toString())
                 }
-                assertTrue((task.state.value.result as TaskResult.Completed).text.contains("Held at depot"))
-                assertFalse((task.state.value.result as TaskResult.Completed).text.contains("Approve one read"))
+                val completed = (task.state.value.result as TaskResult.Completed).text
+                assertTrue(completed.contains("Held at depot"))
+                assertTrue(completed.startsWith("Order details\n"))
+                assertFalse(completed.contains("Approve one read"))
                 assertFalse(current.isAttachedToWindow)
                 assertEquals(1, toolOutput.get())
                 assertTrue(overlayWindows().isEmpty())
@@ -188,9 +267,12 @@ class ConsentedObservationTest {
 
                 inquiry.tools.hostUi.attach(host)
                 val expiring = inquiry.submit(request.copy(approvalTimeoutMillis = 4_000L))
-                click("Target App Grant", "Grant access")
                 openTarget()
-                val expired = showConsent(handle = expiring).single { it.text == "Approve one read" }
+                showWindow(service, target, deliveryStatus, includeTree = false)
+                overlayLabel("Preparing Logistics read", expiring)
+                touch(overlayLabel("Grant for this task", expiring))
+                answerQuestion(expiring)
+                val expired = overlayLabel("Approve one read", expiring)
                 await { expiring.state.value.result != null }
                 assertFalse(expired.isAttachedToWindow)
                 touch(expired)
@@ -278,7 +360,8 @@ class ConsentedObservationTest {
     private fun exposeOverlayWindows(service: AccessibilityService) {
         val accessibility = shadowOf(service)
         val panels = overlayWindows().map { it.layoutParams as WindowManager.LayoutParams }
-        val target = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY].single()
+        val target = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
+            .single { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         check(target.type == AccessibilityWindowInfo.TYPE_APPLICATION && target.isFocused)
         accessibility.setWindows(listOf(target) + panels.mapIndexed { index, params ->
             AccessibilityWindowInfo.obtain().also { window ->
@@ -439,6 +522,8 @@ class ConsentedObservationTest {
         text: String,
         warning: String? = null,
         protectedScreen: Boolean = false,
+        includeTree: Boolean = true,
+        sendEvent: Boolean = true,
     ) {
         val window = AccessibilityWindowInfo.obtain()
         val windowId = 3
@@ -467,9 +552,9 @@ class ConsentedObservationTest {
         if (warning != null) {
             shadowOf(root).addChild(node("neutral", "android.widget.TextView").apply { hintText = warning })
         }
-        shadowWindow.setRoot(root)
+        if (includeTree) shadowWindow.setRoot(root)
         shadowOf(service).setWindows(listOf(window))
-        sendTransition(service, target, windowId)
+        if (sendEvent) sendTransition(service, target, windowId)
     }
 
     private fun sendTransition(service: AccessibilityService, target: ComponentName, windowId: Int) {

@@ -138,10 +138,13 @@ private fun demoModel() = object : ToolModelClient {
             emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
                 """{"explanation":"I need the visible delivery details to answer your request."}""")))
         } else {
-            val result = request.history.lastOrNull()?.result?.value as? JsonObject
+            val exchange = request.history.lastOrNull()
+            val result = exchange?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
             val status = result?.get("status")?.jsonPrimitive?.contentOrNull
-            emit(ModelOutput.Text(tree ?: when (status) {
+            val screen = exchange?.userAnswer?.text
+            val observed = tree?.let { if (screen == null) it else "$screen\n$it" }
+            emit(ModelOutput.Text(observed ?: when (status) {
                 "unreadable" -> "This screen has no readable delivery status or visible detail."
                 "unexpected_screen" -> "The visible screen was outside the expected logistics demo."
                 "cancelled", "rejected" -> "The read was cancelled."

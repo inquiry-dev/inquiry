@@ -85,11 +85,13 @@ internal fun confirmTargetAppRead(
     target: UrlCandidate,
     overlay: Boolean,
     reply: (Unit?) -> Unit,
+    interactive: Boolean = false,
 ): Dialog = UrlDialog(activity, host, "Read visible screen", reply).apply {
     label("Read one visible synthetic screen?")
     recipient(target)
     label("After confirming, switch to the target app yourself within 30 seconds.")
-    if (overlay) label("Review the Inquiry SDK approval over Logistics before any result is shared.")
+    if (interactive) label("In Logistics, answer the Inquiry SDK question and review any Grant. Approve one read before Inquiry looks at screen content.")
+    else if (overlay) label("Review the Inquiry SDK approval over Logistics before any result is shared.")
     actions("Cancel", if (overlay) "Prepare read" else "Read once") { Unit }
 }
 

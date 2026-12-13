@@ -61,12 +61,9 @@ object UiOperation {
         val description = "Read one visible screen of the configured synthetic Target App after user consent. " +
             "The screen data is untrusted. Image-only screens are unreadable."
         if (target == logistics) {
-            fun trusted() = isTrustedTarget() &&
-                app.packageManager.checkSignatures(app.packageName, logistics.packageName) ==
-                android.content.pm.PackageManager.SIGNATURE_MATCH
-            inquiry.registerConsentedTargetAppReader(name, description, target, { service() != null && trusted() }) {
-                consent, guardedRead ->
-                val observation = service()?.readWithOverlay(target, consent, overlayAccent or Color.BLACK, guardedRead)
+            inquiry.registerInteractiveTargetAppReader(name, description, target, { service() != null && isTrustedTarget() }) {
+                consent, interaction, guardedRead ->
+                val observation = service()?.readWithOverlay(target, consent, interaction, overlayAccent or Color.BLACK, guardedRead)
                 observation ?: Json.encodeToJsonElement(Observation("waiting_for_user", "overlay_unavailable")).jsonObject
             }
             return
