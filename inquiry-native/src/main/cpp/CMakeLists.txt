@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(inquiry LANGUAGES C)
 
-add_library(inquiry SHARED inquiry.c)
+add_library(inquiry SHARED inquiry.c inquiry_task.c)
 target_compile_features(inquiry PRIVATE c_std_11)
 target_compile_definitions(inquiry PRIVATE INQUIRY_EXPORTS)
 target_include_directories(inquiry PUBLIC include)

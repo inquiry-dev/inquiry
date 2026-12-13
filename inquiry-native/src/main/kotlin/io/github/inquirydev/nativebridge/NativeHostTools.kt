@@ -23,17 +23,11 @@ import kotlinx.serialization.json.JsonObject
 /** Pass this adapter to your JNI registration function to register in [registry]. */
 class NativeHostTools(internal val registry: HostTools) {
     init {
-        NativeBridge.load()
+        System.loadLibrary("inquiry")
     }
 }
 
 private object NativeBridge {
-    init {
-        System.loadLibrary("inquiry")
-    }
-
-    fun load() = Unit
-
     private val nextCall = AtomicLong()
     private val calls = ConcurrentHashMap<Long, Call>()
 
