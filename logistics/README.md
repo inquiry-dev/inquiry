@@ -66,3 +66,15 @@ Build `:host-app:assembleFullDebug` from the repository root and install it alon
 Each capture requires a fresh confirmation and a focused, unobscured window from the matching synthetic fixture. Use **Cancel read** to stop the Task. Missing models, incomplete recognition, changed windows, and cancellation withhold the image. The eight-second capture limit includes setup and its single retry for temporary initialization failures. Recognized text stays on the checking path and screenshot bytes stay out of Task history and Trace. The demo requires no credentials or network access.
 
 Call `UiOperationCapability.query(context)` to check inclusion and enablement from a Host App. In an eligible variant, call `UiOperation.install(context, inquiry, name, target, isTrustedTarget)` with a fixed synthetic activity and a target trust check. Declare that app in the Host App's package visibility queries and attach the resumed Activity to `inquiry.tools.hostUi`. Wire `UiOperation.openSettings(activity)` to a User-controlled settings button. The regular `core` host variant can query capability and reports that the module is absent.
+
+## Evaluate offline OCR on Android 11 and newer
+
+On a fresh test install, disable Wi-Fi and mobile data before the first run. Use Android 11 and the latest supported Android release, with and without Google Play services. From the repository root, run the screenshot library's instrumentation test on the connected device.
+
+```sh
+./gradlew :inquiry-ui-screenshot:connectedDebugAndroidTest
+```
+
+The test APK generates 1080 × 2400 dark synthetic images and exercises the production bundled recognizers, timeout and release decision. It checks a mixed-language clear image, sensitive text in each of five languages, a mixed sensitive case and a blank image. It checks that the test has no Internet permission. The test uses in-memory fixtures on every API level, so Android 11–13 evaluation works with cross-app screenshot capability unsupported. The platform adds both window-only capture and a secure-window failure at API 34. [Android accessibility screenshot API](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback))
+
+Record the device model, Android version, Play services and network state, and test result. The test logs elapsed time for each fixture under `InquiryOfflineOcr`. The first case includes setup, and the rest reuse the session. Use a separate Android 14+ run of the Logistics demo to test consent and actual window capture. Use `:inquiry-ui-screenshot:assembleDebugAndroidTest` to build the test APK on a machine without a device.

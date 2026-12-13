@@ -1,3 +1,5 @@
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev.ui.screenshot
 
 import android.graphics.Bitmap
@@ -72,7 +74,7 @@ class CheckedCaptureTest {
 
     @Test fun secureWindowNeverReachesOcrAndNeverFallsBackToTree() = runTest {
         CheckedCaptureSession(state = {}, open = {
-            fakeChecks({ error("Protected windows must never reach OCR") })
+            throw AssertionError("Protected windows must never start OCR")
         }).use { session ->
             val result = session.check(window(TargetWindowCapture.Failed("protected_window")))
             assertEquals("waiting_for_user", result.field("status"))
@@ -99,16 +101,18 @@ class CheckedCaptureTest {
     @Test fun deadlineIncludesInitializationAndRetryAndDisablesTheRestOfTheTask() = runTest {
         var calls = 0
         val states = mutableListOf<ScreenshotCapability>()
+        val bitmap = Bitmap.createBitmap(180, 240, Bitmap.Config.ARGB_8888)
         CheckedCaptureSession(state = { states += it }, open = {
             kotlinx.coroutines.delay(5_000)
             if (++calls == 1) throw TemporaryInitializationFailure()
             error("Retry must run inside the initial deadline")
         }).use { session ->
-            val target = window(TargetWindowCapture.Failed("unexpected_capture"))
+            val target = window(TargetWindowCapture.Frame(bitmap, emptyList()))
             val result = session.check(target)
             assertEquals("screenshot_timeout", result.field("reason"))
             assertNull(result.image)
             assertEquals(8_000L, testScheduler.currentTime)
+            assertTrue(bitmap.isRecycled)
             assertEquals(result.observation, session.check(target).observation)
             assertEquals(listOf(ScreenshotCapability.Initializing,
                 ScreenshotCapability.Unavailable("Screenshot processing exceeded eight seconds.")), states)
@@ -144,14 +148,30 @@ class CheckedCaptureTest {
         }
     }
 
+    @Test fun aCaptureThatDoesNotReturnExpiresBeforeAnyRecognizerStarts() = runTest {
+        val target = object : ScreenshotWindow by window(TargetWindowCapture.Failed("unused")) {
+            override suspend fun capture(): TargetWindowCapture = awaitCancellation()
+        }
+        CheckedCaptureSession(state = {}, open = {
+            throw AssertionError("There is no frame to check")
+        }).use { session ->
+            val result = session.check(target)
+            assertEquals(8_000L, testScheduler.currentTime)
+            assertEquals("screenshot_timeout", result.field("reason"))
+            assertNull(result.image)
+        }
+    }
+
     @Test fun missingModelsDoNotRetryAndCaptureErrorsCanOnlyReturnAValidatedTree() = runTest {
         var attempts = 0
         CheckedCaptureSession(state = {}, open = {
             attempts++
             throw ModelsMissing()
         }).use { session ->
-            val target = window(TargetWindowCapture.Failed("unexpected_capture"))
+            val bitmap = Bitmap.createBitmap(180, 240, Bitmap.Config.ARGB_8888)
+            val target = window(TargetWindowCapture.Frame(bitmap, emptyList()))
             repeat(2) { assertEquals("ocr_models_missing", session.check(target).field("reason")) }
+            assertTrue(bitmap.isRecycled)
         }
         assertEquals(1, attempts)
         CheckedCaptureSession(state = {}, open = {
@@ -163,10 +183,29 @@ class CheckedCaptureTest {
                 assertEquals(reason, result.field("reason"))
                 assertNull(result.image)
             }
-            val result = session.check(window(TargetWindowCapture.Failed("window_changed"), invalidAfterCapture = true))
-            assertEquals("unreadable", result.field("status"))
+            for (invalid in listOf(false, true)) {
+                val result = session.check(window(TargetWindowCapture.Failed("window_changed"), invalidAfterCapture = invalid))
+                assertEquals("unreadable", result.field("status"))
+                assertEquals("window_changed", result.field("reason"))
+                assertNull(result.image)
+            }
+        }
+    }
+
+    @Test fun aWindowChangeDuringRecognitionDiscardsEvenAClearFrame() = runTest {
+        val bitmap = Bitmap.createBitmap(180, 240, Bitmap.Config.ARGB_8888)
+        var changed = false
+        val target = window(TargetWindowCapture.Frame(bitmap, emptyList()), isStale = { changed })
+        CheckedCaptureSession(state = {}, open = {
+            fakeChecks({
+                changed = true
+                CheckResult.Clear(true)
+            })
+        }).use { session ->
+            val result = session.check(target)
             assertEquals("window_changed", result.field("reason"))
             assertNull(result.image)
+            assertTrue(bitmap.isRecycled)
         }
     }
 
@@ -176,7 +215,11 @@ class CheckedCaptureTest {
             override fun close() = close.invoke()
         }
 
-    private fun window(capture: TargetWindowCapture, invalidAfterCapture: Boolean = false) = object : ScreenshotWindow {
+    private fun window(
+        capture: TargetWindowCapture,
+        invalidAfterCapture: Boolean = false,
+        isStale: () -> Boolean = { false },
+    ) = object : ScreenshotWindow {
         private var captured = false
 
         override suspend fun capture(): TargetWindowCapture {
@@ -185,7 +228,7 @@ class CheckedCaptureTest {
             return capture
         }
 
-        override fun validate() = if (captured && invalidAfterCapture) failed("window_changed") else null
+        override fun validate() = if (isStale() || captured && invalidAfterCapture) failed("window_changed") else null
 
         override fun sensitive(reason: String) = screen("waiting_for_user", reason)
         override fun failed(reason: String, allowTree: Boolean) = screen(if (allowTree) "observed" else "unreadable", reason)

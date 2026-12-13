@@ -54,7 +54,7 @@ class LogisticsObservationActivity : Activity() {
             app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
         }
         UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, trustTarget)
-        queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry, target, trustTarget)
+        queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry)
         val gap = (20 * resources.displayMetrics.density).toInt()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

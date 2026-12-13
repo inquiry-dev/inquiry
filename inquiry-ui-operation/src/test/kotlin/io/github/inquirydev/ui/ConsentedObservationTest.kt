@@ -1,3 +1,6 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev.ui
 
 import android.Manifest
@@ -31,6 +34,8 @@ import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TargetAppScreenshotReader
+import io.github.inquirydev.TargetAppReader
+import io.github.inquirydev.ModelScreens
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
@@ -102,22 +107,26 @@ class ConsentedObservationTest {
             runBlocking {
                 inquiry.traces.configureDetails(activity, TraceLevel.Full, TraceDetailReview { _, candidate -> candidate })
             }
-            inquiry.registerTargetAppScreenshotReader(captureName, "Capture fixture", target, { true }) {
-                object : TargetAppScreenshotReader {
-                    override suspend fun awaitRead(): suspend () -> CheckedTargetAppScreen = {
-                        if (reads.incrementAndGet() == 1) {
-                            CheckedTargetAppScreen(buildJsonObject {
-                                put("status", "waiting_for_user")
-                                put("reason", "verification_code")
-                            }, withheld)
-                        } else {
-                            CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") }, approved)
-                        }
+            val fakeReader = object : TargetAppScreenshotReader {
+                override fun available() = true
+                override suspend fun awaitRead(): suspend () -> CheckedTargetAppScreen = {
+                    if (reads.incrementAndGet() == 1) {
+                        CheckedTargetAppScreen(buildJsonObject {
+                            put("status", "waiting_for_user")
+                            put("reason", "verification_code")
+                        }, withheld)
+                    } else {
+                        CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") }, approved)
                     }
-
-                    override fun close() { closed.incrementAndGet() }
                 }
+
+                override fun close() { closed.incrementAndGet() }
             }
+            // Exercise core's attachment handling with test data, outside the public installation path.
+            TargetAppReader(activity, inquiry.authorizations, captureName, target, fakeReader::available, screenshot = true) {
+                checkNotNull(kotlin.coroutines.coroutineContext[ModelScreens])
+                    .reader(captureName) { fakeReader }?.awaitRead()
+            }.register(inquiry.tools, "Capture fixture")
             inquiry.tools.hostUi.attach(activity)
             fun submit(model: String) = inquiry.submit(TaskRequest("Read the synthetic shipment", model,
                 integrations = setOf(captureName), allowedApps = setOf(target.packageName),

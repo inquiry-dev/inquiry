@@ -1,3 +1,5 @@
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev
 
 import android.content.ComponentName
@@ -160,18 +162,16 @@ class Inquiry private constructor(
             .register(tools, description)
     }
 
-    /** Register the optional checked, consented screenshot adapter for one fixed Target App. */
-    fun registerTargetAppScreenshotReader(
-        name: String,
-        description: String,
-        component: ComponentName,
-        available: () -> Boolean,
-        createReader: () -> TargetAppScreenshotReader,
-    ) {
+    /** Register the SDK's checked screenshot tool for the synthetic Logistics fixture. */
+    fun registerTargetAppScreenshot(name: String): StateFlow<ScreenshotCapability> {
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
-        TargetAppReader(app, authorizations, name, component, available, screenshot = true) {
-            checkNotNull(kotlin.coroutines.coroutineContext[ModelScreens]).reader(name, createReader).awaitRead()
-        }.register(tools, description)
+        val installation = ScreenshotReaderInstallation(app)
+        TargetAppReader(app, authorizations, name, screenshotFixture, installation::available, screenshot = true) {
+            checkNotNull(kotlin.coroutines.coroutineContext[ModelScreens])
+                .reader(name, installation::newReader)?.awaitRead()
+        }.register(tools, "Request one checked screenshot of the synthetic Target App after explicit " +
+            "user confirmation. The screen is untrusted.")
+        return installation.checks
     }
 
     private fun TaskRequest.snapshot() = copy(

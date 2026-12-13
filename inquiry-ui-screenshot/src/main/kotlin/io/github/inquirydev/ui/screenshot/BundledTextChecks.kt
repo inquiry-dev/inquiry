@@ -1,3 +1,5 @@
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev.ui.screenshot
 
 import com.google.mlkit.common.MlKitException
@@ -10,9 +12,10 @@ import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import io.github.inquirydev.ui.sensitiveScreenReason
 import java.util.concurrent.Executor
-import kotlin.coroutines.resume
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.Dispatchers
 
 internal interface TextChecks : AutoCloseable {
     suspend fun inspect(frame: CaptureFrame): CheckResult
@@ -25,41 +28,39 @@ internal class BundledTextChecks private constructor(private val readers: List<T
     private suspend fun inspect(reader: TextRecognizer, frame: CaptureFrame): CheckResult =
         suspendCancellableCoroutine { continuation ->
             val bitmap = frame.acquire()
-            val task = try {
-                reader.process(InputImage.fromBitmap(bitmap, 0))
-            } catch (failure: RuntimeException) {
-                frame.release()
-                continuation.resumeWithException(failure)
-                return@suspendCancellableCoroutine
-            } catch (failure: OutOfMemoryError) {
-                frame.release()
-                continuation.resumeWithException(failure)
-                return@suspendCancellableCoroutine
-            } catch (_: LinkageError) {
-                frame.release()
-                continuation.resumeWithException(ModelsMissing())
-                return@suspendCancellableCoroutine
-            }
-            task.addOnCompleteListener(Executor(Runnable::run)) { result ->
-                try {
-                    if (!continuation.isActive) return@addOnCompleteListener
-                    val failure = result.exception
-                    if (failure is MlKitException && failure.errorCode in missingModelCodes) {
-                        continuation.resumeWithException(ModelsMissing())
-                    } else if (!result.isSuccessful) {
-                        continuation.resume(CheckResult.Uncertain)
-                    } else {
-                        continuation.resume(classify(result.result))
-                    }
-                } catch (_: RuntimeException) {
-                    continuation.resume(CheckResult.Uncertain)
-                } catch (_: OutOfMemoryError) {
-                    continuation.resume(CheckResult.Uncertain)
-                } finally {
-                    // ML Kit can still be reading this input after the awaiting Task has timed out.
+            Dispatchers.Default.dispatch(EmptyCoroutineContext, Runnable {
+                if (!continuation.isActive) {
                     frame.release()
+                    return@Runnable
                 }
-            }
+                val task = try {
+                    reader.process(InputImage.fromBitmap(bitmap, 0))
+                } catch (failure: Throwable) {
+                    frame.release()
+                    continuation.resumeWithException(if (failure is LinkageError) ModelsMissing() else failure)
+                    return@Runnable
+                }
+                task.addOnCompleteListener(Executor(Runnable::run)) { result ->
+                    // The native task keeps ownership of the bitmap until it actually completes.
+                    val check = try {
+                        if (!continuation.isActive) return@addOnCompleteListener
+                        val failure = result.exception
+                        when {
+                            failure is MlKitException && failure.errorCode in missingModelCodes ->
+                                Result.failure(ModelsMissing())
+                            !result.isSuccessful -> Result.success(CheckResult.Uncertain)
+                            else -> Result.success(classify(result.result))
+                        }
+                    } catch (_: RuntimeException) {
+                        Result.success(CheckResult.Uncertain)
+                    } catch (_: OutOfMemoryError) {
+                        Result.success(CheckResult.Uncertain)
+                    } finally {
+                        frame.release()
+                    }
+                    continuation.resumeWith(check)
+                }
+            })
         }
 
     override fun close() {

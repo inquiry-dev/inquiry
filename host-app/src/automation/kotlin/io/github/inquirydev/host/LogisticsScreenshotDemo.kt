@@ -1,6 +1,5 @@
 package io.github.inquirydev.host
 
-import android.content.ComponentName
 import android.content.Context
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ScreenshotCapability
@@ -12,7 +11,5 @@ internal object LogisticsScreenshotDemo {
     fun install(
         context: Context,
         inquiry: Inquiry,
-        target: ComponentName,
-        isTrustedTarget: () -> Boolean,
     ): () -> ScreenshotCapability = { ScreenshotCapability.query(context) }
 }

@@ -1,3 +1,5 @@
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev.ui.screenshot
 
 import android.graphics.Bitmap

@@ -1,3 +1,5 @@
+@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+
 package io.github.inquirydev.ui.screenshot
 
 import io.github.inquirydev.CheckedTargetAppScreen
@@ -13,9 +15,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 internal class CheckedCaptureSession(
     private val state: (ScreenshotCapability) -> Unit,
@@ -23,18 +25,20 @@ internal class CheckedCaptureSession(
         worker(dispose = TextChecks::close, block = BundledTextChecks::open)
     },
 ) : ScreenshotSession {
+    // Used only by the fixed UI Operation loader.
+    private constructor(state: MutableStateFlow<ScreenshotCapability>) : this(state = { state.value = it })
+
     private var readers: TextChecks? = null
     private var disabled: String? = null
     private var retried = false
 
+    @JvmSynthetic
     override suspend fun check(window: ScreenshotWindow): CheckedTargetAppScreen {
         disabled?.let { return window.failed(it) }
         val deadline = TimeSource.Monotonic.markNow() + 8.seconds
         return try {
-            withTimeoutOrNull(8.seconds) { capture(window) }
-                ?.takeUnless {
-                    deadline.hasPassedNow() && it.observation["status"]?.jsonPrimitive?.content != "waiting_for_user"
-                }
+            withTimeoutOrNull<CheckedTargetAppScreen>(8.seconds) { capture(window) }
+                ?.takeUnless { deadline.hasPassedNow() }
                 ?: disable(window, "screenshot_timeout")
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -53,14 +57,15 @@ internal class CheckedCaptureSession(
 
     private suspend fun capture(window: ScreenshotWindow): CheckedTargetAppScreen {
         window.validate()?.let { return it }
-        val checks = readers ?: initialize().also { readers = it }
-        window.validate()?.let { return it }
         return when (val capture = window.capture()) {
             is TargetWindowCapture.Failed -> when (capture.reason) {
                 "protected_window" -> window.sensitive("protected_window")
+                "window_changed" -> window.validate() ?: window.failed("window_changed")
                 else -> window.validate() ?: window.failed(capture.reason, allowTree = true)
             }
             is TargetWindowCapture.Frame -> CaptureFrame(capture.bitmap).use { frame ->
+                window.validate()?.let { return it }
+                val checks = readers ?: initialize().also { readers = it }
                 window.validate()?.let { return it }
                 when (val check = checks.inspect(frame)) {
                     is CheckResult.Sensitive -> window.sensitive(check.reason)
