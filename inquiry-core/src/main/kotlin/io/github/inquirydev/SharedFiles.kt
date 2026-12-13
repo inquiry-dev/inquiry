@@ -136,6 +136,9 @@ internal class SharedFile(
 
     fun handedOff() {
         handedOff = true
+        // Keep the pre-launch timestamp as a conservative fallback if the update fails.
+        // The Activity already has the URI and may have opened the file.
+        published.setLastModified(System.currentTimeMillis())
         scheduleCleanup(published)
     }
 
@@ -205,13 +208,21 @@ class SharedFileProvider : ContentProvider() {
 private const val SHARE_AUTHORITY_SUFFIX = ".inquiry.shared-files"
 private val maximumShareMillis = TimeUnit.HOURS.toMillis(24)
 private fun shareDirectory(context: Context) = context.noBackupFilesDir.resolve("inquiry-shares")
-private fun expired(file: File) = System.currentTimeMillis() - file.lastModified() !in 0 until maximumShareMillis
+private fun remainingLifetime(file: File): Long {
+    val age = System.currentTimeMillis() - file.lastModified()
+    return if (age in 0 until maximumShareMillis) maximumShareMillis - age else 0L
+}
+
+private fun expired(file: File) = remainingLifetime(file) == 0L
 
 private val cleanupExecutor = ScheduledThreadPoolExecutor(1) { work ->
     Thread(work, "Inquiry shared file cleanup").apply { isDaemon = true }
 }
 private fun scheduleCleanup(file: File) {
-    val remaining = maximumShareMillis - (System.currentTimeMillis() - file.lastModified())
-    if (expired(file)) file.delete()
-    else cleanupExecutor.schedule({ scheduleCleanup(file) }, remaining.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+    val remaining = remainingLifetime(file)
+    if (remaining > 0) {
+        cleanupExecutor.schedule({ scheduleCleanup(file) }, remaining, TimeUnit.MILLISECONDS)
+    } else if (!file.delete() && file.exists()) {
+        cleanupExecutor.schedule({ scheduleCleanup(file) }, 1, TimeUnit.MINUTES)
+    }
 }

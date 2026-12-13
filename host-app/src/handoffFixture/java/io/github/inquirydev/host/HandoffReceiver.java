@@ -35,6 +35,9 @@ public class HandoffReceiver extends Activity {
         TextView text = new TextView(this);
         text.setText(preview);
         setContentView(text);
+        if (Intent.ACTION_SEND.equals(received.getAction()) && "application/pdf".equals(received.getType())) {
+            text.setOnClickListener(view -> text.setText(readPdf(received)));
+        }
     }
 
     @SuppressWarnings("deprecation")

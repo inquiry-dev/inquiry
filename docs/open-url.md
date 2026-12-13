@@ -48,11 +48,15 @@ Use `TaskRequest.integrations` to allow specific App Integration actions for a T
 
 Register a file in the Conversation with `ConversationFiles.register` or create it with `ConversationFiles.create`. Pass its File ID to the model as part of the `FileRef`. The `share_file` call takes the File ID as its only argument. Set the receiving package through `TaskRequest.targetApps["share_file"]` when the User has already made a structured choice.
 
-The SDK streams the file into a private copy before showing the recipient, file name, MIME type, size, and SHA-256 in the Once Approval prompt. It rechecks the source bytes and receiver before launch. If either changes, the pending handoff is discarded. Each share needs a fresh Approval, including repeated shares under an Always Grant. The SDK grants temporary Android read access to the approved copy upon launch. Releasing the File ID or closing the Conversation leaves the recipient's copy available for the remaining grant lifetime.
+The SDK streams the file into a private copy before showing the recipient, file name, MIME type, size, and SHA-256 in the Once Approval prompt. It rechecks the source bytes and receiver before launch. If either changes, the pending handoff is discarded. Each share needs a fresh Approval, including repeated shares under an Always Grant.
+
+Each approved handoff has its own copy and temporary Android read grant for the selected recipient. New opens stop 24 hours after handoff, or sooner if Android ends the grant. Releasing the original File ID or closing the Conversation leaves that window in place and preserves externally registered originals. Inquiry cleans up expired copies, including after a restart. An already-open read can finish, and the receiving app retains any bytes it already copied.
 
 Set `TaskLimits(maxSharedFileBytes = …)` to cap the bytes copied for one share. The default is unlimited. If the actual stream is too large or the device runs out of space, the tool returns `status: failed` with `reason: size_limit_exceeded` or `reason: insufficient_space`. The Task can continue after either result. A changed source returns `status: unavailable` with `reason: source_changed`.
 
 In the core demo, tap **Share a sample PDF** to register the bundled synthetic PDF and run the share flow. The test APK built by `:host-app:assembleCoreDebugAndroidTest` includes **Inquiry test handoff receiver**, which reads an approved PDF and displays its SHA-256. Use that receiver for an on-device test with the sample. A successful handoff is shown as `unconfirmed` in the Host App.
+
+With an Android device connected, run `:host-app:connectedCoreDebugAndroidTest` with `-Pandroid.testInstrumentationRunnerArguments.class=io.github.inquirydev.host.SharedFileGrantDeviceTest` to check that the separate receiver app loses access when Android revokes its temporary read grant.
 
 The [review recording](examples/open-url-robolectric.mp4) uses Robolectric native graphics. It shows the live SDK dialogs from `UrlOpenTest` as the test selects a different app, grants access, cancels one takeover, and confirms a later one. The test observes the requested Android launch and the `unconfirmed` result. Device behavior remains untested.
 
