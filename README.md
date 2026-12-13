@@ -19,6 +19,8 @@ Tap **Run question demo** to try a Task that pauses for an answer. Rotate or rec
 
 Tap **Start background review** to try a [foreground service and two kinds of waiting](docs/background-review.md). Switch apps while the script searches the demo week. Return through the notification to name the summary and preview it.
 
+See [Open a link in another app](docs/open-url.md) for the Android SDK's URL tools and user authorization flow.
+
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 
 ## Search the demo notes

@@ -35,7 +35,35 @@ data class TaskRequest(
     val questionTimeoutMillis: Long = Long.MAX_VALUE,
     val limits: TaskLimits = TaskLimits(),
     val approvalTimeoutMillis: Long = Long.MAX_VALUE,
+    /** Null allows any eligible Target App. An empty set allows none. */
+    val allowedApps: Set<String>? = null,
+    /** Package names chosen by the Host App's structured UI, keyed by action name. */
+    val targetApps: Map<String, String> = emptyMap(),
+    /** Exact URLs supplied directly by the User through a dedicated Host input. */
+    val directUrls: Set<String> = emptySet(),
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        instruction: String,
+        modelClientId: String,
+        disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long = Long.MAX_VALUE,
+        limits: TaskLimits = TaskLimits(),
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, null, emptyMap(), emptySet())
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+        limits: TaskLimits = this.limits,
+        approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
+    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         instruction: String,
@@ -52,7 +80,8 @@ data class TaskRequest(
         disabledHostTools: Set<String> = this.disabledHostTools,
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
         approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     @JvmName("component5")
@@ -74,7 +103,8 @@ data class TaskRequest(
         disabledHostTools: Set<String> = this.disabledHostTools,
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
         limits: TaskLimits = this.limits,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
 
     // Preserve the original constructors and copy defaults for already compiled callers.
     @JvmOverloads
@@ -99,7 +129,8 @@ data class TaskRequest(
         instruction: String = this.instruction,
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -107,7 +138,8 @@ data class TaskRequest(
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -115,7 +147,8 @@ data class TaskRequest(
         modelClientId: String = this.modelClientId,
         disabledHostTools: Set<String> = this.disabledHostTools,
         limits: TaskLimits = this.limits,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits, approvalTimeoutMillis)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls)
 
     // Older limits-only clients destructured the fourth field as TaskLimits.
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
@@ -612,6 +645,8 @@ class TaskHandle internal constructor(
 
     // The loop dispatches serially. JSON object equality ignores key order and whitespace.
     internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
+    internal var urlTarget: UrlCandidate? = null
+    internal val declinedUrls = mutableMapOf<String, UrlStatus>()
 
     private class WaitingApproval(
         val owner: Job,
@@ -832,7 +867,15 @@ class TaskHandle internal constructor(
             is TaskEvent.QuestionAsked -> trace.question(change.toolCallId)
             is TaskEvent.QuestionAnswered -> trace.answered()
             is TaskEvent.ApprovalRequested -> trace.waitForUser(WaitReason.Approval, change.toolCallId)
-            is TaskEvent.HostUiRequested -> trace.waitForUser(WaitReason.HostUi, change.toolCallId)
+            is TaskEvent.HostUiRequested -> trace.waitForUser(
+                when (change.request.kind) {
+                    HostUiKind.Foreground -> WaitReason.HostUi
+                    HostUiKind.AppSelection -> WaitReason.AppSelection
+                    HostUiKind.TargetAppGrant -> WaitReason.TargetAppGrant
+                    HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
+                },
+                change.toolCallId,
+            )
             is TaskEvent.HostUiReturned -> trace.answered()
             is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
             is TaskEvent.Finished -> trace.finish(change.result)

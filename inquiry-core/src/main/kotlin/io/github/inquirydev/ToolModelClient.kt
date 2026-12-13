@@ -142,7 +142,7 @@ internal suspend fun runModelLoop(
         currentCoroutineContext().ensureActive()
         task.publish(TaskEvent.Step(step))
         task.trace.model(step, request.modelClientId, retries + 1)
-        val offered = tools.snapshot(request.disabledHostTools)
+        val offered = tools.snapshot(request.disabledHostTools, client is ToolModelClient)
         val calls = mutableListOf<ToolCall>()
         val usage = try {
             if (client is ToolModelClient) {

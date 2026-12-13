@@ -34,7 +34,7 @@ enum class SpanError {
     PartialResponse, ToolFailure, ToolTimeout, Rejected, Interrupted,
     ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired,
 }
-enum class WaitReason { Retry, Question, Queue, Approval, HostUi }
+enum class WaitReason { Retry, Question, Queue, Approval, HostUi, AppSelection, TargetAppGrant, ScreenTakeover }
 enum class ToolOperation { Database, Network }
 
 private class ToolScope(val trace: TaskTrace, val parent: Int) : AbstractCoroutineContextElement(Key) {

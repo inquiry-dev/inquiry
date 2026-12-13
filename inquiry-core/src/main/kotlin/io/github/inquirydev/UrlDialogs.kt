@@ -1,0 +1,183 @@
+package io.github.inquirydev
+
+import android.app.Activity
+import android.app.Dialog
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.Window
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+
+internal fun chooseUrlApp(
+    activity: Activity,
+    host: String,
+    url: String,
+    candidates: List<UrlCandidate>,
+    suggestedApp: String?,
+    reply: (UrlCandidate?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Choose an app", reply).apply {
+    label("Choose which app receives this link.")
+    detail(url)
+    val selectedApp = candidates.firstOrNull { it.packageName == suggestedApp }
+    if (selectedApp != null) label("The model suggested ${selectedApp.packageName}. Confirm or choose another app.")
+    val choices = RadioGroup(context)
+    panel.addView(choices)
+    val byId = candidates.associateBy { View.generateViewId() }
+    for ((id, app) in byId) {
+        choices.addView(radio().apply {
+            this.id = id
+            text = "${app.packageName}\nApp name: ${app.label}"
+            textDirection = View.TEXT_DIRECTION_LTR
+            minHeight = dp(56)
+        })
+    }
+    byId.entries.firstOrNull { it.value === selectedApp }?.let { choices.check(it.key) }
+    val confirm = actions("Cancel", "Use this app") { byId[choices.checkedRadioButtonId] }
+    confirm.isEnabled = choices.checkedRadioButtonId != -1
+    choices.setOnCheckedChangeListener { _, id -> confirm.isEnabled = id in byId }
+}
+
+internal fun grantUrlApp(
+    activity: Activity,
+    host: String,
+    url: String,
+    target: UrlCandidate,
+    reply: (ApprovalScope?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Target App Grant", reply).apply {
+    label("Allow $host to act on this app?")
+    target(target, url)
+    val choices = RadioGroup(context)
+    panel.addView(choices)
+    val scopes = listOf(ApprovalScope.Task to "This task", ApprovalScope.Always to "Always allow")
+        .associateBy { View.generateViewId() }
+    for ((id, scope) in scopes) {
+        choices.addView(radio().apply {
+            this.id = id
+            text = scope.second
+            minHeight = dp(48)
+        })
+    }
+    choices.check(scopes.keys.first())
+    label("You can revoke a saved Grant. Switching apps still requires your confirmation.")
+    actions("Reject", "Grant access") { scopes[choices.checkedRadioButtonId]?.first }
+}
+
+internal fun confirmUrlTakeover(
+    activity: Activity,
+    host: String,
+    url: String,
+    target: UrlCandidate,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Screen Takeover", reply).apply {
+    label("Switch to this app and open the link?")
+    target(target, url)
+    label("Return to $host when you’re ready.")
+    actions("Cancel", "Switch apps") { Unit }
+}
+
+private class UrlDialog<T : Any>(
+    activity: Activity,
+    host: String,
+    title: String,
+    private val reply: (T?) -> Unit,
+) : Dialog(activity) {
+    private val ink = Color.rgb(25, 40, 55)
+    private val accent = Color.rgb(0, 94, 101)
+    val panel = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(24), dp(22), dp(24), dp(18))
+        setBackgroundColor(Color.WHITE)
+    }
+
+    init {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        setCanceledOnTouchOutside(false)
+        setOnCancelListener { reply(null) }
+        if (Build.VERSION.SDK_INT >= 31) requireNotNull(window).setHideOverlayWindows(true)
+        label(host, 14f, accent).setTypeface(null, Typeface.BOLD)
+        label(title, 24f).setTypeface(null, Typeface.BOLD)
+        setContentView(ScrollView(context).apply { addView(panel) })
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val width = minOf(dp(420), context.resources.displayMetrics.widthPixels - dp(32))
+        window?.setLayout(width, WRAP_CONTENT)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+        if (event.flags and obscured != 0) return true
+        return super.dispatchTouchEvent(event)
+    }
+
+    fun dp(size: Int) = (size * context.resources.displayMetrics.density).toInt()
+
+    fun radio() = RadioButton(context).apply {
+        textSize = 16f
+        setTextColor(ink)
+        buttonTintList = ColorStateList.valueOf(accent)
+    }
+
+    fun label(value: String, size: Float = 16f, color: Int = ink) = TextView(context).apply {
+        text = value
+        textSize = size
+        setTextColor(color)
+        setPadding(0, dp(4), 0, dp(8))
+        panel.addView(this)
+    }
+
+    fun target(app: UrlCandidate, url: String) {
+        label(app.packageName, 18f).apply {
+            textDirection = View.TEXT_DIRECTION_LTR
+            setTypeface(null, Typeface.BOLD)
+        }
+        label("App name: ${app.label}", 14f)
+        detail(url)
+    }
+
+    fun detail(url: String) {
+        label(url).apply {
+            textDirection = View.TEXT_DIRECTION_LTR
+            setBackgroundColor(Color.rgb(237, 245, 245))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+    }
+
+    fun actions(cancel: String, confirm: String, choice: () -> T?): Button {
+        val row = LinearLayout(context).apply {
+            gravity = Gravity.END
+            setPadding(0, dp(12), 0, 0)
+        }
+        panel.addView(row)
+        fun button(title: String, primary: Boolean, click: () -> Unit) = Button(context).apply {
+            text = title
+            isAllCaps = false
+            minHeight = dp(48)
+            setTextColor(if (primary) Color.WHITE else ink)
+            backgroundTintList = ColorStateList(
+                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+                intArrayOf(Color.DKGRAY, if (primary) accent else Color.rgb(237, 245, 245)),
+            )
+            filterTouchesWhenObscured = true
+            setOnClickListener { if (isShowing) click() }
+            row.addView(this)
+        }
+        button(cancel, false) { reply(null) }
+        return button(confirm, true) { choice()?.let(reply) }
+    }
+}
