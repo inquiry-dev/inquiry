@@ -770,7 +770,7 @@ class TaskHandle internal constructor(
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
-    private class WaitingAnswer(val owner: Job, val deadline: TimeMark?) {
+    private class WaitingAnswer(val owner: Job, val deadline: TimeMark?, val onTarget: Boolean) {
         val reply = CompletableDeferred<UserAnswer>()
     }
 
@@ -872,11 +872,13 @@ class TaskHandle internal constructor(
     }
 
     /** Accept one nonblank reply to the current live question. */
-    suspend fun answer(questionId: String, text: String): AnswerResult = mutate {
+    suspend fun answer(questionId: String, text: String): AnswerResult = answer(questionId, text, onTarget = false)
+
+    private suspend fun answer(questionId: String, text: String, onTarget: Boolean): AnswerResult = mutate {
         val question = current.pendingQuestion
         val wait = waitingAnswer
         // Cancellation closes the wait even while the model is still unwinding.
-        if (wait == null || question == null || question.id != questionId ||
+        if (wait == null || question == null || question.id != questionId || wait.onTarget != onTarget ||
             !execution.isActive || !wait.owner.isActive || wait.deadline?.hasPassedNow() == true
         ) {
             return@mutate AnswerResult.NoLongerPending
@@ -891,11 +893,48 @@ class TaskHandle internal constructor(
     }
 
     internal suspend fun askUser(prompt: String, call: ToolCall? = null): UserAnswer {
+        val (_, wait) = beginQuestion(prompt, call?.id ?: UUID.randomUUID().toString(), call, onTarget = false)
+        val deadline = wait.deadline ?: return wait.reply.await()
+        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutations.withLock {
+            // An answer may have won before the deadline and still been saving when the timer fired.
+            if (wait.reply.isCompleted) wait.reply.await() else throw QuestionExpired()
+        }
+    }
+
+    @JvmSynthetic
+    internal suspend fun askOnTarget(
+        prompt: String,
+        toolCallId: String,
+        present: suspend (UserQuestion) -> String?,
+    ): UserAnswer? {
+        val (question, wait) = beginQuestion(prompt, toolCallId, null, onTarget = true)
+        val deadline = wait.deadline
+        val reply = if (deadline == null) present(question)
+            else withTimeoutOrNull(-deadline.elapsedNow()) { present(question) }
+        if (reply != null && answer(question.id, reply, onTarget = true) == AnswerResult.Applied) {
+            return wait.reply.await()
+        }
+        mutate {
+            if (waitingAnswer === wait) {
+                val next = current.copy(pendingQuestion = null)
+                persist(next, next.snapshot())
+                trace.answered()
+                waitingAnswer = null
+            }
+        }
+        return null
+    }
+
+    private suspend fun beginQuestion(
+        prompt: String,
+        toolCallId: String,
+        call: ToolCall?,
+        onTarget: Boolean,
+    ): Pair<UserQuestion, WaitingAnswer> {
         require(prompt.isNotBlank()) { "The question must not be blank" }
-        val toolCallId = call?.id ?: UUID.randomUUID().toString()
         // The total timeout can cancel this scope before the queue's execution has unwound.
         val owner = currentCoroutineContext().job
-        val wait = mutate {
+        return mutate {
             execution.ensureActive()
             check(current.result == null && waitingAnswer == null)
             val timeout = initial.request.questionTimeoutMillis
@@ -905,7 +944,7 @@ class TaskHandle internal constructor(
                 UUID.randomUUID().toString(), prompt, toolCallId, expiresAt,
             )
             val deadline = if (timeout == Long.MAX_VALUE) null else TimeSource.Monotonic.markNow() + timeout.milliseconds
-            val pending = WaitingAnswer(owner, deadline)
+            val pending = WaitingAnswer(owner, deadline, onTarget)
             val event = TaskEvent.QuestionAsked(question, current.step)
             val next = updateStep(current.step) {
                 val calls = if (toolCallId in toolCallIds) toolCallIds else toolCallIds + toolCallId
@@ -918,12 +957,8 @@ class TaskHandle internal constructor(
             } else {
                 persist(waiting, TaskEvent.Tool.Call(current.step, call), event)
             }
-            pending.also { waitingAnswer = it }
-        }
-        val deadline = wait.deadline ?: return wait.reply.await()
-        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutations.withLock {
-            // An answer may have won before the deadline and still been saving when the timer fired.
-            if (wait.reply.isCompleted) wait.reply.await() else throw QuestionExpired()
+            waitingAnswer = pending
+            question to pending
         }
     }
 
@@ -1054,6 +1089,8 @@ class TaskHandle internal constructor(
                     HostUiKind.DataTransferApproval -> WaitReason.Approval
                     HostUiKind.FileSelection -> WaitReason.FileSelection
                     HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
+                    HostUiKind.UiOperationConsent -> WaitReason.Approval
+                    HostUiKind.UiOperationPaused -> WaitReason.HostUi
                 },
                 change.toolCallId,
             )

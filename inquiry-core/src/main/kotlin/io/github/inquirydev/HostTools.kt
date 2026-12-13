@@ -73,10 +73,13 @@ class HostTools internal constructor(
         description: String,
         available: () -> Boolean,
         imageTargetPackage: String?,
+        explanation: Boolean,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, """{"type":"object","additionalProperties":false}""",
-        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler,
-        available = available, targetReader = true, imageTargetPackage = imageTargetPackage)
+    ) = add(name, description, if (explanation)
+        """{"type":"object","additionalProperties":false,"properties":{"explanation":{"type":"string","description":"Optional explanation shown to the user as model text."}}}"""
+        else """{"type":"object","additionalProperties":false}""",
+        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler, available = available, targetReader = true,
+        imageTargetPackage = imageTargetPackage)
 
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized

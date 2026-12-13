@@ -388,10 +388,10 @@ class DocumentPickerTest {
         try {
             // Make relay activation a separate main-loop turn so this also covers delayed dispatch.
             Handler(Looper.getMainLooper()).post { relay.setup() }
-            await { hostShadow.peekNextStartedActivity() != null }
-            val picker = checkNotNull(hostShadow.nextStartedActivity)
             val relayShadow = shadowOf(relay.get())
-            assertEquals(picker, relayShadow.nextStartedActivityForResult?.intent)
+            await { (relayShadow.peekNextStartedActivityForResult()?.requestCode ?: -1) >= 0 }
+            val picker = checkNotNull(relayShadow.nextStartedActivityForResult).intent
+            assertEquals(picker, hostShadow.nextStartedActivity)
             assertNull(hostShadow.nextStartedActivity)
             assertNull(relayShadow.nextStartedActivityForResult)
             assertEquals(action, picker.action)

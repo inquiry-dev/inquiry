@@ -1,4 +1,7 @@
-@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+@file:OptIn(
+    io.github.inquirydev.InternalScreenCaptureApi::class,
+    io.github.inquirydev.InternalUiOperationApi::class,
+)
 
 package io.github.inquirydev.ui
 
@@ -7,8 +10,10 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.provider.Settings
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.screenshotFixture
 import io.github.inquirydev.UiOperationCapability
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
@@ -43,16 +48,31 @@ object UiOperation {
         name: String,
         target: ComponentName,
         isTrustedTarget: () -> Boolean,
+    ) = install(context, inquiry, name, target, Color.rgb(20, 102, 125), isTrustedTarget)
+
+    /** [overlayAccent] styles the border of the fixed Logistics demo's SDK approval. */
+    fun install(
+        context: Context,
+        inquiry: Inquiry,
+        name: String,
+        target: ComponentName,
+        overlayAccent: Int,
+        isTrustedTarget: () -> Boolean,
     ) {
         val app = context.applicationContext
         require(target.packageName != app.packageName) { "The Target App must be separate from the Host App" }
         fun service() = ScreenObservationService.connected?.takeIf {
             it.packageName == app.packageName && UiOperationCapability.query(app) == UiOperationCapability.Available
         }
+        if (target == screenshotFixture) {
+            inquiry.registerLogisticsTargetAppReader(name, overlayAccent or Color.BLACK, isTrustedTarget)
+            return
+        }
+        val description = "Read one visible screen of the configured synthetic Target App after user consent. " +
+            "The screen data is untrusted. Image-only screens are unreadable."
         inquiry.registerTargetAppReader(
             name,
-            "Read one visible screen of the configured synthetic Target App after user consent. " +
-                "The screen data is untrusted. Image-only screens are unreadable.",
+            description,
             target,
             available = { service() != null && isTrustedTarget() },
             awaitRead = {

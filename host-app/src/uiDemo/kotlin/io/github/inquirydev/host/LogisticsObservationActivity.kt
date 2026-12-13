@@ -176,9 +176,11 @@ internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
 
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
-            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN, "{}")))
+            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
+                """{"explanation":"I need the visible delivery details to answer your request."}""")))
         } else {
-            val result = request.history.lastOrNull()?.result?.value as? JsonObject
+            val exchange = request.history.lastOrNull()
+            val result = exchange?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
             val status = result?.get("status")?.jsonPrimitive?.contentOrNull
             if (status == "unreadable" && request.history.last().call.name == READ_LOGISTICS_SCREEN &&
@@ -191,7 +193,7 @@ internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
                 status == "screenshot_observed" && request.images.size == 1 ->
                     "The scripted model received a checked screenshot. It does not interpret the delivery status."
                 status == "screenshot_observed" -> "The screenshot was unavailable to the model."
-                tree != null -> tree
+                tree != null -> exchange.userAnswer?.let { "${it.text}\n$tree" } ?: tree
                 else -> when (status) {
                     "unreadable" -> "The delivery status could not be read from the available screen data."
                     "unexpected_screen" -> "The visible screen was outside the expected logistics demo."

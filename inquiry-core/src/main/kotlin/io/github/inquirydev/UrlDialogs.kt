@@ -84,13 +84,32 @@ internal fun confirmTargetAppRead(
     host: String,
     target: UrlCandidate,
     screenshot: Boolean,
+    overlay: Boolean,
     reply: (Unit?) -> Unit,
 ): Dialog = UrlDialog(activity, host, if (screenshot) "Capture visible screen" else "Read visible screen", reply).apply {
     label(if (screenshot) "Capture one visible synthetic screen?" else "Read one visible synthetic screen?")
     recipient(target)
     if (screenshot) label("The image is checked on this device before it can be sent to the model.")
     label("After confirming, switch to the target app yourself within 30 seconds.")
-    actions("Cancel", if (screenshot) "Capture once" else "Read once") { Unit }
+    if (overlay) label("In Logistics, answer the Inquiry SDK question and review any Grant. Approve one read before Inquiry looks at screen content.")
+    actions("Cancel", when {
+        screenshot -> "Capture once"
+        overlay -> "Prepare read"
+        else -> "Read once"
+    }) { Unit }
+}
+
+internal fun resumePausedRead(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    reason: UiOperationPause,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Screen reading paused", reply).apply {
+    label(reason.explanation)
+    recipient(target)
+    label("Handle the current screen yourself. Continue here when you can return to Logistics for a fresh approval.")
+    actions("Cancel", "Continue") { Unit }
 }
 
 internal fun resumeSensitiveScreen(
