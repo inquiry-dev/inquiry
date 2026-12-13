@@ -3,6 +3,8 @@ package io.github.inquirydev.host
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.Service
+import android.app.AlertDialog
+import android.content.Intent
 import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
@@ -36,13 +38,22 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class BackgroundReviewTest {
     @Test
     @Config(sdk = [34])
-    fun aTimedOutNetworkReviewLeavesAReturnNoticeUntilTheUserResumesTheSameTask() {
+    fun aTimedOutNetworkReviewLeavesAReturnNoticeUntilTheUserResumesTheSameTask() =
+        assertTimedOutReviewResumes(fromInspector = false)
+
+    @Test
+    @Config(sdk = [34])
+    fun theInspectorResumesTheSameTimedOutReviewThroughItsService() =
+        assertTimedOutReviewResumes(fromInspector = true)
+
+    private fun assertTimedOutReviewResumes(fromInspector: Boolean) {
         val screen = Robolectric.buildActivity(MainActivity::class.java).setup()
         val app = screen.get().application as HostApplication
         val shadow = shadowOf(app)
@@ -81,7 +92,25 @@ class BackgroundReviewTest {
             await { resume.isShown }
             assertNull(shadow.nextStartedService)
             assertNull(runBlocking { app.inquiry.record(id)?.result })
-            resume.performClick()
+            if (fromInspector) {
+                val inspect = Intent(app, TaskInspectorActivity::class.java).putExtra(INSPECTOR_TASK_ID, id)
+                Robolectric.buildActivity(TaskInspectorActivity::class.java, inspect).setup().use { controller ->
+                    fun button(text: String) = controller.get().window.decorView.descendants().filterIsInstance<Button>()
+                        .firstOrNull { it.text == text }
+                    await { button("Inspect Task") != null }
+                    checkNotNull(button("Inspect Task")).performClick()
+                    await { button("Resume Task") != null }
+                    controller.recreate()
+                    await { button("Resume Task") != null }
+                    assertNull(shadow.nextStartedService)
+                    checkNotNull(button("Resume Task")).performClick()
+                    val confirmation = ShadowDialog.getLatestDialog() as AlertDialog
+                    confirmation.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                    await { app.review.value == Review.Starting }
+                }
+            } else {
+                resume.performClick()
+            }
             val explicit = shadow.nextStartedService
             assertEquals(id, explicit?.getStringExtra(REVIEW_TASK_ID))
             val resumed = Robolectric.buildService(ReviewService::class.java, explicit).create()

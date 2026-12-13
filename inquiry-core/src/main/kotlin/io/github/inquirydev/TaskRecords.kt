@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
@@ -124,6 +125,7 @@ internal class TaskRecords(private val directory: File?) {
     private companion object {
         val appendLock = Mutex()
         const val DELETED_SUCCESSOR = "{\"deletedSuccessor\":true}"
+        val checkpointVersion = JsonPrimitive(1)
         // Windows cannot always replace an open record. Serialize only the read and rename,
         // across all Inquiry instances, leaving encoding and temporary writes outside.
         val fileAccess = Any()
@@ -144,8 +146,22 @@ internal class TaskRecords(private val directory: File?) {
                 val data = json.decodeFromString<JsonObject>(contents)
                 val record = json.decodeFromJsonElement(TaskRecord.serializer(), data)
                 if (record.id != id) return@withContext null
-                val checkpoint = data["checkpoint"]?.let { json.decodeFromJsonElement(TaskCheckpoint.serializer(), it) }
-                SavedTask(record, checkpoint)
+                val version = data["checkpointVersion"]
+                val payload = data["checkpoint"]
+                val checkpoint = if (record.result == null && payload != null &&
+                    (version == null || version == checkpointVersion)
+                ) {
+                    try {
+                        json.decodeFromJsonElement(TaskCheckpoint.serializer(), payload).takeIf { it.matches(record) }
+                    } catch (_: SerializationException) {
+                        null
+                    }
+                } else null
+                SavedTask(
+                    record, checkpoint,
+                    checkpointUnreadable = checkpoint == null && (version != null || payload != null),
+                    implicitLegacyAppScope = version == null && record.request.allowedApps == null,
+                )
             } catch (_: IOException) {
                 null
             } catch (_: SerializationException) {
@@ -205,7 +221,10 @@ internal class TaskRecords(private val directory: File?) {
         withContext(Dispatchers.IO) {
             val data = json.encodeToJsonElement(TaskRecord.serializer(), record) as JsonObject
             val saved = if (checkpoint == null) data else JsonObject(
-                data + ("checkpoint" to json.encodeToJsonElement(TaskCheckpoint.serializer(), checkpoint)),
+                data + mapOf(
+                    "checkpointVersion" to checkpointVersion,
+                    "checkpoint" to json.encodeToJsonElement(TaskCheckpoint.serializer(), checkpoint),
+                ),
             )
             replace(record.id, saved.toString())
         }

@@ -39,12 +39,18 @@ class MainActivity : Activity() {
     private var browseSavedTasks: (() -> Unit)? = null
     private var taskObservation: Job? = null
     private var openReview: ((Intent) -> Unit)? = null
+    private var inspectInHost: ((String) -> Unit)? = null
+    private var refreshSavedApproval: (() -> Unit)? = null
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == OPEN_SAVED_TASKS) browseSavedTasks?.invoke()
-        else openReview?.invoke(intent)
+        val inspected = intent.getStringExtra(INSPECTOR_TASK_ID)
+        when {
+            intent.action == OPEN_SAVED_TASKS -> browseSavedTasks?.invoke()
+            inspected != null -> inspectInHost?.invoke(inspected)
+            else -> openReview?.invoke(intent)
+        }
     }
 
     override fun onResume() {
@@ -52,6 +58,7 @@ class MainActivity : Activity() {
         resumed = true
         (application as HostApplication).inquiry.tools.hostUi.attach(this)
         refreshQuestion?.invoke()
+        refreshSavedApproval?.invoke()
     }
 
     override fun onPause() {
@@ -243,6 +250,16 @@ class MainActivity : Activity() {
             visibility = View.GONE
             form.addView(this)
         }
+        val inspector = Button(this).apply {
+            text = "Task Inspector"
+            isAllCaps = false
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, TaskInspectorActivity::class.java).apply {
+                    putExtra(INSPECTOR_TASK_ID, taskId)
+                })
+            }
+            form.addView(this)
+        }
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
@@ -272,7 +289,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        refreshApproval()
+        refreshSavedApproval = ::refreshApproval
 
         fun enableSubmission(enabled: Boolean) {
             submit.isEnabled = enabled
@@ -448,7 +465,10 @@ class MainActivity : Activity() {
             is Review.Paused -> reviewState.id
             else -> null
         }
-        (active ?: savedInstanceState?.getString("taskId") ?: host.lastPdfTaskId)?.let(::showTask)
+        inspectInHost = ::showTask
+        val inspected = intent.getStringExtra(INSPECTOR_TASK_ID)
+        val restored = savedInstanceState?.getString("taskId")
+        (if (inspected != null) restored ?: inspected else active ?: restored ?: host.lastPdfTaskId)?.let(::showTask)
         fun selectSavedTask() {
             screen.launch {
                 val saved = inquiry.awaitingResume()
@@ -518,6 +538,9 @@ class MainActivity : Activity() {
                 val busy = reviewState == Review.Starting || reviewState is Review.Running
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
+                val showInspector = !busy || reviewState is Review.Running &&
+                    (reviewState.controlledNetwork || reviewState.pdf)
+                inspector.visibility = if (showInspector) View.VISIBLE else View.GONE
                 if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
                 cancel.visibility = if (reviewState is Review.Running || reviewState is Review.Paused) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
@@ -532,12 +555,12 @@ class MainActivity : Activity() {
                     is Review.Running -> {
                         reviewTitle.text = if (reviewState.pdf) CREATE_WEEKLY_PDF else "Meeting summary"
                         cancel.text = if (reviewState.pdf) "Cancel PDF" else "Cancel review"
-                        showTask(reviewState.id)
+                        if (intent.getStringExtra(INSPECTOR_TASK_ID) == null) showTask(reviewState.id)
                         cancel.setOnClickListener { screen.launch { inquiry.cancel(reviewState.id) } }
                     }
                     is Review.Paused -> {
                         cancel.text = "Cancel review"
-                        showTask(reviewState.id)
+                        if (intent.getStringExtra(INSPECTOR_TASK_ID) == null) showTask(reviewState.id)
                         cancel.setOnClickListener {
                             screen.launch {
                                 if (inquiry.cancel(reviewState.id)) {
@@ -573,6 +596,7 @@ class MainActivity : Activity() {
                 progress.text = "Turn on Note reviews in Inquiry’s notification settings and try again."
                 return
             }
+            intent.removeExtra(INSPECTOR_TASK_ID)
             host.review.value = Review.Starting
             try {
                 if (startForegroundService(serviceIntent) == null) {

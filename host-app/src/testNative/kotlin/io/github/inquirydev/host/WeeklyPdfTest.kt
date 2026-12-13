@@ -19,6 +19,9 @@ import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.nativebridge.NativeHostTools
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -69,17 +72,17 @@ class WeeklyPdfTest {
                 service.get().onStartCommand(intent, 0, 2)
                 assertEquals(1, notifications.activeNotifications.size)
                 await { app.lastPdfTaskId != null }
-                val task = runBlocking { checkNotNull(app.inquiry.get(checkNotNull(app.lastPdfTaskId))) }
-                val result = runBlocking { task.awaitResult() } as TaskResult.Completed
-                val parent = runBlocking { app.inquiry.record(checkNotNull(task.previousTaskId))!! }
+                val task = sdk { checkNotNull(app.inquiry.get(checkNotNull(app.lastPdfTaskId))) }
+                val result = sdk { task.awaitResult() } as TaskResult.Completed
+                val parent = sdk { app.inquiry.record(checkNotNull(task.previousTaskId))!! }
                 assertEquals(parent.conversationId, task.conversationId)
                 assertEquals("Weekly meeting PDF created.", result.text)
                 val id = result.fileIds.single()
-                val opened = runBlocking { app.inquiry.conversations.files(task.conversationId).openRead(id) }
+                val opened = sdk { app.inquiry.conversations.files(task.conversationId).openRead(id) }
                 val bytes = (opened as FileReadResult.Opened).stream.use { it.readBytes() }
                 assertTrue(bytes.decodeToString().startsWith("%PDF-1.4"))
                 System.getProperty("weeklyPdfOutput")?.let { File(it).writeBytes(bytes) }
-                val pdfExchange = runBlocking { app.inquiry.record(task.id) }!!.steps.flatMap { it.exchanges }.single()
+                val pdfExchange = sdk { app.inquiry.record(task.id) }!!.steps.flatMap { it.exchanges }.single()
                 assertEquals("weekly_pdf", pdfExchange.call.name)
                 assertEquals(
                     FileRef(id, "weekly-meetings.pdf", "application/pdf", bytes.size.toLong()),
@@ -93,14 +96,14 @@ class WeeklyPdfTest {
                 val probe = Inquiry(mapOf("probe" to { probeModel() }), app.noBackupFilesDir.resolve("tasks"))
                 assertTrue(PdfFileProbe().register(NativeHostTools(probe.tools)))
                 val request = TaskRequest("inspect_pdf\n{\"id\":\"$id\"}", "probe")
-                val foreign = runBlocking { probe.submit(request).awaitResult() } as TaskResult.Completed
+                val foreign = sdk { probe.submit(request).awaitResult() } as TaskResult.Completed
                 assertEquals("Descriptor ownership check failed", foreign.text)
-                val inspect = runBlocking {
+                val inspect = sdk {
                     probe.followUp(task.id, request)
                 } as FollowUpResult.Started
-                val inspection = runBlocking { inspect.task.awaitResult() } as TaskResult.Completed
+                val inspection = sdk { inspect.task.awaitResult() } as TaskResult.Completed
                 assertEquals(bytes.toHexString(), inspection.text)
-                assertEquals(FileReadResult.Unavailable, runBlocking { app.inquiry.conversations.files(task.conversationId).openRead(id) })
+                assertEquals(FileReadResult.Unavailable, sdk { app.inquiry.conversations.files(task.conversationId).openRead(id) })
             } finally {
                 service.destroy()
             }
@@ -186,6 +189,17 @@ class WeeklyPdfTest {
             emit(ModelOutput.Text(result.error ?: result.value.toString().removeSurrounding("\"")))
         }
         TokenUsage(0, 0)
+    }
+
+    private fun <T> sdk(block: suspend () -> T): T {
+        // A service or Activity may need the main looper to complete its SDK read.
+        val pending = CoroutineScope(Dispatchers.Default).async { block() }
+        try {
+            await { pending.isCompleted }
+            return runBlocking { pending.await() }
+        } finally {
+            pending.cancel()
+        }
     }
 
     private fun await(condition: () -> Boolean) {

@@ -754,13 +754,13 @@ class TaskHandle internal constructor(
         private set
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
-        initial.steps, initial.result,
+        if (initial.result == null) initial.steps else initial.steps.clearHostUi(), initial.result,
         isInterrupted = records == null && initial.result == null,
-        pendingQuestion = initial.pendingQuestion,
-        isQueued = records != null || initial.isQueued,
-        pendingApproval = initial.pendingApproval,
-        pendingNetworkWait = initial.pendingNetworkWait,
-        pauseReason = initial.pauseReason.takeIf { records == null },
+        pendingQuestion = initial.pendingQuestion.takeIf { initial.result == null },
+        isQueued = initial.result == null && (records != null || initial.isQueued),
+        pendingApproval = initial.pendingApproval.takeIf { initial.result == null },
+        pendingNetworkWait = initial.pendingNetworkWait.takeIf { initial.result == null },
+        pauseReason = initial.pauseReason.takeIf { records == null && initial.result == null },
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
