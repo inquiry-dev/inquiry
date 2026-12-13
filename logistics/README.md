@@ -49,7 +49,7 @@ Return to the home screen and tap **Reset demo**. The next visit to **Browse ord
 Build `:host-app:assembleAutomationDebug` from the repository root and install that APK alongside the Logistics debug APK on Android 11 or higher. Build both with the same signing key. The reader accepts only the matching synthetic fixture.
 
 1. Open **Inquiry Logistics Reader** from the launcher. Tap **Open accessibility settings** and manually enable **Inquiry Screen Reader**. Return to the reader, which checks the service state again.
-2. Open Inquiry Logistics and leave it on the screen to inspect. Return to the reader, tap **Read logistics screen**, and review the Target App Grant and the **Read visible screen** prompt.
+2. Open Inquiry Logistics and leave it on the screen to inspect. Return to the reader, tap **Read logistics screen**, and review the Target App Grant and the **Read visible screen** prompt. The Grant covers supported actions for this app installation. Each read requires a separate confirmation.
 3. After tapping **Read once**, switch to Inquiry Logistics yourself within 30 seconds. Return to the reader to see the result. Start another read explicitly after scrolling or moving to a different screen.
 
 The result shows the labels, roles and states exposed by the current visible accessibility tree. If the Task reaches a sensitive screen, it pauses observation and waits for the User to complete the step. Return to the reader, tap **Continue**, and confirm a fresh read when ready. The image fixture reports that the screen is unreadable. An unexpected foreground window stops the observation. Use **Forget logistics grant** to revoke access in the demo.

@@ -224,6 +224,20 @@ class NativePickerTest {
     }
 
     @Test
+    fun nativePickerCannotRunWhenTheTaskAllowsOnlyOtherIntegrations() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            inquiry.tools.hostUi.attach(host.get())
+            val task = submit(request().copy(integrations = setOf("track_order")))
+            await { task.state.value.pendingHostUi != null || task.state.value.result != null }
+            assertNull(task.state.value.pendingHostUi)
+            val result = completed(task)
+            assertEquals("\"failed\"", result.text)
+            assertTrue(result.fileIds.isEmpty())
+            assertNull(shadowOf(host.get()).nextStartedActivity)
+        }
+    }
+
+    @Test
     fun sdkRefusesOutOfScopePickerAndRevokedGrantWithoutIssuingAnId() {
         val blocked = submit(request().copy(allowedApps = emptySet()))
         assertEquals("\"failed\"", completed(blocked).text)

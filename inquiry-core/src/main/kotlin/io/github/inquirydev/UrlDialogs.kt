@@ -56,10 +56,13 @@ internal fun grantTargetApp(
     target: UrlCandidate,
     reply: (ApprovalScope?) -> Unit,
 ): Dialog = UrlDialog(activity, host, "Target App Grant", reply).apply {
-    label(if (details == null) "Allow $host to read a visible synthetic screen in this app?"
-        else "Allow $host to act on this app?")
+    label("Allow $host to act on this app?")
     recipient(target)
-    if (details != null) detail(details)
+    if (details == null) {
+        label("This Grant covers supported actions for this app installation. Each screen read still requires your confirmation.")
+    } else {
+        detail(details)
+    }
     val choices = RadioGroup(context)
     panel.addView(choices)
     val scopes = listOf(ApprovalScope.Task to "This task", ApprovalScope.Always to "Always allow")

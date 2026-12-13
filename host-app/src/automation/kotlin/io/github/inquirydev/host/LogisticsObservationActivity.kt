@@ -113,6 +113,7 @@ class LogisticsObservationActivity : Activity() {
     private fun readScreen() {
         if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
         val request = TaskRequest("Read the current synthetic logistics screen.", "logistics",
+            integrations = setOf(READ_LOGISTICS_SCREEN),
             allowedApps = setOf(LOGISTICS_FIXTURE),
             targetApps = mapOf(READ_LOGISTICS_SCREEN to LOGISTICS_FIXTURE))
         val handle = inquiry.submit(request)

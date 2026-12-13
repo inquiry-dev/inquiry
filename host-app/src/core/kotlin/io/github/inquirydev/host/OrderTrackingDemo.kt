@@ -1,5 +1,7 @@
 package io.github.inquirydev.host
 
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import io.github.inquirydev.ActivityRequest
 import io.github.inquirydev.ActivityResultSemantics
@@ -8,6 +10,7 @@ import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolFailure
 import io.github.inquirydev.ToolModelClient
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -25,7 +28,7 @@ internal object OrderTrackingDemo {
 
     private val orderNumber = Regex("[A-Z][0-9]{2}")
 
-    fun install(inquiry: Inquiry) {
+    fun install(host: Context, inquiry: Inquiry) {
         inquiry.appIntegration<TrackOrder>(
             name = trackOrder,
             description = "Open the requested order in Inquiry Logistics.",
@@ -33,6 +36,9 @@ internal object OrderTrackingDemo {
             result = ActivityResultSemantics.Unconfirmed,
         ) { order ->
             require(orderNumber.matches(order.orderId))
+            if (host.packageManager.checkSignatures(host.packageName, target) != PackageManager.SIGNATURE_MATCH) {
+                throw ToolFailure("Matching synthetic logistics app is unavailable")
+            }
             val uri = Uri.Builder().scheme("inquiry-logistics").authority("orders")
                 .appendPath(order.orderId).build()
             ActivityRequest(ActivityRequest.Action.View, uri)

@@ -57,8 +57,6 @@ internal class DocumentTools(private val context: Context, private val authoriza
     }
 
     suspend fun pickFile(mimeType: String, files: ConversationFiles): FileRef? {
-        val task = checkNotNull(coroutineContext[HostUiCall]).task
-        if (Action.Pick.tool in task.initial.request.disabledHostTools) throw ToolRejection()
         val result = select(Action.Pick, mimeType, null, null, files)
         return when (result.status) {
             UrlStatus.Completed -> checkNotNull(result.file)
@@ -73,6 +71,7 @@ internal class DocumentTools(private val context: Context, private val authoriza
         val action = Action.entries.firstOrNull { it.tool == name } ?: return null
         val task = checkNotNull(coroutineContext[HostUiCall]).task
         val request = task.initial.request
+        if (!request.permitsIntegration(action.tool)) return UrlStatus.Unavailable to null
         if (outsideTargetScope(request, action.tool) || mimeType == null || !allowedMime(action, mimeType)) {
             return UrlStatus.Rejected to null
         }
@@ -90,7 +89,8 @@ internal class DocumentTools(private val context: Context, private val authoriza
         val call = checkNotNull(coroutineContext[HostUiCall])
         val task = call.task
         val request = task.initial.request
-        if (outsideTargetScope(request, action.tool) || !allowedMime(action, mimeType) ||
+        if (!request.permitsIntegration(action.tool) || outsideTargetScope(request, action.tool) ||
+            !allowedMime(action, mimeType) ||
             (action == Action.Create && (name == null || !isDocumentName(name)))
         ) return Result(UrlStatus.Rejected)
         if (action.tool in task.rejectedDocumentGrants) return Result(UrlStatus.Rejected)

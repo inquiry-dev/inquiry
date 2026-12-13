@@ -67,7 +67,7 @@ class HostApplication : Application() {
         } else {
             Inquiry(models, records, connectivity = reviewOnline)
         }
-        OrderTrackingDemo.install(inquiry)
+        OrderTrackingDemo.install(this, inquiry)
         notes.register(inquiry)
         recovery.register(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {

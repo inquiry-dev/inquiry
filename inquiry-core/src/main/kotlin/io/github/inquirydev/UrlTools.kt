@@ -160,7 +160,7 @@ internal class UrlTools(
     private suspend fun find(input: Find, tools: HostTools, documents: DocumentTools?): Result {
         val task = checkNotNull(coroutineContext[HostUiCall]).task
         val request = task.initial.request
-        if (input.action in request.disabledHostTools || !request.permitsIntegration(input.action)) {
+        if (!request.permitsIntegration(input.action)) {
             return Result(UrlStatus.Unavailable)
         }
         val integration = tools.appIntegration(input.action)
@@ -191,7 +191,7 @@ internal class UrlTools(
 
     private fun integrationScope(request: TaskRequest, integration: RegisteredAppIntegration): UrlStatus? {
         val name = integration.name
-        if (!request.permitsIntegration(name) || name in request.disabledHostTools) return UrlStatus.Unavailable
+        if (!request.permitsIntegration(name)) return UrlStatus.Unavailable
         if (outsideTargetScope(request, name)) return UrlStatus.Rejected
         val selected = request.targetApps[name]
         if (selected != null && selected !in integration.candidatePackages) return UrlStatus.Unavailable

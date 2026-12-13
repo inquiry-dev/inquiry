@@ -20,7 +20,8 @@ internal fun outsideTargetScope(request: TaskRequest, action: String): Boolean {
     return allowed.isEmpty() || (selected != null && selected !in allowed)
 }
 
-internal fun TaskRequest.permitsIntegration(action: String) = integrations?.contains(action) != false
+internal fun TaskRequest.permitsIntegration(action: String) =
+    action !in disabledHostTools && integrations?.contains(action) != false
 
 @Suppress("DEPRECATION")
 internal fun targetCandidates(

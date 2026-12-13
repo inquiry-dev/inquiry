@@ -30,7 +30,7 @@ internal class TargetAppReader(
         val task = call.task
         val request = task.initial.request
         val targetPackage = component.packageName
-        if (request.allowedApps?.contains(targetPackage) == false ||
+        if (!request.permitsIntegration(name) || request.allowedApps?.contains(targetPackage) == false ||
             request.targetApps[name]?.let { it != targetPackage } == true
         ) return status("out_of_scope")
         if (!available()) return status("unavailable")

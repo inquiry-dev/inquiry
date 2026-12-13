@@ -40,9 +40,11 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -418,8 +420,11 @@ class NativeTasksTest {
             ToolModelClient { request, emit ->
                 if (request.history.isEmpty()) {
                     val action = request.instruction
-                    val args = if (action == "share_text") """{"text":"Synthetic draft"}"""
-                    else """{"mimeType":"text/plain"}"""
+                    val args = when (action) {
+                        "share_text" -> """{"text":"Synthetic draft"}"""
+                        "pick_content" -> """{"mimeType":"text/plain"}"""
+                        else -> "{}"
+                    }
                     emit(ModelOutput.Call(ToolCall("handoff", action, args)))
                 } else {
                     emit(ModelOutput.Text("Continued"))
@@ -427,12 +432,23 @@ class NativeTasksTest {
                 TokenUsage(1, 1)
             }
         }))
+        inquiry.registerTargetAppReader("observe_fixture", "Read synthetic fixture", target,
+            available = { true }, awaitRead = {
+                {
+                    buildJsonObject {
+                        put("status", "waiting_for_user")
+                        put("reason", "verification_code")
+                        put("app", target.packageName)
+                    }
+                }
+            })
         Robolectric.buildActivity(Activity::class.java).setup().use { screen ->
             inquiry.tools.hostUi.attach(screen.get())
             Session(TaskConsumer(), NativeTasks(inquiry)).use { native ->
                 for ((action, kind) in listOf(
                     "share_text" to HostUiKind.DataTransferApproval,
                     "pick_content" to HostUiKind.FileSelection,
+                    "observe_fixture" to HostUiKind.SensitiveScreen,
                 )) {
                     val inputs = Json.encodeToString(TaskRequest(action, "fixture", allowedApps = setOf(target.packageName)))
                     val id = native.reply(Command.Submit, input = inputs).text("taskId")
@@ -440,7 +456,7 @@ class NativeTasksTest {
                     native.start(Command.Observe, id).use { observer ->
                         assertMessage(observer.next(), "snapshot", id)
                         clickSdkButton("Grant access")
-                        clickSdkButton("Switch apps")
+                        clickSdkButton(if (kind == HostUiKind.SensitiveScreen) "Read once" else "Switch apps")
                         awaitMain { task.state.value.pendingHostUi?.kind == kind }
                         val pending = checkNotNull(task.state.value.pendingHostUi)
                         val event = generateSequence { observer.until("hostUiRequested") }
