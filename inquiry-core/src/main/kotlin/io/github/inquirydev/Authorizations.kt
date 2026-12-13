@@ -29,18 +29,18 @@ class Authorizations internal constructor(directory: File?) {
     private val live = mutableMapOf<String, Authorization>()
     private var memory = emptyList<Authorization>()
 
-    suspend fun list(): List<Authorization> = lock.withLock { read() + live.values }
+    suspend fun list(): List<Authorization> = access { read() + live.values }
 
-    suspend fun revoke(id: String): Boolean = lock.withLock {
-        if (live.remove(id) != null) return@withLock true
+    suspend fun revoke(id: String): Boolean = access {
+        if (live.remove(id) != null) return@access true
         val saved = read()
-        if (saved.none { it.id == id }) return@withLock false
+        if (saved.none { it.id == id }) return@access false
         write(saved.filterNot { it.id == id })
         true
     }
 
     internal suspend fun allows(entry: HostTools.Entry, taskId: String): Boolean =
-        entry.approval.maximum != ApprovalScope.Once && lock.withLock {
+        entry.approval.maximum != ApprovalScope.Once && access {
             live.values.any { it.taskId == taskId && it.approvalKey == entry.approvalKey } ||
                 (entry.approval.maximum == ApprovalScope.Always && read().any { it.approvalKey == entry.approvalKey })
         }
@@ -56,10 +56,10 @@ class Authorizations internal constructor(directory: File?) {
         entry: HostTools.Entry,
     ) {
         if (scope == ApprovalScope.Once) return
-        lock.withLock {
+        access {
             if (scope == ApprovalScope.Task) {
                 live[request.id] = Authorization(request.id, request.toolName, taskId, entry.approvalKey)
-                return@withLock
+                return@access
             }
             val grant = Authorization(request.id, request.toolName, null, entry.approvalKey)
             val saved = read().filterNot { it.toolName == grant.toolName }
@@ -67,33 +67,33 @@ class Authorizations internal constructor(directory: File?) {
         }
     }
 
-    private suspend fun read(): List<Authorization> {
+    // Complete the critical section on IO even if the calling screen has paused.
+    private suspend fun <T> access(block: () -> T): T =
+        withContext(Dispatchers.IO) { lock.withLock { block() } }
+
+    private fun read(): List<Authorization> {
         val source = file ?: return memory
-        return withContext(Dispatchers.IO) {
-            try {
-                if (source.exists()) Json.decodeFromString<List<Authorization>>(source.readText()) else emptyList()
-            } catch (error: SerializationException) {
-                throw IOException("Unreadable saved approvals", error)
-            }
+        return try {
+            if (source.exists()) Json.decodeFromString<List<Authorization>>(source.readText()) else emptyList()
+        } catch (error: SerializationException) {
+            throw IOException("Unreadable saved approvals", error)
         }
     }
 
-    private suspend fun write(grants: List<Authorization>) {
+    private fun write(grants: List<Authorization>) {
         val target = file
         if (target == null) {
             memory = grants
             return
         }
-        withContext(Dispatchers.IO) {
-            val pending = target.resolveSibling("host-approvals.tmp")
-            try {
-                pending.writeText(Json.encodeToString(grants))
-                Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE)
-            } catch (error: IOException) {
-                throw TaskRecords.WriteFailure(error)
-            } finally {
-                pending.delete()
-            }
+        val pending = target.resolveSibling("host-approvals.tmp")
+        try {
+            pending.writeText(Json.encodeToString(grants))
+            Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE)
+        } catch (error: IOException) {
+            throw TaskRecords.WriteFailure(error)
+        } finally {
+            pending.delete()
         }
     }
 
