@@ -2,9 +2,13 @@ package io.github.inquirydev
 
 import java.security.MessageDigest
 import java.util.Base64
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.descriptors.StructureKind
@@ -21,7 +25,21 @@ class ToolFailure(val publicReason: String) : Exception(publicReason)
 /** A user refused the requested action. No private reason is sent to the model. */
 class ToolRejection : Exception("User refused")
 
-class HostTools {
+class HostTools internal constructor(private val conversations: Conversations?) {
+    constructor() : this(null)
+
+    /** File access for the currently executing handler in this registry. */
+    suspend fun files(): ConversationFiles {
+        val scope = currentCoroutineContext()[ToolFiles]
+        check(scope?.registry === this) { "File access requires an active Host Tool handler" }
+        return scope.files
+    }
+
+    private class ToolFiles(val registry: HostTools, val files: ConversationFiles) :
+        AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<ToolFiles>
+    }
+
     /** Register a screen observation. Only its latest successful value belongs in model context. */
     fun registerScreen(
         name: String,
@@ -223,15 +241,18 @@ class HostTools {
                 return ToolResult(error = "Rejected", rejected = true)
             }
         }
-        return execute(name, arguments, entry)
+        return execute(task, name, arguments, entry)
     }
 
-    private suspend fun execute(name: String, arguments: JsonObject, entry: Entry): ToolResult {
+    private suspend fun execute(task: TaskHandle, name: String, arguments: JsonObject, entry: Entry): ToolResult {
         if (synchronized(this) { entries[name] !== entry }) return ToolResult(error = "Tool not found")
         currentCoroutineContext().ensureActive()
         return try {
             withTimeoutOrNull(entry.timeoutMillis) {
-                ToolResult(entry.handler(arguments), screen = entry.screen)
+                val files = conversations?.toolFiles(task, currentCoroutineContext().job)
+                val value = if (files == null) entry.handler(arguments)
+                    else withContext(ToolFiles(this@HostTools, files)) { entry.handler(arguments) }
+                ToolResult(value, screen = entry.screen)
             } ?: ToolResult(error = "Tool timed out")
         } catch (cancelled: CancellationException) {
             throw cancelled
