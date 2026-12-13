@@ -711,11 +711,11 @@ class TaskHandle internal constructor(
     private var current = TaskState(
         initial.steps, initial.result,
         isInterrupted = records == null && initial.result == null,
-        pendingQuestion = initial.pendingQuestion,
+        pendingQuestion = initial.pendingQuestion.takeIf { initial.result == null },
         isQueued = records != null || initial.isQueued,
-        pendingApproval = initial.pendingApproval,
-        pendingNetworkWait = initial.pendingNetworkWait,
-        pauseReason = initial.pauseReason.takeIf { records == null },
+        pendingApproval = initial.pendingApproval.takeIf { initial.result == null },
+        pendingNetworkWait = initial.pendingNetworkWait.takeIf { initial.result == null },
+        pauseReason = initial.pauseReason.takeIf { records == null && initial.result == null },
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()

@@ -8,6 +8,20 @@ The Harness records that a Host Tool started before entering its handler. If the
 
 A network wait that expires preserves the Task's prior exchanges, files, token usage, and remaining run time. If the process stops while a resume request is queued, the next process still shows the saved network pause and waits for explicit resume.
 
+## Upgrade the SDK with saved Tasks
+
+Keep using the same app-private record directory when upgrading within a major version. Inquiry reads compatible old Tasks and Conversations automatically. Opening history or listing unfinished work never schedules execution. A Task with a supported checkpoint can be resumed explicitly. Inquiry writes the current checkpoint format on the next execution save.
+
+Older Tasks that saved progress without an execution checkpoint, and Tasks with incompatible or malformed checkpoints, remain readable through `record(id)`. An explicit resume records `RecoveryUnavailable` and returns a finished handle. If the saved model ID is absent, the result is `ModelClientMissing`. The recorded steps, Conversation links and last saved wait remain available through `record(id)`, with no live reply to submit. If an older record lacks a tool result, verify whether its effect occurred before starting new work.
+
+Register the intended models and tools before resuming. A pending Approval for a tool that still requires approval is requested again. Current tool registrations and remembered authorizations govern later calls. Read inherited File IDs with the same Conversation, and ask the user to reselect when `openRead` returns `NeedsReselection`. Keep the expired ID with its historical record and use the newly issued ID for new work.
+
+Retained Traces use the original Task ID during resume. A follow-up starts a new Task and Trace in the same Conversation. Missing diagnostics and diagnostic write failures leave Task recovery available.
+
+Before a cross-major upgrade, stop work and follow the target major's migration instructions. Keep an app-private copy of the original store until the migration is verified. If a direct migration is unavailable, use the old SDK to read history and export any retained Standard Traces for your own records. The export is diagnostic data and cannot resume a Task. Downgrades after writing with a newer SDK are unsupported.
+
+The [local upgrade probe](../tests/storage-upgrade/README.md) lists the exact SDK revisions verified. It restarts Windows JVM processes using release AARs and local files. Android package replacement, OS process death and document-provider permissions need separate device verification.
+
 ## Run the Android demonstration
 
 1. Install the core debug sample with `./gradlew :host-app:installCoreDebug`. Open Inquiry. On Android 13 and later, enable Inquiry notifications in system settings if you want to check the return notice.

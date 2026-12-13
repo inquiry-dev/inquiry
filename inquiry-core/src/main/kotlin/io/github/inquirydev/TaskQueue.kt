@@ -69,11 +69,29 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             .map { it.parked().record }
     }
 
-    suspend fun resume(id: String, entry: (SavedTask, Boolean, TaskHandle?) -> Entry): TaskHandle? = lock.withLock {
+    suspend fun resume(
+        id: String,
+        hasModel: (String) -> Boolean,
+        entry: (SavedTask, Boolean, TaskHandle?) -> Entry,
+    ): TaskHandle? = lock.withLock {
         if (id in cancelling) return@withLock null
         active(id)?.let { return@withLock it.task.takeIf { task -> task.state.value.result == null } }
         val saved = records.readSaved(id) ?: return@withLock null
         if (saved.record.result != null) return@withLock null
+        val failure = when {
+            !saved.canResume() -> TaskResult.Failed.Reason.RecoveryUnavailable
+            !hasModel(saved.record.request.modelClientId) -> TaskResult.Failed.Reason.ModelClientMissing
+            else -> null
+        }
+        if (failure != null) {
+            val terminal = saved.parked().record.copy(result = TaskResult.Failed(failure), queueOrder = null)
+            // Retain historical waits and call facts. There is no live response channel.
+            return@withLock withContext(NonCancellable) {
+                records.save(terminal)
+                records.authorizations.endTask(id)
+                TaskHandle(terminal)
+            }
+        }
         val recovered = saved.forResume()
         val order = if (running != null) {
             (records.unfinished().mapNotNull { it.queueOrder }.minOrNull() ?: 0L) - 1

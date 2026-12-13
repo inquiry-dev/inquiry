@@ -26,9 +26,39 @@ internal data class TaskCheckpoint(
 ) {
     fun targetFor(action: HandoffAction) = handoffTargets[action.toolName]
         ?: urlTarget.takeIf { action == HandoffAction.OpenUrl }
+
+    fun matches(record: TaskRecord): Boolean {
+        val step = record.steps.lastOrNull()
+        if (modelStep !in 0..(step?.stepId ?: 0)) return false
+        if (calls.isEmpty()) return !handlerStarted && record.pendingApproval == null && step?.pendingHostUi == null
+        if (step == null || step.stepId != modelStep || completed) return false
+        val first = calls.first()
+        if (handlerStarted && first.id !in step.toolCallIds) return false
+        if (step.pendingHostUi?.let { !handlerStarted || it.toolCallId != first.id } == true) return false
+        if (record.pendingApproval?.let { it.toolCallId != first.id || it.toolName != first.name } == true) return false
+        val finishedCalls = step.exchanges.map { it.call.id }.toSet()
+        return calls.none { it.id in finishedCalls } && calls.map { it.id }.distinct().size == calls.size
+    }
 }
 
-internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {
+internal data class SavedTask(
+    val record: TaskRecord,
+    val checkpoint: TaskCheckpoint?,
+    val checkpointUnreadable: Boolean = false,
+) {
+    fun canResume(): Boolean {
+        if (checkpointUnreadable) return false
+        if (checkpoint == null && record.networkCheckpoint == null) {
+            // Legacy writers could persist visible progress without the information
+            // needed to distinguish an unstarted call from an unreported effect.
+            return record.steps.isEmpty() && record.pendingApproval == null && record.pendingQuestion == null
+        }
+        if (checkpoint == null && (record.pauseReason != TaskPauseReason.NetworkTimeout ||
+            record.pendingApproval != null || record.pendingQuestion != null || record.pendingHostUi != null)
+        ) return false
+        return !hasUnidentifiedCall()
+    }
+
     /** Project a dead handler as unknown, without writing anything on passive reads. */
     fun parked(): SavedTask {
         val progress = checkpoint ?: return this
@@ -71,14 +101,5 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
             ),
             progress?.copy(renewApproval = progress.renewApproval || recordedCall),
         )
-    }
-
-    fun hasUnidentifiedCall(): Boolean = record.steps.any { step ->
-        val knownCalls = checkpoint?.takeIf { it.modelStep == step.stepId }?.calls.orEmpty()
-        step.toolCallIds.any { id ->
-            step.exchanges.none { it.call.id == id } &&
-                step.userQuestions.none { it.toolCallId == id } &&
-                knownCalls.none { it.id == id }
-        }
     }
 }
