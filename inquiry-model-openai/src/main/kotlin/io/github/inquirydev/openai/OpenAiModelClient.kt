@@ -2,6 +2,7 @@ package io.github.inquirydev.openai
 
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.NetworkModelClient
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolModelClient
 import java.io.IOException
@@ -38,12 +39,17 @@ class OpenAiModelClient(
     override val supportsImages: Boolean = false,
     private val streaming: Boolean = true,
     private val credential: suspend () -> String,
-) : ToolModelClient {
+) : ToolModelClient, NetworkModelClient {
     private val endpoint = requireNotNull(baseUrl.toHttpUrlOrNull()?.takeIf {
         it.encodedUsername.isEmpty() && it.encodedPassword.isEmpty() &&
             it.encodedQuery == null && it.encodedFragment == null
     }) { "Expected an HTTP(S) base URL without credentials, query, or fragment" }
         .newBuilder().addPathSegment("chat").addPathSegment("completions").build()
+
+    override val requiresNetwork: Boolean = endpoint.host.let { host ->
+        host != "::1" && host.trimEnd('.') != "localhost" &&
+            !(host.startsWith("127.") && host.all { it.isDigit() || it == '.' })
+    }
 
     init {
         require(model.isNotBlank()) { "Model name is required" }

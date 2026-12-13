@@ -3,7 +3,10 @@ package io.github.inquirydev
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -152,8 +155,9 @@ internal suspend fun runModelLoop(
     request: TaskRequest,
     tools: HostTools,
     task: TaskHandle,
+    online: StateFlow<Boolean>? = null,
 ): TaskResult {
-    val savedSteps = task.initial.steps
+    val savedSteps = task.state.value.steps
     val history = savedSteps.flatMap { it.exchanges }.toMutableList()
     val conversation = task.conversation()
     val limits = request.limits
@@ -218,15 +222,28 @@ internal suspend fun runModelLoop(
             step.userAnswers.firstOrNull { it.questionId == question.id }?.let { question.prompt to it }
         }
     }.orEmpty()
-    var retries = 0
+    var retries = task.checkpoint.partialRetries
+
+    suspend fun waitForNetwork(force: Boolean = false) {
+        if (online == null || (!force && online.value)) return
+        val wait = NetworkWait(limits.networkWaitTimeoutMillis)
+        task.publish(TaskEvent.NetworkWaiting(wait, task.state.value.step))
+        val restored = withTimeoutOrNull(wait.timeoutMillis) { online.first { it } }
+        if (restored == null) {
+            throw NetworkWaitExpired(NetworkCheckpoint(total, previousUsage, retries, task.fileIds()))
+        }
+        task.publish(TaskEvent.NetworkRestored(task.state.value.step))
+    }
+
     for (step in firstStep..limits.maxSteps) {
         currentCoroutineContext().ensureActive()
+        waitForNetwork()
         if (step == retryStep?.stepId) task.discardPartialText() else task.publish(TaskEvent.Step(step))
         task.trace.model(step, request.modelClientId, retries + 1)
         val offered = tools.snapshot(request.disabledHostTools)
         val calls = mutableListOf<ToolCall>()
-        val usage = try {
-            task.trace.modelDetail(TraceDetailKind.ModelInput, request.instruction)
+        task.trace.modelDetail(TraceDetailKind.ModelInput, request.instruction)
+        suspend fun generate(): TokenUsage =
             if (client is ToolModelClient) {
                 val definitions = offered.values.map { it.definition } + askUserTool
                 val input = ModelRequest(
@@ -251,14 +268,25 @@ internal suspend fun runModelLoop(
                     client.generate(request.instruction, emitText)
                 }
             }
+        val usage = try {
+            if (online == null || client is QuestionModelClient) generate() else online.whileOnline(::generate)
+        } catch (_: ConnectivityLost) {
+            currentCoroutineContext().ensureActive()
+            task.trace.networkInterrupted()
+            task.discardPartialText()
+            if (step == limits.maxSteps) return TaskResult.LimitReached
+            task.abandonModelResponse(step, retries)
+            waitForNetwork(force = true)
+            continue
         } catch (partial: PartialModelResponseException) {
             currentCoroutineContext().ensureActive()
             task.trace.partial(step < limits.maxSteps && retries < 3)
             task.discardPartialText()
             if (step == limits.maxSteps) return TaskResult.LimitReached
             if (retries == 3) throw partial
-            delay(100L shl retries)
             retries++
+            task.abandonModelResponse(step, retries)
+            delay(100L shl (retries - 1))
             continue
         }
         currentCoroutineContext().ensureActive()

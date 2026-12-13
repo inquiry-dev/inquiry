@@ -2,6 +2,7 @@ package io.github.inquirydev.anthropic
 
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.NetworkModelClient
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolModelClient
 import java.io.IOException
@@ -44,11 +45,15 @@ sealed class AnthropicCredential(internal val value: String) {
 class AnthropicModelClient(
     private val settings: AnthropicSettings,
     private val credential: suspend () -> AnthropicCredential,
-) : ToolModelClient {
+) : ToolModelClient, NetworkModelClient {
     override val contextWindowTokens: Int get() = settings.contextWindowTokens
     override val supportsImages: Boolean get() = settings.supportsImages
 
     private val endpoint = messagesEndpoint(settings.baseUrl)
+    override val requiresNetwork: Boolean = endpoint.host.let { host ->
+        host != "[::1]" && host != "[0:0:0:0:0:0:0:1]" && !host.trimEnd('.').equals("localhost", ignoreCase = true) &&
+            !(host.startsWith("127.") && host.all { it.isDigit() || it == '.' })
+    }
 
     init {
         require(settings.model.isNotBlank()) { "Model ID is required" }

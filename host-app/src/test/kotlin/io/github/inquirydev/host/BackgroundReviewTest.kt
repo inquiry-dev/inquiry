@@ -15,6 +15,7 @@ import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.WaitReason
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskLimits
+import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
@@ -24,6 +25,7 @@ import io.github.inquirydev.withHostUi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -38,6 +40,66 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class BackgroundReviewTest {
+    @Test
+    @Config(sdk = [34])
+    fun aTimedOutNetworkReviewLeavesAReturnNoticeUntilTheUserResumesTheSameTask() {
+        val screen = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val app = screen.get().application as HostApplication
+        val shadow = shadowOf(app)
+        shadow.grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val manager = app.getSystemService(NotificationManager::class.java)
+        screen.get().findViewById<Button>(R.id.offline_review).performClick()
+        val start = shadow.nextStartedService
+        assertEquals(OFFLINE_REVIEW_ACTION, start?.action)
+        val service = Robolectric.buildService(ReviewService::class.java, start).create()
+        service.get().onStartCommand(start, 0, 1)
+        val running = app.review.value as Review.Running
+        assertTrue(running.controlledNetwork)
+        fun notice(title: String) = manager.activeNotifications.map { it.notification }.singleOrNull {
+            it.extras.getString(Notification.EXTRA_TITLE) == title
+        }
+        val id = running.id
+        await { app.inquiry.record(id)?.pendingNetworkWait != null }
+        await { notice("Waiting for a connection") != null }
+        screen.pause().stop().destroy()
+        await { notice("Review paused while offline") != null }
+        assertEquals(TaskPauseReason.NetworkTimeout, runBlocking { app.inquiry.record(id)?.pauseReason })
+        assertTrue(shadowOf(service.get()).isStoppedBySelf)
+        service.destroy()
+        val paused = checkNotNull(notice("Review paused while offline"))
+        assertEquals(0, paused.flags and Notification.FLAG_ONGOING_EVENT)
+        assertTrue(paused.actions.isNullOrEmpty())
+        assertNull(paused.fullScreenIntent)
+        assertNull(shadow.nextStartedActivity)
+
+        app.reviewOnline.value = true
+        paused.contentIntent.send()
+        val open = shadow.nextStartedActivity
+        assertEquals(id, open.getStringExtra(REVIEW_TASK_ID))
+        Robolectric.buildActivity(MainActivity::class.java, open).setup().use { restored ->
+            val resume = restored.get().findViewById<Button>(R.id.resume_review)
+            await { resume.isShown }
+            assertNull(shadow.nextStartedService)
+            assertNull(runBlocking { app.inquiry.record(id)?.result })
+            resume.performClick()
+            val explicit = shadow.nextStartedService
+            assertEquals(id, explicit?.getStringExtra(REVIEW_TASK_ID))
+            val resumed = Robolectric.buildService(ReviewService::class.java, explicit).create()
+            resumed.get().onStartCommand(explicit, 0, 2)
+            try {
+                await { app.inquiry.record(id)?.result != null || app.review.value == Review.Blocked }
+                val record = runBlocking { checkNotNull(app.inquiry.record(id)) }
+                assertTrue("Expected the saved review to complete, got ${record.result}", record.result is TaskResult.Completed)
+                assertEquals("The simulated network review finished.", (record.result as TaskResult.Completed).text)
+                assertTrue(runBlocking { app.inquiry.unfinished().isEmpty() })
+                await { shadowOf(resumed.get()).isStoppedBySelf }
+                assertEquals(emptyList<Any>(), manager.activeNotifications.map { it.notification })
+            } finally {
+                resumed.destroy()
+            }
+        }
+    }
+
     @Test
     fun fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines() {
         val model = ToolModelClient { request, emit ->
@@ -241,11 +303,12 @@ class BackgroundReviewTest {
 
     private fun await(check: suspend () -> Boolean) {
         val deadline = System.nanoTime() + 12_000_000_000L
-        while (!runBlocking { check() } && System.nanoTime() < deadline) {
+        while (System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idle()
+            if (runBlocking { withTimeoutOrNull(500) { check() } } == true) return
             Thread.sleep(15)
         }
-        assertTrue("Timed out waiting for the review", runBlocking { check() })
+        error("Timed out waiting for the review")
     }
 
     @Test

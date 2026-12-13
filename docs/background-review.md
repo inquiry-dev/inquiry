@@ -16,6 +16,10 @@ Call `inquiry.tools.hostUi.attach(this)` from the eligible Activity's `onResume`
 
 Waiting for a screen pauses the Host Tool timer. The callback and the rest of the handler share the remaining time. The Task's total deadline continues throughout the wait, and cancellation closes the request. Neither event should bring an Activity forward.
 
+## Simulated network loss
+
+Scroll below the notes and tap **Try offline recovery**. The sample uses a controlled connection and a five-second wait. Tap **Restore simulated connection** during the wait to finish automatically. Leave the connection offline to park the Task. The service removes its ongoing notification and posts **Review paused while offline**. Tap that notice to return to Inquiry, then tap **Resume offline review** to start the foreground service and resume the same saved Task.
+
 ## Distribution checks
 
 The sample targets API 37. Its non-exported service uses `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, the `specialUse` type and `android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE`. API 34 and later receive the explicit service type at promotion. Reassess the actual user-visible work, expected duration, interruption impact, alternatives and subtype explanation before shipping. Use a more specific type where applicable. Check current [service type requirements and Play declarations](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use) for the distribution channel. This sample provides no guarantee of review approval.

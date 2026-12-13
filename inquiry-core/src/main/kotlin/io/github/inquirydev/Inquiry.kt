@@ -6,8 +6,15 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.TimeSource
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface FollowUpResult {
@@ -21,13 +28,24 @@ class Inquiry private constructor(
     modelClients: Map<String, () -> ModelClient>,
     recordDirectory: File?,
     resolver: ContentResolver?,
+    private val connectivity: Flow<Boolean>,
 ) {
     constructor(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
-        this(modelClients, recordDirectory, null)
+        this(modelClients, recordDirectory, null, flowOf(true))
+
+    /** Supply a connectivity signal whose first value is the current availability. */
+    constructor(
+        modelClients: Map<String, () -> ModelClient>,
+        recordDirectory: File? = null,
+        connectivity: Flow<Boolean>,
+    ) : this(modelClients, recordDirectory, null, connectivity)
 
     /** Enable Android content documents using the Host App's application resolver. */
     constructor(context: Context, modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
-        this(modelClients, recordDirectory, context.applicationContext.contentResolver)
+        this(
+            modelClients, recordDirectory, context.applicationContext.contentResolver,
+            androidConnectivity(context.applicationContext),
+        )
 
     val authorizations get() = queue.records.authorizations
     private val factories = modelClients.toMap()
@@ -94,23 +112,49 @@ class Inquiry private constructor(
 
     private fun entry(initial: TaskRecord) = entry(SavedTask(initial, TaskCheckpoint()), false)
 
-    private fun entry(saved: SavedTask, recovering: Boolean): TaskQueue.Entry {
+    private fun entry(saved: SavedTask, recovering: Boolean, existing: TaskHandle? = null): TaskQueue.Entry {
         val initial = saved.record
-        val task = TaskHandle(initial, queue.records, saved.checkpoint ?: TaskCheckpoint(), recovering)
+        val task = existing ?: TaskHandle(initial, queue.records, saved.checkpoint ?: TaskCheckpoint(), recovering)
         tasks[task.id] = task
-        return TaskQueue.Entry(queue, task, {
+        return TaskQueue.Entry(queue, task, initial, {
             if (saved.hasUnidentifiedCall()) TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
             else runTask(initial.request, task)
         }) { tasks.remove(task.id, task) }
     }
 
-    private suspend fun runTask(request: TaskRequest, task: TaskHandle): TaskResult {
+    private suspend fun runTask(
+        request: TaskRequest,
+        task: TaskHandle,
+    ): TaskResult {
         val factory = factories[request.modelClientId]
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
+        val started = TimeSource.Monotonic.markNow()
+        val timeout = task.checkpoint.remainingRunMillis ?: request.limits.totalTimeoutMillis
         return try {
-            suspend fun run() = runModelLoop(factory(), request, tools, task)
-            val timeout = request.limits.totalTimeoutMillis
+            suspend fun run(): TaskResult {
+                val client = factory()
+                if (client !is NetworkModelClient || !client.requiresNetwork) {
+                    return runModelLoop(client, request, tools, task)
+                }
+                if (connectivity is StateFlow<Boolean>) {
+                    return runModelLoop(client, request, tools, task, connectivity)
+                }
+                return coroutineScope {
+                    val online = connectivity.stateIn(this)
+                    try {
+                        runModelLoop(client, request, tools, task, online)
+                    } finally {
+                        // The per-Task collection must stop before the queue can advance.
+                        coroutineContext.cancelChildren()
+                    }
+                }
+            }
             if (timeout == null) run() else withTimeoutOrNull(timeout) { run() } ?: TaskResult.LimitReached
+        } catch (expired: NetworkWaitExpired) {
+            currentCoroutineContext().ensureActive()
+            val remaining = timeout?.minus(started.elapsedNow().inWholeMilliseconds)
+            if (remaining != null && remaining <= 0) return TaskResult.LimitReached
+            throw NetworkWaitExpired(expired.checkpoint.copy(remainingRunMillis = remaining))
         } catch (error: TaskRecords.WriteFailure) {
             throw error
         } catch (_: QuestionExpired) {

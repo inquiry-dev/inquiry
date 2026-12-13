@@ -13,6 +13,8 @@ internal data class TaskCheckpoint(
     val lastUsage: TokenUsage = TokenUsage(0, 0),
     val completed: Boolean = false,
     val generatedFiles: List<String> = emptyList(),
+    val partialRetries: Int = 0,
+    val remainingRunMillis: Long? = null,
 )
 
 internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {
@@ -33,10 +35,22 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
 
     fun forResume(): SavedTask {
         val parked = parked()
-        val progress = parked.checkpoint
+        val progress = parked.checkpoint ?: parked.record.networkCheckpoint?.let { network ->
+            TaskCheckpoint(
+                modelStep = parked.record.steps.lastOrNull()?.stepId ?: 0,
+                usage = network.usage,
+                lastUsage = network.previousUsage,
+                generatedFiles = network.fileIds,
+                partialRetries = network.partialRetries,
+                remainingRunMillis = network.remainingRunMillis,
+            )
+        }
         val recordedCall = progress?.calls?.firstOrNull()?.id in parked.record.steps.lastOrNull()?.toolCallIds.orEmpty()
         return SavedTask(
-            parked.record.copy(pendingQuestion = null, pendingApproval = null),
+            parked.record.copy(
+                steps = parked.record.steps.clearHostUi(), pendingQuestion = null,
+                pendingApproval = null, pendingNetworkWait = null,
+            ),
             progress?.copy(renewApproval = progress.renewApproval || recordedCall),
         )
     }

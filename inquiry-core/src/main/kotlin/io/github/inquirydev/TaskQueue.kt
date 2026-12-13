@@ -40,12 +40,14 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     class Entry(
         val owner: TaskQueue,
         val task: TaskHandle,
+        val initial: TaskRecord,
         val run: suspend () -> TaskResult,
         val onSaved: () -> Unit,
     )
     private class Running(val entry: Entry, val execution: Deferred<TaskResult>)
 
     private val cancelling = mutableSetOf<String>()
+    private val parked = mutableMapOf<String, Entry>()
     private var lastOrder: Long? = null
 
     private fun active(id: String) = running?.entry?.takeIf { it.task.id == id && it.owner === this }
@@ -68,7 +70,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             .map { it.parked().record }
     }
 
-    suspend fun resume(id: String, entry: (SavedTask, Boolean) -> Entry): TaskHandle? = lock.withLock {
+    suspend fun resume(id: String, entry: (SavedTask, Boolean, TaskHandle?) -> Entry): TaskHandle? = lock.withLock {
         if (id in cancelling) return@withLock null
         active(id)?.let { return@withLock it.task }
         val saved = records.readSaved(id) ?: return@withLock null
@@ -78,10 +80,16 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             (records.unfinished().mapNotNull { it.queueOrder }.minOrNull() ?: 0L) - 1
         } else null
         withContext(NonCancellable) {
-            val admitted = recovered.copy(record = recovered.record.copy(queueOrder = order))
+            val admitted = recovered.copy(record = recovered.record.copy(
+                queueOrder = order,
+                networkCheckpoint = recovered.record.networkCheckpoint.takeIf { order != null },
+            ))
             records.save(admitted.record, admitted.checkpoint)
-            val next = entry(admitted, true)
+            val previous = parked.remove(id)
+            previous?.onSaved?.invoke()
+            val next = entry(admitted, true, previous?.task)
             next.task.trace.restore()
+            if (previous != null) next.task.resumed(queued = order != null)
             if (order == null) {
                 launchExecution(next)
             } else {
@@ -125,9 +133,20 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             if (id in cancelling) return false
             execution = running?.takeIf { it.entry.task.id == id && it.entry.owner === this }?.execution
             if (execution?.isCancelled == true) return false
-            queued = waiting.firstOrNull { it.task.id == id && it.owner === this }
+            queued = waiting.firstOrNull { it.owner === this && it.task.id == id }
             if (queued != null) waiting.remove(queued)
-            if (execution == null && queued == null) return cancelSaved(id)
+            if (execution == null && queued == null) {
+                val paused = parked[id] ?: return cancelSaved(id)
+                return try {
+                    paused.task.finish(TaskResult.Cancelled)
+                    records.traces.cancelSaved(id)
+                    parked.remove(id)
+                    paused.onSaved()
+                    true
+                } catch (_: TaskRecords.WriteFailure) {
+                    false
+                }
+            }
             cancelling.add(id)
         }
         // Cancellation handlers and terminal observers may call back into Inquiry.
@@ -152,7 +171,10 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
         if (saved.result != null) return false
         return try {
             records.save(
-                saved.copy(steps = saved.steps.clearHostUi(), result = TaskResult.Cancelled, pendingQuestion = null, queueOrder = null, pendingApproval = null),
+                saved.copy(
+                    steps = saved.steps.clearHostUi(), result = TaskResult.Cancelled, pendingQuestion = null,
+                    queueOrder = null, pendingApproval = null, pendingNetworkWait = null, networkCheckpoint = null,
+                ),
             )
             records.traces.cancelSaved(id)
             true
@@ -204,7 +226,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
 
     private suspend fun waitForTurn(entry: Entry) {
         try {
-            records.save(entry.task.initial.copy(queueOrder = nextOrder()), entry.task.checkpoint)
+            records.save(entry.initial.copy(queueOrder = nextOrder()), entry.task.checkpoint)
             entry.task.trace.queued()
             waiting.addLast(entry)
         } catch (_: TaskRecords.WriteFailure) {
@@ -214,7 +236,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
 
     private suspend fun start(entry: Entry) {
         try {
-            records.save(entry.task.initial.copy(queueOrder = null), entry.task.checkpoint)
+            records.save(entry.initial.copy(queueOrder = null, networkCheckpoint = null), entry.task.checkpoint)
             entry.task.trace.start()
         } catch (_: TaskRecords.WriteFailure) {
             scope.launch { entry.task.recordFailed() }
@@ -235,6 +257,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
     }
 
     private suspend fun awaitAndAdvance(entry: Entry, execution: Deferred<TaskResult>) {
+        var checkpoint: NetworkCheckpoint? = null
         try {
             val result = try {
                 execution.await()
@@ -242,11 +265,22 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
                 TaskResult.Cancelled
             }
             finish(entry, result)
+        } catch (expired: NetworkWaitExpired) {
+            checkpoint = expired.checkpoint
         } catch (_: TaskRecords.WriteFailure) {
             entry.task.recordFailed()
         } finally {
             lock.withLock {
                 running = null
+                if (checkpoint != null) {
+                    try {
+                        entry.task.park(checkpoint)
+                        entry.owner.parked[entry.task.id] = entry
+                    } catch (_: TaskRecords.WriteFailure) {
+                        entry.task.recordFailed()
+                        entry.onSaved()
+                    }
+                }
                 // A failed promotion must not strand later Tasks.
                 while (running == null && waiting.isNotEmpty()) {
                     val next = waiting.removeFirst()

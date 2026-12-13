@@ -17,7 +17,7 @@ Run `./gradlew :host-app:installCoreDebug` with a connected Android 8.0 (API 26)
 
 Tap **Run question demo** to try a Task that pauses for an answer. Rotate or recreate the screen while the question is visible, then enter a week and tap **Send answer** to finish the same Task.
 
-Tap **Start background review** to try a [foreground service and two kinds of waiting](docs/background-review.md). Switch apps while the script searches the demo week. Return through the notification to name the summary and preview it.
+Tap **Start background review** to try a [foreground service with question and screen waits](docs/background-review.md). Switch apps while the script searches the demo week. Return through the notification to name the summary and preview it. Tap **Try offline recovery** below the notes to exercise a simulated connection loss.
 
 Tap **Start process recovery demo** to try an interrupted tool with a visible counter. Follow the [Android process recovery procedure](docs/process-recovery.md) to inspect the saved Task and resume it explicitly.
 
@@ -69,6 +69,14 @@ The default is 50 model calls, with no token cap or overall timeout. Each call c
 Each handler gets 60 seconds by default. Set `timeoutMillis` on either form of `register` to change it. A timeout cancels the handler and reports a tool failure to the model. Use cancellable suspending operations and let coroutine cancellation propagate. Three consecutive failures of the same tool with equal JSON arguments stop the Task with `LimitReached`. A success, another tool, changed arguments or a user refusal breaks the streak. A handler can signal a refusal with `throw ToolRejection()`. The model receives `User refused` and `rejected = true`.
 
 If a retryable stream breaks after receiving text or tool data, a Model Client should throw `PartialModelResponseException()` even if it has held back an incomplete call. The Harness discards that response and retries up to three times after 100, 200 and 400 ms. Earlier completed tools stay in history. Connection retries before content arrives belong to the client. Other model errors end the Task without a Harness retry.
+
+## Wait for a connection
+
+Use the Android `Inquiry(context, modelClients, recordDirectory)` constructor to monitor the default network. Both cloud adapters opt into this behavior for remote endpoints. Custom clients can implement `NetworkModelClient`. Loopback endpoints and ordinary `ModelClient` implementations still work offline. A Host can also supply a connectivity `Flow<Boolean>` starting with the current availability.
+
+A live network wait is visible as `pendingNetworkWait` in the Task state, record and observation snapshot. Observers receive `NetworkWaiting` and `NetworkRestored`. A disconnected model attempt does not dispatch any tools from its incomplete response. The Task's total deadline and cancellation still apply while waiting.
+
+`TaskLimits.networkWaitTimeoutMillis` defaults to 600,000. On expiry, the saved Task reports `TaskPauseReason.NetworkTimeout` and emits `Paused`. The Task gives up its place. Call `inquiry.resume(id)` explicitly to enqueue the same Task ahead of waiting work. An active Task continues uninterrupted. The resumed Task retains saved tool results and its remaining execution budget. Reading the record or restoring connectivity after expiry leaves it paused. A live handle can still deliver its final result after resume or cancellation.
 
 ## Approve a Host Tool
 
