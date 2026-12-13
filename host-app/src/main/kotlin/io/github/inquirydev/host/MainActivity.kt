@@ -236,7 +236,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
             form.addView(this)
         }
-        Button(this).apply {
+        val inspector = Button(this).apply {
             text = "Task Inspector"
             isAllCaps = false
             setOnClickListener {
@@ -516,6 +516,9 @@ class MainActivity : Activity() {
                 val busy = reviewState == Review.Starting || reviewState is Review.Running
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
+                val showInspector = !busy || reviewState is Review.Running &&
+                    (reviewState.controlledNetwork || reviewState.pdf)
+                inspector.visibility = if (showInspector) View.VISIBLE else View.GONE
                 if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
                 cancel.visibility = if (reviewState is Review.Running || reviewState is Review.Paused) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
