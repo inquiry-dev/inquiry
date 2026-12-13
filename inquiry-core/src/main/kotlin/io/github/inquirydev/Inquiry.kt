@@ -66,6 +66,12 @@ class Inquiry private constructor(
     /** Includes interrupted records. Reading this list never schedules work. */
     suspend fun unfinished(): List<TaskRecord> = queue.unfinished()
 
+    /** Saved unfinished Tasks with no execution in this process. Use these records for a return notice. */
+    suspend fun awaitingResume(): List<TaskRecord> = queue.parked()
+
+    /** Resume saved work after user confirmation. Repeated calls return the same live handle. */
+    suspend fun resume(id: String): TaskHandle? = queue.resume(id, ::entry)
+
     /** True if this call won cancellation. Use awaitResult() to wait for live work to stop. */
     suspend fun cancel(id: String): Boolean = queue.cancel(id)
 
@@ -86,10 +92,16 @@ class Inquiry private constructor(
 
     private fun TaskRequest.snapshot() = copy(disabledHostTools = disabledHostTools.toSet())
 
-    private fun entry(initial: TaskRecord): TaskQueue.Entry {
-        val task = TaskHandle(initial, queue.records)
+    private fun entry(initial: TaskRecord) = entry(SavedTask(initial, TaskCheckpoint()), false)
+
+    private fun entry(saved: SavedTask, recovering: Boolean): TaskQueue.Entry {
+        val initial = saved.record
+        val task = TaskHandle(initial, queue.records, saved.checkpoint ?: TaskCheckpoint(), recovering)
         tasks[task.id] = task
-        return TaskQueue.Entry(queue, task, { runTask(initial.request, task) }) { tasks.remove(task.id) }
+        return TaskQueue.Entry(queue, task, {
+            if (saved.hasUnidentifiedCall()) TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
+            else runTask(initial.request, task)
+        }) { tasks.remove(task.id, task) }
     }
 
     private suspend fun runTask(request: TaskRequest, task: TaskHandle): TaskResult {

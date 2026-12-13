@@ -19,6 +19,8 @@ Tap **Run question demo** to try a Task that pauses for an answer. Rotate or rec
 
 Tap **Start background review** to try a [foreground service and two kinds of waiting](docs/background-review.md). Switch apps while the script searches the demo week. Return through the notification to name the summary and preview it.
 
+Tap **Start process recovery demo** to try an interrupted tool with a visible counter. Follow the [Android process recovery procedure](docs/process-recovery.md) to inspect the saved Task and resume it explicitly.
+
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 
 ## Search the demo notes
@@ -133,6 +135,8 @@ Questions wait indefinitely by default (`Long.MAX_VALUE` in `questionTimeoutMill
 Use one application-scoped `Inquiry`. All instances in the Host App process take turns in submission order. A Task waiting for a User answer or Host Tool Approval keeps its turn. Other Tasks stay queued until it finishes, expires or is cancelled.
 
 From a coroutine, call `inquiry.queue()` for queued records in order, or `inquiry.unfinished()` to include running and interrupted Tasks. Check `isQueued` on a record or a handle's current state. Each instance sees its own store. Instances using the same directory can inspect and cancel each other's Tasks. Use the submitting instance to reattach to a live handle and answer a question. After a process restart, reading saved work or submitting a new Task never restarts that work.
+
+Use `inquiry.awaitingResume()` to find saved Tasks with no live execution. After the user reviews the history and chooses to continue, call `inquiry.resume(id)` and observe the returned handle. See [process recovery](docs/process-recovery.md) for how interruption and pending replies appear.
 
 Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A running Task receives coroutine cancellation and the next waits for it to stop. The call returns `true` when it wins cancellation. A repeated cancellation, an unknown ID or a Task that already finished returns `false`. Await the live handle's result to see `TaskResult.Cancelled` or the result that finished first. For an interrupted Task, read the updated record by ID. A cancelled record keeps the question in its step history and clears `pendingQuestion`.
 
