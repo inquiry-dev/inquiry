@@ -1,6 +1,8 @@
 package io.github.inquirydev.host
 
 import android.app.Activity
+import android.content.ComponentName
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Button
 import android.widget.LinearLayout
@@ -37,7 +39,11 @@ class LogisticsObservationActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         inquiry = Inquiry(this, mapOf("logistics" to ::demoModel))
-        UiOperation.install(this, inquiry)
+        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN,
+            ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")) {
+            val app = applicationContext
+            app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
+        }
         val gap = (20 * resources.displayMetrics.density).toInt()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -97,7 +103,7 @@ class LogisticsObservationActivity : Activity() {
         capability.text = when (state) {
             UiOperationCapability.NotInstalled -> "The optional reader is absent."
             UiOperationCapability.Unsupported -> "The reader requires Android 11 and a non-Play build."
-            UiOperationCapability.Disabled -> "Enable Inquiry Logistics Screen Reader to read the synthetic demo."
+            UiOperationCapability.Disabled -> "Enable Inquiry Screen Reader to read the synthetic demo."
             UiOperationCapability.Available -> "The reader is enabled. Install the matching Inquiry Logistics demo."
         }
         settings.isEnabled = state == UiOperationCapability.Disabled
@@ -108,7 +114,7 @@ class LogisticsObservationActivity : Activity() {
         if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
         val request = TaskRequest("Read the current synthetic logistics screen.", "logistics",
             allowedApps = setOf(LOGISTICS_FIXTURE),
-            targetApps = mapOf(UiOperation.READ_LOGISTICS_SCREEN to LOGISTICS_FIXTURE))
+            targetApps = mapOf(READ_LOGISTICS_SCREEN to LOGISTICS_FIXTURE))
         val handle = inquiry.submit(request)
         task = handle
         status.text = "Waiting for the read to finish."
@@ -123,17 +129,17 @@ class LogisticsObservationActivity : Activity() {
 }
 
 private const val LOGISTICS_FIXTURE = "dev.inquiry.logistics"
+private const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
 
 private fun demoModel() = object : ToolModelClient {
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
-        if (request.history.isEmpty() && request.tools.any { it.name == UiOperation.READ_LOGISTICS_SCREEN }) {
-            emit(ModelOutput.Call(ToolCall("read", UiOperation.READ_LOGISTICS_SCREEN, "{}")))
+        if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
+            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN, "{}")))
         } else {
             val result = request.history.lastOrNull()?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
             val status = result?.get("status")?.jsonPrimitive?.contentOrNull
             emit(ModelOutput.Text(tree ?: when (status) {
-                "waiting_for_user" -> "Finish this step in Inquiry Logistics yourself."
                 "unreadable" -> "This screen has no readable delivery status or visible detail."
                 "unexpected_screen" -> "The visible screen was outside the expected logistics demo."
                 "cancelled", "rejected" -> "The read was cancelled."

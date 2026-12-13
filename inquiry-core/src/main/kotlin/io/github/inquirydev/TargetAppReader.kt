@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -45,16 +46,27 @@ internal class TargetAppReader(
             authorizations.rememberTargetApp(target, scope, task.id)
         }
 
-        val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
-            confirmTargetAppRead(activity, host, target, reply)
+        while (true) {
+            if (!available() || target.identity != installedTarget()?.identity) return status("unavailable")
+            if (!authorizations.allowsTargetApp(target, task.id)) return status("rejected")
+            val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
+                confirmTargetAppRead(activity, host, target, reply)
+            }
+            if (confirm.value == null) return status("cancelled")
+            if (!available() || target.identity != installedTarget()?.identity) return status("unavailable")
+            val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
+            val observation = authorizations.withTargetGrant(target, task.id) {
+                if (!available() || target.identity != installedTarget()?.identity) status("unavailable")
+                else read()
+            } ?: return status("rejected")
+
+            if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
+            val reason = SensitiveScreenReason.from((observation["reason"] as? JsonPrimitive)?.content)
+            val resume = call.targetPrompt<Unit>(HostUiKind.SensitiveScreen, { {} }) { activity, reply ->
+                resumeSensitiveScreen(activity, host, target, reason, reply)
+            }
+            if (resume.value == null) return status("cancelled")
         }
-        if (confirm.value == null) return status("cancelled")
-        if (!available()) return status("unavailable")
-        val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
-        return authorizations.withTargetGrant(target, task.id) {
-            if (!available() || target.identity != installedTarget()?.identity) status("unavailable")
-            else read()
-        } ?: status("rejected")
     }
 
     private fun installedTarget(): UrlCandidate? {
@@ -71,4 +83,17 @@ internal class TargetAppReader(
     }
 
     private fun status(value: String) = buildJsonObject { put("status", value) }
+}
+
+internal enum class SensitiveScreenReason(val code: String, val explanation: String) {
+    Authentication("authentication", "The screen requires authentication."),
+    Verification("verification_code", "The screen may contain a verification code."),
+    Payment("payment_credentials", "The screen may contain payment credentials."),
+    SystemAuthentication("system_authentication", "Android requires you to authenticate."),
+    ProtectedWindow("protected_window", "Android or the app has protected this screen."),
+    ProtectedInput("protected_input", "The screen contains a protected input.");
+
+    companion object {
+        fun from(code: String?) = entries.firstOrNull { it.code == code } ?: ProtectedInput
+    }
 }

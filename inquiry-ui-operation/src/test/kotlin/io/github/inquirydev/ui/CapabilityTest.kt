@@ -32,7 +32,7 @@ class CapabilityTest {
 
             val service = ServiceInfo().apply {
                 packageName = activity.packageName
-                name = LogisticsObservationService::class.java.name
+                name = ScreenObservationService::class.java.name
                 permission = Manifest.permission.BIND_ACCESSIBILITY_SERVICE
                 metaData = Bundle().apply { putString("io.github.inquirydev.ui.distribution", "PLAY") }
             }

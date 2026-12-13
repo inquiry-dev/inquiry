@@ -1005,6 +1005,7 @@ class TaskHandle internal constructor(
                     HostUiKind.AppSelection -> WaitReason.AppSelection
                     HostUiKind.TargetAppGrant -> WaitReason.TargetAppGrant
                     HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
+                    HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
                 },
                 change.toolCallId,
             )

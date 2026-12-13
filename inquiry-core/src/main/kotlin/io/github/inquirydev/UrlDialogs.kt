@@ -86,6 +86,19 @@ internal fun confirmTargetAppRead(
     actions("Cancel", "Read once") { Unit }
 }
 
+internal fun resumeSensitiveScreen(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    reason: SensitiveScreenReason,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Sensitive screen", reply).apply {
+    label(reason.explanation)
+    target(target, null)
+    label("Finish this step yourself. When you have left the sensitive screen, return here and continue.")
+    actions("Cancel", "Continue") { Unit }
+}
+
 internal fun confirmUrlTakeover(
     activity: Activity,
     host: String,

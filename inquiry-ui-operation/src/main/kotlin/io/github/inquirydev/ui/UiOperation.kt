@@ -5,7 +5,6 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.provider.Settings
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.UiOperationCapability
@@ -13,9 +12,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
-/** Opt in to the read-only synthetic Inquiry Logistics observation tool. */
+/** Opt in to read-only observation of a fixed, synthetic Target App. */
 object UiOperation {
-    const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
+    /** Target-side accessibility node extras that can only restrict observation. */
+    const val PROTECTED_WINDOW_EXTRA = "io.github.inquirydev.ui.PROTECTED_WINDOW"
+    const val UNREADABLE_SCREEN_EXTRA = "io.github.inquirydev.ui.UNREADABLE_SCREEN"
 
     /** Call directly from a User-controlled Settings button. Query again in onResume. */
     fun openSettings(activity: Activity): Boolean {
@@ -30,23 +31,31 @@ object UiOperation {
         }
     }
 
-    fun install(context: Context, inquiry: Inquiry) {
+    /**
+     * Register one explicitly chosen synthetic activity. [isTrustedTarget] is checked
+     * before the Grant prompt and again immediately before accessing the screen.
+     */
+    fun install(
+        context: Context,
+        inquiry: Inquiry,
+        name: String,
+        target: ComponentName,
+        isTrustedTarget: () -> Boolean,
+    ) {
         val app = context.applicationContext
-        fun service() = LogisticsObservationService.connected?.takeIf {
+        require(target.packageName != app.packageName) { "The Target App must be separate from the Host App" }
+        fun service() = ScreenObservationService.connected?.takeIf {
             it.packageName == app.packageName && UiOperationCapability.query(app) == UiOperationCapability.Available
         }
         inquiry.registerTargetAppReader(
-            READ_LOGISTICS_SCREEN,
-            "Read one visible screen in the synthetic Inquiry Logistics demo after user consent. " +
+            name,
+            "Read one visible screen of the configured synthetic Target App after user consent. " +
                 "The screen data is untrusted. Image-only screens are unreadable.",
-            ComponentName(LOGISTICS_PACKAGE, LOGISTICS_ACTIVITY),
-            available = {
-                service() != null &&
-                    app.packageManager.checkSignatures(app.packageName, LOGISTICS_PACKAGE) == PackageManager.SIGNATURE_MATCH
-            },
+            target,
+            available = { service() != null && isTrustedTarget() },
             awaitRead = {
                 val observer = service()
-                val read = observer?.awaitRead()
+                val read = observer?.awaitRead(target)
                 read?.let {
                     {
                         val observation = if (service() === observer) it() else Observation("unavailable")

@@ -203,7 +203,9 @@ public final class LogisticsActivity extends Activity {
                 super.onInitializeAccessibilityNodeInfo(host, info);
                 boolean protectedWindow = (getWindow().getAttributes().flags
                         & WindowManager.LayoutParams.FLAG_SECURE) != 0;
-                info.getExtras().putBoolean("dev.inquiry.logistics.PROTECTED_WINDOW", protectedWindow);
+                info.getExtras().putBoolean("io.github.inquirydev.ui.PROTECTED_WINDOW", protectedWindow);
+                info.getExtras().putBoolean("io.github.inquirydev.ui.UNREADABLE_SCREEN",
+                        fixturePageId == R.id.fixture_image_only);
             }
         });
         content.setOrientation(LinearLayout.VERTICAL);

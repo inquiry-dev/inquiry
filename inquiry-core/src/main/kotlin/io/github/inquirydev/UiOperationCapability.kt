@@ -16,7 +16,7 @@ enum class UiOperationCapability {
         @JvmStatic
         @Suppress("DEPRECATION")
         fun query(context: Context): UiOperationCapability {
-            val component = ComponentName(context, "io.github.inquirydev.ui.LogisticsObservationService")
+            val component = ComponentName(context, "io.github.inquirydev.ui.ScreenObservationService")
             val service = try {
                 context.packageManager.getServiceInfo(component, PackageManager.GET_META_DATA)
             } catch (_: PackageManager.NameNotFoundException) {

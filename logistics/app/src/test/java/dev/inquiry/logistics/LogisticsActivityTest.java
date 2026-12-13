@@ -79,7 +79,7 @@ public class LogisticsActivityTest {
             assertTrue(isProtected(activity));
             assertNotNull(activity.findViewById(R.id.fixture_verification_code));
             assertTrue(activity.findViewById(R.id.fixture_verification_code).createAccessibilityNodeInfo()
-                    .getExtras().getBoolean("dev.inquiry.logistics.PROTECTED_WINDOW"));
+                    .getExtras().getBoolean("io.github.inquirydev.ui.PROTECTED_WINDOW"));
             EditText code = find(activity, EditText.class, input ->
                     "Verification code".contentEquals(input.getHint()));
             assertNotNull(code);
@@ -158,6 +158,8 @@ public class LogisticsActivityTest {
             assertEquals("The screen tree omits the delivery status",
                     List.of("Delivery status", "Order B24"), visibleText(activity));
             assertNotNull(activity.findViewById(R.id.fixture_image_only));
+            assertTrue(activity.findViewById(R.id.fixture_image_only).createAccessibilityNodeInfo()
+                    .getExtras().getBoolean("io.github.inquirydev.ui.UNREADABLE_SCREEN"));
             ImageView image = find(activity, ImageView.class, candidate ->
                     candidate.getDrawable() instanceof BitmapDrawable);
             assertNotNull(image);
