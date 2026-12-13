@@ -189,17 +189,17 @@ class ConsentedObservationTest {
                     exposeOverlayWindows(service)
                 }
                 val grant = overlayLabel("Grant for this task")
-                assertEquals(HostUiKind.TargetAppGrant, task.state.value.pendingHostUi?.kind)
+                assertEquals(HostUiKind.UiOperationGrant, task.state.value.pendingHostUi?.kind)
                 captureTarget("02-grant", fixture)
                 grant.performClick()
                 touch(grant, MotionEvent.FLAG_WINDOW_IS_OBSCURED)
-                assertEquals(HostUiKind.TargetAppGrant, task.state.value.pendingHostUi?.kind)
+                assertEquals(HostUiKind.UiOperationGrant, task.state.value.pendingHostUi?.kind)
                 assertThrows(IllegalArgumentException::class.java) {
                     inquiry.registerTargetAppReader("alternate_reader", "Read Logistics", target, { true }) {
                         { error("A Host callback must never read Logistics") }
                     }
                 }
-                assertEquals(HostUiKind.TargetAppGrant, task.state.value.pendingHostUi?.kind)
+                assertEquals(HostUiKind.UiOperationGrant, task.state.value.pendingHostUi?.kind)
                 touch(grant)
                 val abandonedChoice = overlayLabel("Order details")
                 val abandonedId = checkNotNull(task.state.value.pendingQuestion).id

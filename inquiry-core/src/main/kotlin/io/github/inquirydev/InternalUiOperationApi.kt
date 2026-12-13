@@ -3,7 +3,6 @@
 package io.github.inquirydev
 
 import android.content.Context
-import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 
@@ -42,24 +41,19 @@ class TargetAppReadInteraction internal constructor(
     ): Boolean {
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
         if (authorizations.allowsTargetApp(target, call.task.id)) return true
-        val scope = awaitApproval(HostUiKind.TargetAppGrant, present) ?: return false
+        val scope = awaitApproval(HostUiKind.UiOperationGrant, present) ?: return false
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
         authorizations.rememberTargetApp(target, scope, call.task.id, name)
         return true
     }
 
     @JvmSynthetic
-    suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): Boolean {
-        val clock = checkNotNull(coroutineContext[ToolClock])
-        clock.pause()
-        try {
-            return call.task.askOnTarget("Which Logistics screen are you checking?", call.callId) {
+    suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): Boolean =
+        call.waitForUser(HostUiKind.UiOperationQuestion) {
+            call.task.askOnTarget("Which Logistics screen are you checking?", call.callId) {
                 present(it)?.label
             }.also { call.userAnswer = it } != null
-        } finally {
-            clock.resume()
         }
-    }
 
     @JvmSynthetic
     suspend fun approveRead(present: suspend (HostUiRequest) -> Boolean?): Boolean =

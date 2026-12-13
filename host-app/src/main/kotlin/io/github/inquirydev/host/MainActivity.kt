@@ -16,6 +16,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.inquirydev.AnswerResult
+import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskPauseReason
@@ -329,7 +330,11 @@ class MainActivity : Activity() {
                 recoveryCount.visibility = if (task.instruction == RECOVERY_INSTRUCTION) View.VISIBLE else View.GONE
                 launch { task.showApprovals(this@MainActivity) }
                 var showingQuestionId: String? = null
-                fun renderQuestion(question: UserQuestion?) {
+                fun renderQuestion(pending: UserQuestion?) {
+                    val state = task.state.value
+                    val question = pending?.takeIf {
+                        state.pendingQuestion?.id == it.id && state.pendingHostUi?.kind != HostUiKind.UiOperationQuestion
+                    }
                     if (showingQuestionId != question?.id) {
                         answerInput.text.clear()
                         answerInput.error = null

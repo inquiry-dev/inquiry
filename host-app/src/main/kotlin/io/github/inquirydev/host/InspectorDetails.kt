@@ -43,8 +43,8 @@ internal fun TaskState.summary(trace: Trace?): TaskSummary {
         pendingNetworkWait != null ->
             TaskSummary("Waiting for network", "The Task continues automatically if the connection returns before the wait expires.")
         pendingApproval != null -> TaskSummary("Waiting for approval", "Review the ${pendingApproval?.toolName} request in the Host.", true)
-        pendingQuestion != null -> TaskSummary("Waiting for an answer", "Supply the requested information in the Host.", true)
         pendingHostUi != null -> checkNotNull(pendingHostUi).kind.summary()
+        pendingQuestion != null -> TaskSummary("Waiting for an answer", "Supply the requested information in the Host.", true)
         trace?.spans?.any { it.waitReason == WaitReason.Retry && it.status == SpanStatus.Running } == true ->
             TaskSummary("Waiting to retry", "The model attempt ended early. Inquiry will retry.")
         else -> TaskSummary("Running", if (step == 0) "Starting the Task." else "Working on step $step.")
@@ -64,6 +64,14 @@ private fun HostUiKind.summary(): TaskSummary = when (this) {
         TaskSummary("Waiting for data transfer approval", "Review the recipient and data in the Host.", true)
     HostUiKind.FileSelection ->
         TaskSummary("Waiting for file selection", "Complete or cancel the selection in the Android picker.")
+    HostUiKind.UiOperationGrant ->
+        TaskSummary("Waiting for Target App Grant", "Review access in the Inquiry overlay over Logistics.")
+    HostUiKind.UiOperationQuestion ->
+        TaskSummary("Waiting for an answer in Logistics", "Answer the question in the Inquiry overlay over Logistics.")
+    HostUiKind.UiOperationConsent ->
+        TaskSummary("Waiting for screen reading consent", "Review this request over Logistics.")
+    HostUiKind.UiOperationPaused ->
+        TaskSummary("Screen reading paused", "Return to the Host to review the pause before continuing.", true)
     HostUiKind.SensitiveScreen ->
         TaskSummary("Waiting for sensitive screen handoff", "Handle the screen yourself, then return to the Host to continue.", true)
 }

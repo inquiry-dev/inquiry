@@ -1080,21 +1080,23 @@ class TaskHandle internal constructor(
             is TaskEvent.QuestionAsked -> trace.question(change.toolCallId)
             is TaskEvent.QuestionAnswered -> trace.answered()
             is TaskEvent.ApprovalRequested -> trace.waitForUser(WaitReason.Approval, change.toolCallId)
-            is TaskEvent.HostUiRequested -> trace.waitForUser(
-                when (change.request.kind) {
+            is TaskEvent.HostUiRequested -> {
+                val reason = when (change.request.kind) {
                     HostUiKind.Foreground -> WaitReason.HostUi
                     HostUiKind.AppSelection -> WaitReason.AppSelection
-                    HostUiKind.TargetAppGrant -> WaitReason.TargetAppGrant
+                    HostUiKind.TargetAppGrant, HostUiKind.UiOperationGrant -> WaitReason.TargetAppGrant
                     HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
                     HostUiKind.DataTransferApproval -> WaitReason.Approval
                     HostUiKind.FileSelection -> WaitReason.FileSelection
                     HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
                     HostUiKind.UiOperationConsent -> WaitReason.Approval
                     HostUiKind.UiOperationPaused -> WaitReason.HostUi
-                },
-                change.toolCallId,
-            )
-            is TaskEvent.HostUiReturned -> trace.answered()
+                    // The Question events track this wait in the Trace.
+                    HostUiKind.UiOperationQuestion -> null
+                }
+                if (reason != null) trace.waitForUser(reason, change.toolCallId)
+            }
+            is TaskEvent.HostUiReturned -> if (change.request.kind != HostUiKind.UiOperationQuestion) trace.answered()
             is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
             is TaskEvent.Finished -> trace.finish(change.result)
             is TaskEvent.NetworkWaiting -> trace.waitForNetwork()

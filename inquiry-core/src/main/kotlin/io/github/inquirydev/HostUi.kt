@@ -33,7 +33,7 @@ data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostU
 
 enum class HostUiKind {
     Foreground, AppSelection, TargetAppGrant, ScreenTakeover, DataTransferApproval, FileSelection, SensitiveScreen,
-    UiOperationConsent, UiOperationPaused
+    UiOperationConsent, UiOperationPaused, UiOperationGrant, UiOperationQuestion
 }
 
 /** Attach an eligible Activity in onResume and detach it before leaving onPause. */
