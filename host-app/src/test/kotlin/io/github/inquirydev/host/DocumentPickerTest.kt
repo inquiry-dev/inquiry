@@ -363,9 +363,10 @@ class DocumentPickerTest {
         inquiry.tools.hostUi.detach(host)
         val type = Class.forName(checkNotNull(relayIntent!!.component).className).asSubclass(Activity::class.java)
         val relay = Robolectric.buildActivity(type, relayIntent).setup()
-        var started: Intent? = null
-        await { shadowOf(relay.get()).nextStartedActivityForResult?.also { started = it.intent } != null }
-        val picker = checkNotNull(started)
+        val relayShadow = shadowOf(relay.get())
+        // Robolectric also records the Host's relay launch in this shared queue, with request code -1.
+        await { (relayShadow.peekNextStartedActivityForResult()?.requestCode ?: -1) >= 0 }
+        val picker = checkNotNull(relayShadow.nextStartedActivityForResult).intent
         assertEquals(picker, hostShadow.nextStartedActivity)
         assertEquals(action, picker.action)
         assertEquals("text/plain", picker.type)
