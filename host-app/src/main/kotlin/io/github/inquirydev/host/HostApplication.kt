@@ -40,20 +40,21 @@ class HostApplication : Application() {
         private set
     lateinit var inquiry: Inquiry
         private set
+    internal lateinit var modelClientIds: Set<String>
+        private set
 
     override fun onCreate() {
         super.onCreate()
         recovery = RecoveryDemo(noBackupFilesDir.resolve("recovery-counter"))
-        inquiry = Inquiry(
-            mapOf(
-                SCRIPTED to ::ScriptedModelClient,
-                SCRIPTED_QUESTION to ::scriptedQuestionModel,
-                EDIT_DEMO to { editModel(notes) },
-                REVIEW to ::reviewModel,
-                RECOVERY to recovery::model,
-            ),
-            noBackupFilesDir.resolve("tasks"),
+        val models = mapOf(
+            SCRIPTED to ::ScriptedModelClient,
+            SCRIPTED_QUESTION to ::scriptedQuestionModel,
+            EDIT_DEMO to { editModel(notes) },
+            REVIEW to ::reviewModel,
+            RECOVERY to recovery::model,
         )
+        modelClientIds = models.keys
+        inquiry = Inquiry(models, noBackupFilesDir.resolve("tasks"))
         notes.register(inquiry)
         recovery.register(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {

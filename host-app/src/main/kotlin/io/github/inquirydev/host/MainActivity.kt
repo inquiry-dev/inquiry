@@ -34,10 +34,13 @@ class MainActivity : Activity() {
     private var resumed = false
     private var refreshQuestion: (() -> Unit)? = null
     private var browseSavedTasks: (() -> Unit)? = null
+    private var inspectInHost: ((String) -> Unit)? = null
+    private var refreshSavedApproval: (() -> Unit)? = null
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == OPEN_SAVED_TASKS) browseSavedTasks?.invoke()
+        intent.getStringExtra(INSPECTOR_TASK_ID)?.let { inspectInHost?.invoke(it) }
     }
 
     override fun onResume() {
@@ -45,6 +48,7 @@ class MainActivity : Activity() {
         resumed = true
         (application as HostApplication).inquiry.tools.hostUi.attach(this)
         refreshQuestion?.invoke()
+        refreshSavedApproval?.invoke()
     }
 
     override fun onPause() {
@@ -199,6 +203,16 @@ class MainActivity : Activity() {
             refreshNotes = addNoteEditor((application as HostApplication).notes)
             form.addView(this)
         }
+        val inspector = Button(this).apply {
+            text = "Task Inspector"
+            isAllCaps = false
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, TaskInspectorActivity::class.java).apply {
+                    putExtra(INSPECTOR_TASK_ID, taskId)
+                })
+            }
+            form.addView(this)
+        }
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
@@ -228,7 +242,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        refreshApproval()
+        refreshSavedApproval = ::refreshApproval
 
         fun enableSubmission(enabled: Boolean) {
             submit.isEnabled = enabled
@@ -378,7 +392,10 @@ class MainActivity : Activity() {
         }
 
         val active = (host.review.value as? Review.Running)?.id
-        (active ?: savedInstanceState?.getString("taskId"))?.let(::showTask)
+        inspectInHost = ::showTask
+        val inspected = intent.getStringExtra(INSPECTOR_TASK_ID)
+        val restored = savedInstanceState?.getString("taskId")
+        (if (inspected != null) restored ?: inspected else active ?: restored)?.let(::showTask)
         fun selectSavedTask() {
             screen.launch {
                 val saved = inquiry.awaitingResume()
@@ -425,6 +442,7 @@ class MainActivity : Activity() {
                 val busy = reviewState == Review.Starting || reviewState is Review.Running
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
+                inspector.visibility = if (busy) View.GONE else View.VISIBLE
                 if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
                 cancel.visibility = if (reviewState is Review.Running) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)

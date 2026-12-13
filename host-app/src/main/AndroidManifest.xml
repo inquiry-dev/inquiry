@@ -15,6 +15,7 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Continue a user-started, cancellable on-device note review while switching apps. Keep the current review available for a reply and an in-app preview." />
         </service>
+        <activity android:name=".TaskInspectorActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
