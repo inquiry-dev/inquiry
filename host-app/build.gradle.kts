@@ -20,6 +20,11 @@ android {
     productFlavors {
         create("core") { dimension = "capabilities" }
     }
+
+    sourceSets {
+        getByName("test").java.directories.add("src/handoffFixture/java")
+        getByName("androidTest").java.directories.add("src/handoffFixture/java")
+    }
 }
 
 dependencies {

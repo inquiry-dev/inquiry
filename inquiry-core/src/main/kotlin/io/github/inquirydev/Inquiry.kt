@@ -41,7 +41,7 @@ class Inquiry private constructor(
         connectivity: Flow<Boolean>,
     ) : this(null, modelClients, recordDirectory, emptySet(), connectivity)
 
-    /** Enable Android content documents and URL tools for the Host App. */
+    /** Enable Android content documents and app handoff tools for the Host App. */
     constructor(context: Context, modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
         this(context, modelClients, emptySet(), recordDirectory)
 

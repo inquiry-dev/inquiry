@@ -272,6 +272,8 @@ class HostTools internal constructor(private val conversations: Conversations?, 
             throw cancelled
         } catch (failure: ToolFailure) {
             ToolResult(error = failure.publicReason)
+        } catch (_: DataTransferRejected) {
+            rejectedDataTransfer
         } catch (_: ToolRejection) {
             ToolResult(error = "User refused", rejected = true)
         } catch (_: Exception) {

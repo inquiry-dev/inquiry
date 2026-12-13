@@ -1,5 +1,6 @@
 package io.github.inquirydev
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** Saved atomically with the Task record, never inferred from diagnostics. */
@@ -17,8 +18,14 @@ internal data class TaskCheckpoint(
     val remainingRunMillis: Long? = null,
     val urlTarget: UrlTarget? = null,
     val urlHandoffs: Int = 0,
-    val urlHandlerLaunched: Boolean = false,
-)
+    @SerialName("urlHandlerLaunched") val handoffLaunched: Boolean = false,
+    val handoffTargets: Map<String, UrlTarget> = emptyMap(),
+    val handoffActions: List<String> = emptyList(),
+    val rejectedTransfers: Set<String> = emptySet(),
+) {
+    fun targetFor(action: HandoffAction) = handoffTargets[action.toolName]
+        ?: urlTarget.takeIf { action == HandoffAction.OpenUrl }
+}
 
 internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {
     /** Project a dead handler as unknown, without writing anything on passive reads. */
@@ -27,8 +34,8 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
         if (!progress.handlerStarted) return this
         val call = progress.calls.first()
         val step = record.steps.last()
-        val result = if (progress.urlHandlerLaunched && call.name == OPEN_URL) {
-            unconfirmedUrlHandoff
+        val result = if (progress.handoffLaunched) {
+            unconfirmedHandoff
         } else {
             ToolResult(error = "Interrupted: outcome unknown", interrupted = true)
         }
@@ -37,7 +44,7 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
                 exchanges = step.exchanges + ToolExchange(call, result), pendingHostUi = null,
             )),
             progress.copy(
-                calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, urlHandlerLaunched = false,
+                calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, handoffLaunched = false,
             ),
         )
     }
