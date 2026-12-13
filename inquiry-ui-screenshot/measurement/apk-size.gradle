@@ -1,5 +1,5 @@
-// Run only the automation debug build with this init script. Both builds use
-// identical app sources, variant, application ID and signing configuration.
+// Compare two builds of the same Automation variant. Each pair uses identical
+// app sources, application ID and signing configuration.
 gradle.beforeProject { project ->
     if (project.path != ':host-app') return
     project.plugins.withId('com.android.application') {

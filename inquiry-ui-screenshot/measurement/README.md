@@ -106,20 +106,31 @@ tree path. Record these checks against the same commit as the matrix.
 
 ## Single-ABI size and release report
 
-Build both APKs with the same JDK, Android SDK, NDK, debug signing key and
-revision. Use fresh build outputs for each APK and keep each copy before
-building the next. The init script changes only
-the Automation build's ABI filter and, when requested, its screenshot
-dependency. It leaves the app sources, application ID, SDK levels and build
-type the same. Use `-PocrMeasurementAbi=x86_64` in both commands to evaluate
-that ABI instead.
+Use the same revision, JDK, Android SDK and NDK for both APKs in each pair.
+The init script selects one ABI and adds the screenshot module to the second
+Automation APK. Both APKs in each pair have the same app sources, application
+ID, SDK levels and build type. The debug pair uses one debug signing key.
+The sample Host App's release outputs are unsigned. Use a fresh output
+directory for each build and keep the APKs for measurement. Set `abi=x86_64`
+to measure that ABI in a separate run.
 
 ```sh
-./gradlew --rerun-tasks --no-build-cache -I inquiry-ui-screenshot/measurement/apk-size.gradle -PocrMeasurementAbi=arm64-v8a :host-app:assembleAutomationDebug
-cp host-app/build/outputs/apk/automation/debug/host-app-automation-debug.apk automation-arm64.apk
-./gradlew --rerun-tasks --no-build-cache -I inquiry-ui-screenshot/measurement/apk-size.gradle -PocrMeasurementAbi=arm64-v8a -PocrMeasurementWithScreenshot :host-app:assembleAutomationDebug
-cp host-app/build/outputs/apk/automation/debug/host-app-automation-debug.apk screenshot-arm64.apk
+out="$(mktemp -d)"
+abi=arm64-v8a
+init=inquiry-ui-screenshot/measurement/apk-size.gradle
+for type in Debug Release; do
+  INQUIRY_BUILD_DIR="$out/$type-base" ./gradlew --offline --max-workers=1 \
+    --rerun-tasks --no-build-cache -I "$init" "-PocrMeasurementAbi=$abi" \
+    ":host-app:assembleAutomation$type"
+  INQUIRY_BUILD_DIR="$out/$type-ocr" ./gradlew --offline --max-workers=1 \
+    --rerun-tasks --no-build-cache -I "$init" "-PocrMeasurementAbi=$abi" \
+    -PocrMeasurementWithScreenshot ":host-app:assembleAutomation$type"
+done
 ```
+
+The APKs are under `host-app/outputs/apk/automation/debug/` or
+`host-app/outputs/apk/automation/release/` in each output directory. The
+offline build uses a warmed Gradle dependency cache.
 
 With Python 3.10+ run the command below. Set `--latest-api` to the highest API
 supported for the release under evaluation. Omit `--scoped-safety passed` until
@@ -131,7 +142,9 @@ conditions and the APK/commit provenance against the run notes.
 python -B inquiry-ui-screenshot/measurement/report.py --latest-api 37 \
   --run ocr-api30-no-play.txt --run ocr-api30-play.txt \
   --run ocr-latest-no-play.txt --run ocr-latest-play.txt \
-  --apks automation-arm64.apk screenshot-arm64.apk --scoped-safety passed
+  --apks "$out/Release-base/host-app/outputs/apk/automation/release/host-app-automation-release-unsigned.apk" \
+         "$out/Release-ocr/host-app/outputs/apk/automation/release/host-app-automation-release-unsigned.apk" \
+  --scoped-safety passed
 ```
 
 Missing matrix cells, failed protection or deadline checks, incomplete
@@ -164,9 +177,24 @@ had 502,196 more bytes of ZIP overhead. The fresh build repeated the same
 commands in separate empty build directories at the same app and SDK source.
 Both fresh APKs gained 16 bytes in their uncompressed Inquiry and weekly PDF
 libraries. ZIP overhead fell by 8 bytes in the baseline and by 16 bytes in
-the OCR APK. The fresh increase still misses the 20 MB target by 301,244 bytes.
-Evaluate release APK size and packaging overhead using the same single-ABI
-comparison, with the recognizer set and full-frame checks intact.
+the OCR APK. That fresh debug increase missed the 20 MB target by 301,244 bytes.
+
+The follow-up at `74787b56bda33fe10c09a3325289eb929726f4e3` built each APK
+in its own empty output directory, using the same arm64-v8a comparison.
+Both release APKs used the sample Host App's default unsigned release build.
+
+| Build | Baseline | With screenshot OCR | Increase | 20 MB target |
+| --- | ---: | ---: | ---: | --- |
+| Signed debug | 12,564,863 bytes | 32,866,099 bytes | 20,301,236 bytes | Missed by 301,236 bytes |
+| Unsigned release | 11,246,142 bytes | 30,508,070 bytes | 19,261,928 bytes | Met with 738,072 bytes to spare |
+
+The added OCR native library accounts for 11,064,544 bytes in both builds.
+Added model assets account for 3,040,666 bytes in release, and the DEX
+increase is 4,576,004 bytes. The release size increase is 1,039,308 bytes
+smaller than debug. The difference comes mainly from DEX, which accounts
+for 920,540 bytes, followed by model asset storage and ZIP overhead. Both
+OCR APKs contain the Chinese, Japanese and Korean models. The comparison
+uses the existing full-resolution checks and safety limits.
 
 The instrumentation APK was built. Physical device checks were unrun across
 the four matrix cells. Cold startup, full-frame P95, process memory, offline
