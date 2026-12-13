@@ -52,12 +52,14 @@ internal fun chooseTargetApp(
 internal fun grantTargetApp(
     activity: Activity,
     host: String,
-    details: String,
+    details: String?,
     target: UrlCandidate,
     reply: (ApprovalScope?) -> Unit,
 ): Dialog = UrlDialog(activity, host, "Target App Grant", reply).apply {
-    label("Allow $host to act on this app?")
-    target(target, details)
+    label(if (details == null) "Allow $host to read a visible synthetic screen in this app?"
+        else "Allow $host to act on this app?")
+    recipient(target)
+    if (details != null) detail(details)
     val choices = RadioGroup(context)
     panel.addView(choices)
     val scopes = listOf(ApprovalScope.Task to "This task", ApprovalScope.Always to "Always allow")
@@ -72,6 +74,31 @@ internal fun grantTargetApp(
     choices.check(scopes.keys.first())
     label("You can revoke a saved Grant. Switching apps still requires your confirmation.")
     actions("Reject", "Grant access") { scopes[choices.checkedRadioButtonId]?.first }
+}
+
+internal fun confirmTargetAppRead(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Read visible screen", reply).apply {
+    label("Read one visible synthetic screen?")
+    recipient(target)
+    label("After confirming, switch to the target app yourself within 30 seconds.")
+    actions("Cancel", "Read once") { Unit }
+}
+
+internal fun resumeSensitiveScreen(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    reason: SensitiveScreenReason,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Sensitive screen", reply).apply {
+    label(reason.explanation)
+    recipient(target)
+    label("Finish this step yourself. When you have left the sensitive screen, return here and continue.")
+    actions("Cancel", "Continue") { Unit }
 }
 
 internal fun confirmTargetTakeover(

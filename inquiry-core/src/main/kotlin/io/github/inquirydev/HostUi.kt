@@ -31,7 +31,9 @@ data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostU
     fun copy(id: String = this.id, toolCallId: String = this.toolCallId) = HostUiRequest(id, toolCallId, kind)
 }
 
-enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover, DataTransferApproval, FileSelection }
+enum class HostUiKind {
+    Foreground, AppSelection, TargetAppGrant, ScreenTakeover, DataTransferApproval, FileSelection, SensitiveScreen
+}
 
 /** Attach an eligible Activity in onResume and detach it before leaving onPause. */
 class HostUi internal constructor() {
@@ -139,13 +141,35 @@ internal suspend fun <T : Any> HostUiCall.targetPromptOn(
     withContext(Dispatchers.Main.immediate) { promptOnScreen(screen, kind, prompt) }
 }
 
+/** Keep the handoff pending while the User is in the Target App. */
+internal suspend fun HostUiCall.sensitiveScreenPrompt(
+    prompt: (Activity, (Unit?) -> Unit) -> Dialog,
+): HostChoice<Unit> = lock.withLock {
+    withContext(Dispatchers.Main.immediate) {
+        waitForUser(HostUiKind.SensitiveScreen) {
+            var choice: HostChoice<Unit>? = null
+            while (choice == null) {
+                ui.awaitScreen()
+                val attached = ui.current() ?: continue
+                choice = showTargetPrompt(attached, prompt)
+            }
+            choice
+        }
+    }
+}
+
 private suspend fun <T : Any> HostUiCall.promptOnScreen(
     attached: HostUi.Screen,
     kind: HostUiKind,
     prompt: (Activity, (T?) -> Unit) -> Dialog,
-): HostChoice<T>? = waitForUser(kind) {
-    if (ui.current() !== attached) return@waitForUser null
-    coroutineScope {
+): HostChoice<T>? = waitForUser(kind) { showTargetPrompt(attached, prompt) }
+
+private suspend fun <T : Any> HostUiCall.showTargetPrompt(
+    attached: HostUi.Screen,
+    prompt: (Activity, (T?) -> Unit) -> Dialog,
+): HostChoice<T>? {
+    if (ui.current() !== attached) return null
+    return coroutineScope {
         val owner = currentCoroutineContext().job
         val answer = CompletableDeferred<HostChoice<T>>()
         val departure = async(start = CoroutineStart.UNDISPATCHED) { ui.awaitDeparture(attached) }

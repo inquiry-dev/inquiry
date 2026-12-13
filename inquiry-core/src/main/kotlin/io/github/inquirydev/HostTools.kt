@@ -66,6 +66,14 @@ class HostTools internal constructor(
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler)
 
+    internal fun registerTargetAppReader(
+        name: String,
+        description: String,
+        available: () -> Boolean,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, """{"type":"object","additionalProperties":false}""",
+        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler, available = available, targetReader = true)
+
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
     fun remove(name: String): Boolean = name !in builtIns && entries.remove(name) != null
@@ -77,6 +85,8 @@ class HostTools internal constructor(
         val screen: Boolean,
         val handler: suspend (JsonObject) -> JsonElement?,
         val integration: RegisteredAppIntegration? = null,
+        val available: () -> Boolean,
+        val targetReader: Boolean,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
         val approvalKey by lazy {
@@ -260,6 +270,8 @@ class HostTools internal constructor(
         screen: Boolean,
         timeoutMillis: Long,
         integration: RegisteredAppIntegration? = null,
+        available: () -> Boolean = { true },
+        targetReader: Boolean = false,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(timeoutMillis > 0)
@@ -268,15 +280,16 @@ class HostTools internal constructor(
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
         entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler,
-            integration)
+            integration, available, targetReader)
     }
 
     @Synchronized
     internal fun snapshot(request: TaskRequest, structured: Boolean): Map<String, Entry> {
         val offered = entries.filter { (name, entry) ->
-            val integration = entry.integration != null || entry === builtIns[name]
+            val integration = entry.integration != null || entry === builtIns[name] || entry.targetReader
             name !in request.disabledHostTools &&
-                (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name)))
+                (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name))) &&
+                entry.available()
         }
         if (FIND_APPS !in builtIns || request.integrations == null || offered.any { (name, entry) ->
                 name != FIND_APPS && (entry.integration != null || entry === builtIns[name])
@@ -291,7 +304,7 @@ class HostTools internal constructor(
         entry: Entry?,
     ): ToolResult {
         val name = call.name
-        if (entry == null || synchronized(this) { entries[name] !== entry }) {
+        if (entry == null || synchronized(this) { entries[name] !== entry } || !entry.available()) {
             return ToolResult(error = "Tool not found")
         }
         val action = name to arguments

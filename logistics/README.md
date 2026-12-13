@@ -43,3 +43,15 @@ On the home screen, tap **Delivery status image**. The card for **B24** displays
 ## Reset the demo
 
 Return to the home screen and tap **Reset demo**. The next visit to **Browse orders** starts at **Sign in**. Repeat the sign-in steps and the external launches above to reproduce the same orders and lookup results.
+
+## Read one visible screen with Inquiry
+
+Build `:host-app:assembleAutomationDebug` from the repository root and install that APK alongside the Logistics debug APK on Android 11 or higher. Build both with the same signing key. The reader accepts only the matching synthetic fixture.
+
+1. Open **Inquiry Logistics Reader** from the launcher. Tap **Open accessibility settings** and manually enable **Inquiry Screen Reader**. Return to the reader, which checks the service state again.
+2. Open Inquiry Logistics and leave it on the screen to inspect. Return to the reader, tap **Read logistics screen**, and review the Target App Grant and the **Read visible screen** prompt.
+3. After tapping **Read once**, switch to Inquiry Logistics yourself within 30 seconds. Return to the reader to see the result. Start another read explicitly after scrolling or moving to a different screen.
+
+The result shows the labels, roles and states exposed by the current visible accessibility tree. If the Task reaches a sensitive screen, it pauses observation and waits for the User to complete the step. Return to the reader, tap **Continue**, and confirm a fresh read when ready. The image fixture reports that the screen is unreadable. An unexpected foreground window stops the observation. Use **Forget logistics grant** to revoke access in the demo.
+
+Call `UiOperationCapability.query(context)` to check inclusion and enablement from a Host App. In an eligible variant, call `UiOperation.install(context, inquiry, name, target, isTrustedTarget)` with a fixed synthetic activity and a target trust check. Declare that app in the Host App's package visibility queries and attach the resumed Activity to `inquiry.tools.hostUi`. Wire `UiOperation.openSettings(activity)` to a User-controlled settings button. The regular `core` host variant can query capability and reports that the module is absent.

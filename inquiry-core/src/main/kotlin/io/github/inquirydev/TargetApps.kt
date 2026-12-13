@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import java.security.MessageDigest
 import java.util.Base64
@@ -45,27 +47,33 @@ internal fun targetCandidates(
         ) return@mapNotNull null
 
         val info = lockedInfo ?: packageInfo(manager, activity.packageName) ?: return@mapNotNull null
-        val signatures = info.signatures?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-        val digest = MessageDigest.getInstance("SHA-256")
-        val signer = signatures.map { Base64.getEncoder().encodeToString(digest.digest(it.toByteArray())) }
-            .sorted().joinToString(",")
-        val candidate = UrlCandidate(
-            ComponentName(activity.packageName, activity.name),
-            app.loadLabel(manager).toString().replace(untrustedLabelCharacters, " ").trim().take(100),
-            "${app.uid}:${info.firstInstallTime}:$signer",
-            info.lastUpdateTime,
-        )
-        candidate.takeIf { locked == null || locked == it.identity }
+        targetCandidate(manager, activity, info)?.takeIf { locked == null || locked == it.identity }
     }
 }
 
 @Suppress("DEPRECATION")
-private fun packageInfo(manager: PackageManager, packageName: String) = try {
+internal fun packageInfo(manager: PackageManager, packageName: String) = try {
     // Android returns the original signing identity after a verified key rotation.
     manager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
 } catch (_: PackageManager.NameNotFoundException) {
     null
 }
+
+@Suppress("DEPRECATION")
+internal fun targetCandidate(manager: PackageManager, activity: ActivityInfo, info: PackageInfo): UrlCandidate? {
+    val app = activity.applicationInfo ?: return null
+    val signatures = info.signatures?.takeIf { it.isNotEmpty() } ?: return null
+    val digest = MessageDigest.getInstance("SHA-256")
+    val signer = signatures.map { Base64.getEncoder().encodeToString(digest.digest(it.toByteArray())) }
+        .sorted().joinToString(",")
+    return UrlCandidate(
+        ComponentName(activity.packageName, activity.name),
+        app.loadLabel(manager).toString().replace(untrustedLabelCharacters, " ").trim().take(100),
+        "${app.uid}:${info.firstInstallTime}:$signer",
+        info.lastUpdateTime,
+    )
+}
+
 private val untrustedLabelCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
 
 internal fun notifyTargetForeground(context: Context, taskId: String, message: String): () -> Unit {

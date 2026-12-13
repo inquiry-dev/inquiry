@@ -70,7 +70,7 @@ After the Host App's Gradle distribution and third-party dependencies are cached
 
 ## Split Play and non-Play builds by flavor
 
-Every variant follows Play restrictions by default. When the optional UI Operation AAR is available, add it only to a flavor distributed outside Google Play. Explicitly declare each eligible variant. The plugin passes `NON_PLAY` to the UI Operation manifest through the `inquiryDistribution` placeholder.
+Every variant follows Play restrictions by default. Add the optional UI Operation AAR only to a flavor distributed outside Google Play with minSdk 30 or higher. Explicitly declare each eligible variant. The plugin passes `NON_PLAY` to the UI Operation manifest through the `inquiryDistribution` placeholder.
 
 ```kotlin
 import io.github.inquirydev.gradle.InquiryExtension.Distribution.NON_PLAY

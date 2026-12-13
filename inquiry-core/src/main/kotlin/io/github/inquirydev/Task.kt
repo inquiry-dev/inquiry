@@ -1038,6 +1038,7 @@ class TaskHandle internal constructor(
                     HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
                     HostUiKind.DataTransferApproval -> WaitReason.Approval
                     HostUiKind.FileSelection -> WaitReason.FileSelection
+                    HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
                 },
                 change.toolCallId,
             )

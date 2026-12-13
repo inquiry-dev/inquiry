@@ -1,0 +1,26 @@
+<resources>
+    <item type="id" name="fixture_home" />
+    <item type="id" name="fixture_heading" />
+    <item type="id" name="fixture_browse" />
+    <item type="id" name="fixture_status_image_button" />
+    <item type="id" name="fixture_reset" />
+    <item type="id" name="fixture_image_only" />
+    <item type="id" name="fixture_sign_in" />
+    <item type="id" name="fixture_verification_code" />
+    <item type="id" name="fixture_manual_continue" />
+    <item type="id" name="fixture_orders" />
+    <item type="id" name="fixture_lookup_missing" />
+    <item type="id" name="fixture_try_again" />
+    <item type="id" name="fixture_order_a17" />
+    <item type="id" name="fixture_order_b24" />
+    <item type="id" name="fixture_order_c31" />
+    <item type="id" name="fixture_order_d42" />
+    <item type="id" name="fixture_lookup_a17" />
+    <item type="id" name="fixture_lookup_b24" />
+    <item type="id" name="fixture_lookup_c31" />
+    <item type="id" name="fixture_lookup_d42" />
+    <item type="id" name="fixture_delivered_a17" />
+    <item type="id" name="fixture_not_delivered_b24" />
+    <item type="id" name="fixture_delivered_c31" />
+    <item type="id" name="fixture_not_delivered_d42" />
+</resources>

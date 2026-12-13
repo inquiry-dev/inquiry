@@ -23,3 +23,4 @@ include(":inquiry-model-openai")
 // AGP uses the project name as the Prefab package name.
 include(":inquiry")
 project(":inquiry").projectDir = file("inquiry-native")
+include(":inquiry-ui-operation")

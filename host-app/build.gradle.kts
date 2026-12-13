@@ -23,7 +23,16 @@ android {
             dimension = "capabilities"
             ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         }
+        create("automation") {
+            dimension = "capabilities"
+            applicationIdSuffix = ".automation"
+            minSdk = 30
+            manifestPlaceholders["inquiryDistribution"] = "NON_PLAY"
+            ndk.abiFilters += setOf("arm64-v8a", "x86_64")
+        }
     }
+
+    sourceSets.named("automation") { kotlin.srcDir("src/native/kotlin") }
 
     testOptions.unitTests.all {
         providers.gradleProperty("fixtureNativeLibraryPath").orNull?.let { path ->
@@ -45,6 +54,9 @@ dependencies {
     implementation(project(":inquiry-core"))
     "nativeImplementation"(project(":inquiry"))
     "nativeImplementation"(project(":host-app:native-pdf"))
+    "automationImplementation"(project(":inquiry"))
+    "automationImplementation"(project(":host-app:native-pdf"))
+    "automationImplementation"(project(":inquiry-ui-operation"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")
