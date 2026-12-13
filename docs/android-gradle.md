@@ -1,5 +1,7 @@
 # Android Gradle integration
 
+For the distributable Maven ZIP, clean online and offline installation, measured module sizes, and Host App data disclosure, see the [Maven installation guide](maven-distribution.md).
+
 ## Publish to a local repository
 
 Use the SDK checkout's Gradle wrapper with JDK 21 and the Android SDK listed in the [build instructions](../README.md#build). The full build publishes the AARs, BOM, plugin JAR, and plugin marker to a local Maven directory. Building the optional `inquiry-native` AAR requires NDK 25.2.9519653 and CMake 3.22.1.

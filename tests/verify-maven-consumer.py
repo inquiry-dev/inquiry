@@ -91,9 +91,11 @@ def verify_published_artifacts(repository):
                 raise AssertionError(f"Missing published artifact {artifact}")
 
 
-def run_gradle(work, project, name, tasks, *options, offline=False, rerun=False, version=VERSION):
+def run_gradle(work, project, name, tasks, *options, offline=False, rerun=False, version=VERSION,
+               repository=None):
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    repository = work / "repository"
+    if repository is None:
+        repository = work / "repository"
     command = [str(wrapper), "--console=plain", "--max-workers=2", "--no-build-cache",
                "--project-cache-dir", str(work / ("publisher-cache" if project == ROOT else "consumer-cache")),
                f"-PinquiryMavenRepository={repository}", f"-PinquiryVersion={version}",
@@ -158,9 +160,21 @@ def verify_offline_task(project):
         raise AssertionError("Expected one successful offline Task test against the published AAR")
 
 
+def publish_libraries(work, gradle_options, modules, *, name="publish", version=VERSION):
+    tasks = [f":{module}:publishAllPublicationsToInquiryLocalRepository" for module in modules]
+    require_success(run_gradle(work, ROOT, name, tasks, version=version, **gradle_options))
+
+
+def publish_all_libraries(work, gradle_options):
+    from aar_packaging import BRIDGE, LIBRARIES
+
+    publishers = ["inquiry" if module == BRIDGE else module for module in LIBRARIES]
+    publish_libraries(work, gradle_options, publishers + ["inquiry-bom", "inquiry-gradle-plugin"])
+
+
 def verify_real_aars(work, gradle_options):
     from aar_packaging import (
-        ABI_32, ABI_64, BASE_MODULES, BRIDGE, LIBRARIES, OPERATION, SCREENSHOT,
+        ABI_32, ABI_64, BASE_MODULES, BRIDGE, OPERATION, SCREENSHOT,
         check, digest, inspect_apk, inspect_graph, inspect_publications, save_json,
     )
 
@@ -169,14 +183,9 @@ def verify_real_aars(work, gradle_options):
     shutil.copytree(ROOT / "tests/maven-consumer", project)
     shutil.copytree(ROOT / "tests/aar-packaging", project, dirs_exist_ok=True)
 
-    def publications(modules):
-        return [f":{module}:publishAllPublicationsToInquiryLocalRepository" for module in modules]
-
-    require_success(run_gradle(work, ROOT, "publish-older", publications(
-        ["inquiry-core", "inquiry-model-openai"]), version=older, **gradle_options))
-    publishers = [module if module != BRIDGE else "inquiry" for module in LIBRARIES]
-    require_success(run_gradle(work, ROOT, "publish", publications(
-        publishers + ["inquiry-bom", "inquiry-gradle-plugin"]), **gradle_options))
+    publish_libraries(work, gradle_options, ["inquiry-core", "inquiry-model-openai"],
+                      name="publish-older", version=older)
+    publish_all_libraries(work, gradle_options)
     inspect_publications(work, VERSION, older)
 
     def consumer(case, tasks, *options):
@@ -314,15 +323,24 @@ def main():
     parser.add_argument("--offline", action="store_true", help="Use a warmed third-party Gradle cache")
     parser.add_argument("--rerun-tasks", action="store_true")
     parser.add_argument("--case", choices=["bom", "explicit", *NEGATIVE_CASES])
-    parser.add_argument("--real-aars", action="store_true", help="Publish and verify all six actual SDK AARs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--real-aars", action="store_true", help="Publish and verify all six actual SDK AARs")
+    mode.add_argument("--distribution", action="store_true",
+                      help="Verify the Maven ZIP and clean online/offline Gradle consumers")
     args = parser.parse_args()
-    if args.real_aars and args.case:
+    if (args.real_aars or args.distribution) and args.case:
         parser.error("--case applies to the synthetic policy fixtures")
     work = args.work.resolve()
     if work.is_relative_to(ROOT):
         parser.error("choose an output directory outside the source tree")
     work.mkdir(parents=True)
     gradle_options = {"offline": args.offline, "rerun": args.rerun_tasks}
+    if args.distribution:
+        from maven_distribution import verify_distribution
+
+        publish_all_libraries(work, gradle_options)
+        verify_distribution(work, VERSION, run_gradle, require_success, args.rerun_tasks)
+        return
     if args.real_aars:
         verify_real_aars(work, gradle_options)
         return
