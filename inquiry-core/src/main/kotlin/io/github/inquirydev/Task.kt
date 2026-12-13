@@ -383,12 +383,14 @@ data class TaskStep(
     constructor(
         stepId: Int, text: String, toolCallIds: List<String> = emptyList(),
         userQuestions: List<UserQuestion> = emptyList(), userAnswers: List<UserAnswer> = emptyList(),
-    ) : this(stepId, text, toolCallIds, userQuestions, userAnswers, emptyList(), false, null)
+        pendingHostUi: HostUiRequest? = null,
+    ) : this(stepId, text, toolCallIds, userQuestions, userAnswers, emptyList(), false, pendingHostUi)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
         stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds,
         userQuestions: List<UserQuestion> = this.userQuestions, userAnswers: List<UserAnswer> = this.userAnswers,
+        pendingHostUi: HostUiRequest? = this.pendingHostUi,
     ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
