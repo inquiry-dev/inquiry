@@ -19,16 +19,17 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 
-internal fun chooseUrlApp(
+internal fun chooseTargetApp(
     activity: Activity,
     host: String,
-    url: String,
+    details: String,
     candidates: List<UrlCandidate>,
     suggestedApp: String?,
     reply: (UrlCandidate?) -> Unit,
+    prompt: String = "Choose which app receives this link.",
 ): Dialog = UrlDialog(activity, host, "Choose an app", reply).apply {
-    label("Choose which app receives this link.")
-    detail(url)
+    label(prompt)
+    detail(details)
     val selectedApp = candidates.firstOrNull { it.packageName == suggestedApp }
     if (selectedApp != null) label("The model suggested ${selectedApp.packageName}. Confirm or choose another app.")
     val choices = RadioGroup(context)
@@ -48,15 +49,15 @@ internal fun chooseUrlApp(
     choices.setOnCheckedChangeListener { _, id -> confirm.isEnabled = id in byId }
 }
 
-internal fun grantUrlApp(
+internal fun grantTargetApp(
     activity: Activity,
     host: String,
-    url: String,
+    details: String,
     target: UrlCandidate,
     reply: (ApprovalScope?) -> Unit,
 ): Dialog = UrlDialog(activity, host, "Target App Grant", reply).apply {
     label("Allow $host to act on this app?")
-    target(target, url)
+    target(target, details)
     val choices = RadioGroup(context)
     panel.addView(choices)
     val scopes = listOf(ApprovalScope.Task to "This task", ApprovalScope.Always to "Always allow")
@@ -73,17 +74,61 @@ internal fun grantUrlApp(
     actions("Reject", "Grant access") { scopes[choices.checkedRadioButtonId]?.first }
 }
 
-internal fun confirmUrlTakeover(
+internal fun confirmTargetTakeover(
     activity: Activity,
     host: String,
-    url: String,
+    details: String,
     target: UrlCandidate,
     reply: (Unit?) -> Unit,
+    prompt: String = "Switch to this app and open the link?",
 ): Dialog = UrlDialog(activity, host, "Screen Takeover", reply).apply {
-    label("Switch to this app and open the link?")
-    target(target, url)
+    label(prompt)
+    target(target, details)
     label("Return to $host when you’re ready.")
     actions("Cancel", "Switch apps") { Unit }
+}
+
+internal fun approveDataTransfer(
+    activity: Activity,
+    host: String,
+    instruction: String,
+    target: UrlCandidate,
+    handoff: Handoff,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Data Transfer Approval", reply).apply {
+    label("Allow this app to receive the data below once?")
+    label("Receiving app").setTypeface(null, Typeface.BOLD)
+    recipient(target)
+    label("Original task").setTypeface(null, Typeface.BOLD)
+    detail(instruction.visibleText())
+    label("Data to transfer").setTypeface(null, Typeface.BOLD)
+    label("Proposed by the model. Original source unverified.", 14f)
+    for ((name, value) in handoff.fields) {
+        label(if (value.isEmpty()) "$name (empty)" else name, 14f)
+        if (value.isNotEmpty()) detail(value.visibleText())
+    }
+    val modelExplanation = handoff.proposal.modelExplanation
+    if (!modelExplanation.isNullOrBlank()) {
+        label("Model explanation", 14f).setTypeface(null, Typeface.BOLD)
+        detail(modelExplanation.take(512).visibleText() + if (modelExplanation.length > 512) "…" else "")
+    }
+    actions("Reject", "Allow once") { Unit }
+}
+
+private val hiddenTextTypes = setOf(
+    Character.FORMAT.toInt(), Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt(),
+)
+
+private fun String.visibleText() = buildString {
+    for (character in this@visibleText) {
+        when {
+            character == '\n' -> append(character)
+            character == '\\' -> append("\\\\")
+            character.isISOControl() || Character.getType(character) in hiddenTextTypes ->
+                append("\\u").append(character.code.toString(16).padStart(4, '0'))
+            else -> append(character)
+        }
+    }
 }
 
 private class UrlDialog<T : Any>(
@@ -94,6 +139,7 @@ private class UrlDialog<T : Any>(
 ) : Dialog(activity) {
     private val ink = Color.rgb(25, 40, 55)
     private val accent = Color.rgb(0, 94, 101)
+    private var blockedTouch = false
     val panel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(24), dp(22), dp(24), dp(18))
@@ -117,8 +163,21 @@ private class UrlDialog<T : Any>(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) blockedTouch = false
+        if (blockedTouch) return true
         val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
-        if (event.flags and obscured != 0) return true
+        if (event.flags and obscured != 0) {
+            // Cancel a press started before an overlay appeared, then ignore the rest of that gesture.
+            blockedTouch = true
+            val cancel = MotionEvent.obtain(event)
+            try {
+                cancel.action = MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+            } finally {
+                cancel.recycle()
+            }
+            return true
+        }
         return super.dispatchTouchEvent(event)
     }
 
@@ -138,12 +197,16 @@ private class UrlDialog<T : Any>(
         panel.addView(this)
     }
 
-    fun target(app: UrlCandidate, url: String) {
+    fun recipient(app: UrlCandidate) {
         label(app.packageName, 18f).apply {
             textDirection = View.TEXT_DIRECTION_LTR
             setTypeface(null, Typeface.BOLD)
         }
         label("App name: ${app.label}", 14f)
+    }
+
+    fun target(app: UrlCandidate, url: String) {
+        recipient(app)
         detail(url)
     }
 

@@ -31,7 +31,7 @@ data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostU
     fun copy(id: String = this.id, toolCallId: String = this.toolCallId) = HostUiRequest(id, toolCallId, kind)
 }
 
-enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover }
+enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover, DataTransferApproval, FileSelection }
 
 /** Attach an eligible Activity in onResume and detach it before leaving onPause. */
 class HostUi internal constructor() {
@@ -98,14 +98,14 @@ private suspend fun HostUiCall.awaitForeground(notify: (() -> (() -> Unit))? = n
     return attached
 }
 
-private suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend () -> T): T {
+internal suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend (HostUiRequest) -> T): T {
     val step = task.state.value.step
     val clock = checkNotNull(currentCoroutineContext()[ToolClock])
     val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind)
     clock.pause()
     try {
         task.publish(TaskEvent.HostUiRequested(request, step))
-        val reply = block()
+        val reply = block(request)
         task.publish(TaskEvent.HostUiReturned(request, step))
         return reply
     } finally {
@@ -124,29 +124,43 @@ internal suspend fun <T : Any> HostUiCall.targetPrompt(
     withContext(Dispatchers.Main.immediate) {
         var choice: HostChoice<T>? = null
         while (choice == null) {
-            val attached = awaitForeground(notify)
-            choice = waitForUser(kind) {
-                if (ui.current() !== attached) null
-                else coroutineScope {
-                    val owner = currentCoroutineContext().job
-                    val answer = CompletableDeferred<HostChoice<T>>()
-                    val departure = async(start = CoroutineStart.UNDISPATCHED) { ui.awaitDeparture(attached) }
-                    val dialog = prompt(attached.activity) {
-                        if (owner.isActive && ui.current() === attached) answer.complete(HostChoice(attached, it))
-                    }
-                    try {
-                        dialog.show()
-                        select {
-                            answer.onAwait { it }
-                            departure.onAwait { null }
-                        }
-                    } finally {
-                        departure.cancel()
-                        dialog.dismiss()
-                    }
-                }
-            }
+            choice = promptOnScreen(awaitForeground(notify), kind, prompt)
         }
         choice
+    }
+}
+
+/** An approval after Screen Takeover is valid only on the screen that confirmed the switch. */
+internal suspend fun <T : Any> HostUiCall.targetPromptOn(
+    screen: HostUi.Screen,
+    kind: HostUiKind,
+    prompt: (Activity, (T?) -> Unit) -> Dialog,
+): HostChoice<T>? = lock.withLock {
+    withContext(Dispatchers.Main.immediate) { promptOnScreen(screen, kind, prompt) }
+}
+
+private suspend fun <T : Any> HostUiCall.promptOnScreen(
+    attached: HostUi.Screen,
+    kind: HostUiKind,
+    prompt: (Activity, (T?) -> Unit) -> Dialog,
+): HostChoice<T>? = waitForUser(kind) {
+    if (ui.current() !== attached) return@waitForUser null
+    coroutineScope {
+        val owner = currentCoroutineContext().job
+        val answer = CompletableDeferred<HostChoice<T>>()
+        val departure = async(start = CoroutineStart.UNDISPATCHED) { ui.awaitDeparture(attached) }
+        val dialog = prompt(attached.activity) {
+            if (owner.isActive && ui.current() === attached) answer.complete(HostChoice(attached, it))
+        }
+        try {
+            dialog.show()
+            select {
+                answer.onAwait { it }
+                departure.onAwait { null }
+            }
+        } finally {
+            departure.cancel()
+            dialog.dismiss()
+        }
     }
 }

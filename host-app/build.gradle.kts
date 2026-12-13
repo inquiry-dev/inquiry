@@ -34,6 +34,11 @@ android {
             it.systemProperty("weeklyPdfOutput", path)
         }
     }
+
+    sourceSets {
+        getByName("test").java.directories.add("src/handoffFixture/java")
+        getByName("androidTest").java.directories.add("src/handoffFixture/java")
+    }
 }
 
 dependencies {

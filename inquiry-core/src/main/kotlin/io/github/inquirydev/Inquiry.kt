@@ -41,7 +41,7 @@ class Inquiry private constructor(
         connectivity: Flow<Boolean>,
     ) : this(null, modelClients, recordDirectory, emptySet(), connectivity)
 
-    /** Enable Android content documents and URL tools for the Host App. */
+    /** Enable Android content documents, picker tools and app handoffs for the Host App. */
     constructor(context: Context, modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
         this(context, modelClients, emptySet(), recordDirectory)
 
@@ -59,7 +59,11 @@ class Inquiry private constructor(
     val authorizations = queue.records.authorizations.forTargetApps(context?.noBackupFilesDir)
     val traces: Traces = queue.records.traces
     val conversations = Conversations(queue, context?.contentResolver)
-    val tools = HostTools(conversations, context?.let { UrlTools(it, fixedUrls, authorizations) })
+    val tools = HostTools(
+        conversations,
+        context?.let { UrlTools(it, fixedUrls, authorizations) },
+        context?.let { DocumentTools(it, authorizations) },
+    )
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
 
     init {

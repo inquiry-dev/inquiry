@@ -1,18 +1,9 @@
 package io.github.inquirydev
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
-import android.net.Uri
-import java.net.URI
-import java.net.URISyntaxException
 import java.security.MessageDigest
 import java.util.Base64
 import kotlin.coroutines.coroutineContext
@@ -22,19 +13,26 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal const val OPEN_URL = "open_url"
+internal val unconfirmedHandoff = handoffResult("unconfirmed")
+internal val rejectedDataTransfer = handoffResult("rejected", rejected = true)
+internal class DataTransferRejected : Exception()
 
-internal val unconfirmedUrlHandoff = ToolResult(buildJsonObject {
-    put("status", "unconfirmed")
-    put("candidates", JsonNull)
-})
+private fun handoffResult(status: String, rejected: Boolean = false) = ToolResult(
+    buildJsonObject {
+        put("status", status)
+        put("candidates", JsonNull)
+    },
+    rejected = rejected,
+)
 
 @Serializable
 internal enum class UrlStatus {
+    @SerialName("completed") Completed,
     @SerialName("available") Available,
     @SerialName("unconfirmed") Unconfirmed,
     @SerialName("cancelled") Cancelled,
@@ -67,10 +65,7 @@ internal class UrlTools(
     private val authorizations: Authorizations,
 ) {
     @Serializable
-    private data class Open(val url: String, val suggestedApp: String? = null)
-
-    @Serializable
-    private data class Find(val action: String, val url: String)
+    private data class Find(val action: String, val url: String? = null, val mimeType: String? = null)
 
     @Serializable
     private data class App(val packageName: String, val label: String)
@@ -78,79 +73,149 @@ internal class UrlTools(
     @Serializable
     private data class Result(val status: UrlStatus, val candidates: List<App>? = null)
 
-    fun install(tools: HostTools) {
+    fun install(tools: HostTools, documents: DocumentTools?) {
         tools.register<Find, Result>(
             "find_apps_for_action",
-            "Find eligible Target Apps for action open_url and this exact URL. App labels come from those apps.",
-        ) { find(it) }
-        tools.register<Open, Result>(
+            "Find eligible Target Apps for open_url, share_text, compose_email, compose_sms, dial, open_map, " +
+                "pick_content, open_document, or create_document. For open_url, supply the exact URL. " +
+                "For document actions, supply the MIME type.",
+        ) { find(it, documents) }
+        tools.register<OpenUrl, Result>(
             OPEN_URL,
-            "Open an exact User-provided URL or a fixed page. suggestedApp can only preselect an eligible app. " +
-                "An unconfirmed result means the app was opened without a result from it.",
-        ) { Result(open(it)) }
+            "Open an HTTP or HTTPS URL. URLs other than fixed pages and exact User-provided links require " +
+                "one-time approval. suggestedApp can only preselect an eligible app. " +
+                "Ask the User to confirm any outcome that later work depends on.",
+        ) { Result(openUrl(it)) }
+        tools.registerHandoff<ShareText>(HandoffAction.ShareText, "Open an app with text to share.", ShareText::handoff)
+        tools.registerHandoff<ComposeEmail>(HandoffAction.ComposeEmail,
+            "Open an email draft for the User. The User sends it.", ComposeEmail::handoff)
+        tools.registerHandoff<ComposeSms>(HandoffAction.ComposeSms,
+            "Open an SMS draft for the User. The User sends it.", ComposeSms::handoff)
+        tools.registerHandoff<Dial>(HandoffAction.Dial,
+            "Open a dialer with the requested number. The User places the call.", Dial::handoff)
+        tools.registerHandoff<OpenMap>(HandoffAction.OpenMap, "Open a map with the supplied query.", OpenMap::handoff)
     }
 
-    private suspend fun find(input: Find): Result {
-        if (input.action != OPEN_URL) return Result(UrlStatus.Unavailable)
+    private inline fun <reified A : Any> HostTools.registerHandoff(
+        action: HandoffAction,
+        description: String,
+        crossinline prepare: (A) -> Handoff?,
+    ) {
+        register<A, Result>(action.toolName, "$description One-time approval is required. " +
+            "Ask the User to confirm any outcome that later work depends on.") { input ->
+            Result(prepare(input)?.let { open(it) } ?: UrlStatus.Rejected)
+        }
+    }
+
+    private suspend fun find(input: Find, documents: DocumentTools?): Result {
         val task = checkNotNull(coroutineContext[HostUiCall]).task
         val request = task.initial.request
-        if (outsideScope(request)) return Result(UrlStatus.Rejected)
-        val url = verifiedUrl(request, input.url) ?: return Result(UrlStatus.Rejected)
-        val candidates = candidates(request, url, task.checkpoint.urlTarget)
+        if (input.action in request.disabledHostTools) return Result(UrlStatus.Unavailable)
+        val action = HandoffAction.entries.firstOrNull { it.toolName == input.action }
+        if (action == null) {
+            val found = documents?.find(input.action, input.mimeType) ?: return Result(UrlStatus.Unavailable)
+            return Result(found.first, found.second?.map { App(it.packageName, it.label) })
+        }
+        if (outsideTargetScope(request, input.action)) return Result(UrlStatus.Rejected)
+        val intent = if (action == HandoffAction.OpenUrl) {
+            val url = input.url?.let(::webUrl) ?: return Result(UrlStatus.Rejected)
+            action.intent(url)
+        } else action.intent()
+        val candidates = candidates(request, action, intent, task.checkpoint.targetFor(action))
             .distinctBy { it.packageName }.map { App(it.packageName, it.label) }
         return if (candidates.isEmpty()) Result(UrlStatus.Unavailable)
         else Result(UrlStatus.Available, candidates)
     }
 
-    private suspend fun open(input: Open): UrlStatus {
+    private suspend fun openUrl(input: OpenUrl): UrlStatus {
+        val request = checkNotNull(coroutineContext[HostUiCall]).task.initial.request
+        val fixed = input.url in fixedUrls || input.url in request.directUrls
+        if (!fixed && input.url.length > MAX_TRANSFER_LENGTH) return UrlStatus.Rejected
+        val uri = webUrl(input.url) ?: return UrlStatus.Rejected
+        val action = HandoffAction.OpenUrl
+        return open(Handoff(action, action.intent(uri), listOf("URL" to input.url), input, fixed))
+    }
+
+    private suspend fun open(handoff: Handoff): UrlStatus {
         val call = checkNotNull(coroutineContext[HostUiCall])
         val task = call.task
         val request = task.initial.request
-        if (outsideScope(request)) return UrlStatus.Rejected
-        val url = verifiedUrl(request, input.url) ?: return UrlStatus.Rejected
-        task.declinedUrls[input.url]?.let { return it }
+        val action = handoff.action
+        if (outsideTargetScope(request, action.toolName)) return UrlStatus.Rejected
+        if (!handoff.fixedUrl && handoff.fields.any { !Charsets.UTF_8.newEncoder().canEncode(it.second) }) {
+            return UrlStatus.Rejected
+        }
+        val key = handoff.rejectionKey()
+        if (key in task.checkpoint.rejectedTransfers) throw DataTransferRejected()
+        task.declinedHandoffs[key]?.let { return it }
         fun declined(status: UrlStatus): UrlStatus {
-            task.declinedUrls[input.url] = status
+            task.declinedHandoffs[key] = status
             return status
         }
 
-        val notify = { notifyForeground(call) }
-        val eligible = candidates(request, url, task.checkpoint.urlTarget).distinctBy { it.packageName }
+        fun candidates(locked: UrlTarget?) = candidates(request, action, handoff.intent, locked)
+        val notify = { notifyForeground(call, action) }
+        val eligible = candidates(task.checkpoint.targetFor(action)).distinctBy { it.packageName }
         val target = when (eligible.size) {
             0 -> return UrlStatus.Unavailable
             1 -> eligible.single()
             else -> call.targetPrompt<UrlCandidate>(HostUiKind.AppSelection, notify) { activity, reply ->
-                chooseUrlApp(activity, hostLabel(), input.url, eligible, input.suggestedApp, reply)
+                chooseTargetApp(activity, hostLabel(), handoff.description, eligible, handoff.proposal.suggestedApp, reply,
+                    prompt = if (action == HandoffAction.OpenUrl) "Choose which app receives this link."
+                    else "Choose which app handles this request.")
             }.value ?: return declined(UrlStatus.Cancelled)
         }
         val identity = target.identity
-        task.lockUrlTarget(identity)
-        if (candidates(request, url, identity).isEmpty()) return UrlStatus.Unavailable
+        task.lockHandoffTarget(action, identity)
+        if (candidates(identity).isEmpty()) return UrlStatus.Unavailable
         if (!authorizations.allowsTargetApp(target, task.id)) {
             val choice = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, notify) { activity, reply ->
-                    grantUrlApp(activity, hostLabel(), input.url, target, reply)
+                    grantTargetApp(activity, hostLabel(), handoff.description, target, reply)
                 }
             }?.value ?: return declined(UrlStatus.Rejected)
-            if (candidates(request, url, identity).isEmpty()) return UrlStatus.Unavailable
-            authorizations.rememberTargetApp(target, choice, task.id)
+            if (candidates(identity).isEmpty()) return UrlStatus.Unavailable
+            authorizations.rememberTargetApp(target, choice, task.id, action.toolName)
         }
 
         while (true) {
             val takeover = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, notify) { activity, reply ->
-                confirmUrlTakeover(activity, hostLabel(), input.url, target, reply)
+                confirmTargetTakeover(activity, hostLabel(), handoff.description, target, reply,
+                    prompt = if (action == HandoffAction.OpenUrl) "Switch to this app and open the link?"
+                    else "Switch to this app?")
             }
             if (takeover.value == null) return declined(UrlStatus.Cancelled)
+            if (!handoff.fixedUrl) {
+                if (candidates(identity).isEmpty()) return UrlStatus.Unavailable
+                val approval = withTimeoutOrNull(request.approvalTimeoutMillis) {
+                    val choice = call.targetPromptOn<Unit>(takeover.screen, HostUiKind.DataTransferApproval) { activity, reply ->
+                        approveDataTransfer(activity, hostLabel(), request.instruction, target, handoff, reply)
+                    }
+                    when {
+                        choice == null -> DataApproval.Departed
+                        choice.value == null -> DataApproval.Rejected
+                        else -> DataApproval.Allowed
+                    }
+                } ?: DataApproval.Rejected
+                when (approval) {
+                    DataApproval.Departed -> continue
+                    DataApproval.Rejected -> {
+                        task.rejectTransfer(key)
+                        throw DataTransferRejected()
+                    }
+                    DataApproval.Allowed -> Unit
+                }
+            }
             val status = authorizations.withTargetGrant(target, task.id) {
                 when {
                     call.ui.current() !== takeover.screen -> null
-                    candidates(request, url, identity).isEmpty() -> UrlStatus.Unavailable
+                    candidates(identity).isEmpty() -> UrlStatus.Unavailable
                     else -> {
                         coroutineContext.ensureActive()
-                        launch(takeover.screen.activity, url, target).also {
+                        launch(takeover.screen.activity, handoff.intent, target).also {
                             if (it == UrlStatus.Unconfirmed) {
                                 // Once Android accepts the dispatch, a cancellation cannot erase it.
-                                withContext(NonCancellable) { task.urlLaunched() }
+                                withContext(NonCancellable) { task.handoffLaunched(action) }
                             }
                         }
                     }
@@ -163,70 +228,18 @@ internal class UrlTools(
 
     private class Dispatch(val result: UrlStatus?)
 
-    private fun verifiedUrl(request: TaskRequest, value: String): Uri? {
-        if (value !in fixedUrls && value !in request.directUrls) return null
-        val uri = try {
-            URI(value)
-        } catch (_: URISyntaxException) {
-            return null
-        }
-        if (uri.scheme !in setOf("https", "http") || uri.host == null || uri.rawUserInfo != null ||
-            uri.port > 65535 || value.any { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
-        ) return null
-        return Uri.parse(value)
+    private enum class DataApproval { Departed, Rejected, Allowed }
+
+    private fun Handoff.rejectionKey(): String {
+        val transfer = Json.encodeToString(listOf(action.toolName) + fields.map { it.second })
+        return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(transfer.toByteArray()))
     }
 
-    private fun outsideScope(request: TaskRequest): Boolean {
-        val allowed = request.allowedApps ?: return false
-        val selected = request.targetApps[OPEN_URL]
-        return allowed.isEmpty() || (selected != null && selected !in allowed)
-    }
+    private fun candidates(request: TaskRequest, action: HandoffAction, intent: Intent, locked: UrlTarget?) =
+        targetCandidates(context, intent, request.allowedApps, request.targetApps[action.toolName], locked)
 
-    private fun intent(url: Uri) = Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE)
-
-    @Suppress("DEPRECATION")
-    private fun candidates(request: TaskRequest, url: Uri, locked: UrlTarget?): List<UrlCandidate> {
-        val selected = locked?.packageName ?: request.targetApps[OPEN_URL]
-        val manager = context.packageManager
-        val lockedInfo = if (locked == null) null else packageInfo(manager, locked.packageName) ?: return emptyList()
-        val scoped = intent(url).setPackage(selected)
-        return manager.queryIntentActivities(scoped, PackageManager.MATCH_DEFAULT_ONLY).mapNotNull { result ->
-            val activity = result.activityInfo ?: return@mapNotNull null
-            val app = activity.applicationInfo ?: return@mapNotNull null
-            if (activity.packageName == context.packageName ||
-                (selected != null && selected != activity.packageName) ||
-                request.allowedApps?.contains(activity.packageName) == false ||
-                !activity.exported || !activity.enabled || !app.enabled ||
-                app.flags and ApplicationInfo.FLAG_SUSPENDED != 0 ||
-                (activity.permission != null &&
-                    context.checkSelfPermission(activity.permission) != PackageManager.PERMISSION_GRANTED)
-            ) return@mapNotNull null
-
-            val info = lockedInfo ?: packageInfo(manager, activity.packageName) ?: return@mapNotNull null
-            val signatures = info.signatures?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val digest = MessageDigest.getInstance("SHA-256")
-            val signer = signatures.map { Base64.getEncoder().encodeToString(digest.digest(it.toByteArray())) }
-                .sorted().joinToString(",")
-            val candidate = UrlCandidate(
-                ComponentName(activity.packageName, activity.name),
-                app.loadLabel(manager).toString().replace(untrustedLabelCharacters, " ").trim().take(100),
-                "${app.uid}:${info.firstInstallTime}:$signer",
-                info.lastUpdateTime,
-            )
-            candidate.takeIf { locked == null || locked == it.identity }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun packageInfo(manager: PackageManager, packageName: String) = try {
-        // Android returns the original signing identity after a verified key rotation.
-        manager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
-    } catch (_: PackageManager.NameNotFoundException) {
-        null
-    }
-
-    private fun launch(activity: Context, url: Uri, target: UrlCandidate): UrlStatus = try {
-        activity.startActivity(intent(url).setComponent(target.component))
+    private fun launch(activity: Context, intent: Intent, target: UrlCandidate): UrlStatus = try {
+        activity.startActivity(Intent(intent).setComponent(target.component))
         UrlStatus.Unconfirmed
     } catch (_: ActivityNotFoundException) {
         UrlStatus.Unavailable
@@ -236,30 +249,7 @@ internal class UrlTools(
 
     private fun hostLabel() = context.applicationInfo.loadLabel(context.packageManager).toString()
 
-    private fun notifyForeground(call: HostUiCall): () -> Unit {
-        val returnIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return {}
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return {}
-        if (!manager.areNotificationsEnabled()) return {}
-        val channel = "inquiry-target-app"
-        val tag = "inquiry-target-app/${call.task.id}"
-        manager.createNotificationChannel(NotificationChannel(channel, "Return to Inquiry", NotificationManager.IMPORTANCE_DEFAULT))
-        val pending = PendingIntent.getActivity(context, 0, returnIntent, PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(context, channel)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Return to ${hostLabel()}")
-            .setContentText("Review your pending request to open a link.")
-            .setContentIntent(pending)
-            .setAutoCancel(true)
-            .build()
-        try {
-            manager.notify(tag, 1, notification)
-        } catch (_: SecurityException) {
-            // The Host App may lose notification permission while the Task is running.
-        }
-        return { manager.cancel(tag, 1) }
-    }
-
-    private companion object {
-        val untrustedLabelCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
-    }
+    private fun notifyForeground(call: HostUiCall, action: HandoffAction): () -> Unit =
+        notifyTargetForeground(context, call.task.id, if (action == HandoffAction.OpenUrl)
+            "Review your pending request to open a link." else "Review your pending app handoff.")
 }

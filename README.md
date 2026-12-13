@@ -21,7 +21,7 @@ Tap **Start background review** to try a [foreground service with question and s
 
 Tap **Start process recovery demo** to try an interrupted tool with a visible counter. Follow the [Android process recovery procedure](docs/process-recovery.md) to inspect the saved Task and resume it explicitly.
 
-See [Open a link in another app](docs/open-url.md) for the Android SDK's URL tools and user authorization flow.
+See [Open content in another app](docs/open-url.md) for the Android SDK's handoff tools and approval flow.
 
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 
@@ -180,6 +180,12 @@ inquiry.tools.register<ExportNotes, FileRef>("export_notes", "Save notes as text
 `create` streams to SDK storage and returns a FileRef after the write completes. A FileRef contains an opaque `id`, a display `name`, `mimeType`, and `sizeBytes` when known. A completed Task reports its generated IDs in `fileIds`. A later Task in the same Conversation can pass an ID to `openRead`. Close the stream from `FileReadResult.Opened` after reading it.
 
 `register(file, mimeType)` keeps a reference to a Host App file. For Android documents, construct Inquiry with the application context and use `register(uri, name, mimeType)` with a readable `content:` URI. Pass `persistReadPermission = true` when the picker grants persistable read access. Persisted URI grants belong to the Host App. The SDK checks actual access on each open, including after a follow-up or reopening the record directory. If access is lost and `openRead` returns `NeedsReselection`, register the selected document again to get a new ID. Keep paths and URIs out of tool arguments and results.
+
+On Android, structured model clients can call `pick_content` or `open_document` with a `mimeType`, or `create_document` with a `mimeType` and a suggested filename in `name`. The Host App attaches its resumed Activity through `inquiry.tools.hostUi`. The SDK checks the Task's `allowedApps` and `targetApps`, asks for any required Target App Grant, and shows a cancellable Screen Takeover prompt before opening the picker. An optional `suggestedApp` only preselects an eligible option. Use `find_apps_for_action` with the action name and MIME type to query eligible handlers.
+
+A picker result with `status: "completed"` carries a `file` containing FileRef metadata. `pick_content` imports a copy into the Conversation. `open_document` retains the chosen document's read grant. `create_document` retains a writable destination and returns `contentWritten: false`. A Host Tool can call `ConversationFiles.writeDocument(id) { output -> … }` to write that destination later. A revoked document grant requires a fresh selection and a new File ID. Sharing the selected file requires separate Approval.
+
+`pendingHostUi.kind` is `FileSelection` while the SDK waits for Android's result. This wait pauses the tool timeout, and the Task deadline and cancellation still apply. Dismissing the picker returns `cancelled` to the model so the Task can continue. If the process stops while a picker is open, the saved Task shows the interrupted call and requires explicit resume. The SDK discards late results from expired or interrupted requests.
 
 Task completion keeps File IDs available. `files.release(id)` discards one ID and deletes SDK-created content. External originals stay with their owner. `inquiry.conversations.close(conversationId)` releases all IDs and blocks future follow-ups. It returns `Unfinished` while a Task is queued, running, waiting, or saved without a terminal result. Closed Conversation records are readable until `inquiry.conversations.deleteHistory(conversationId)` removes them.
 
