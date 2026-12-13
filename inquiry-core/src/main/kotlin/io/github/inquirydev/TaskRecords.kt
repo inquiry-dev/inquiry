@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /** Only Task data crosses this boundary. Factories, UI objects and exceptions stay in memory. */
 internal class TaskRecords(private val directory: File?) {
@@ -23,21 +24,26 @@ internal class TaskRecords(private val directory: File?) {
 
     class WriteFailure(cause: IOException) : IOException(cause)
 
-    private val memory = ConcurrentHashMap<String, TaskRecord>()
+    private val memory = ConcurrentHashMap<String, SavedTask>()
     private val deletedSuccessors = mutableSetOf<String>()
     private val json = Json { ignoreUnknownKeys = true }
 
-    private suspend fun all(): List<TaskRecord> =
+    private suspend fun allSaved(): List<SavedTask> =
         if (directory == null) {
             memory.values.toList()
         } else withContext(Dispatchers.IO) {
             directory.listFiles().orEmpty().mapNotNull { file ->
                 if (file.extension != "json") return@mapNotNull null
-                read(file.nameWithoutExtension)
+                readSaved(file.nameWithoutExtension)
             }
         }
 
-    suspend fun unfinished(): List<TaskRecord> = all().filter { it.result == null }.sortedBy { it.queueOrder }
+    private suspend fun all(): List<TaskRecord> = allSaved().map { it.record }
+
+    suspend fun unfinishedSaved(): List<SavedTask> =
+        allSaved().filter { it.record.result == null }.sortedBy { it.record.queueOrder }
+
+    suspend fun unfinished(): List<TaskRecord> = unfinishedSaved().map { it.record }
 
     suspend fun hasConversation(id: String): Boolean =
         isFileId(id) && read(id)?.let { it.conversationId == id && it.previousTaskId == null } == true
@@ -123,7 +129,9 @@ internal class TaskRecords(private val directory: File?) {
         val fileAccess = Any()
     }
 
-    suspend fun read(id: String): TaskRecord? {
+    suspend fun read(id: String): TaskRecord? = readSaved(id)?.record
+
+    suspend fun readSaved(id: String): SavedTask? {
         if (directory == null) return memory[id]
         if (!id.matches(Regex("[0-9a-f-]{36}"))) return null
         return withContext(Dispatchers.IO) {
@@ -133,7 +141,11 @@ internal class TaskRecords(private val directory: File?) {
                     if (!file.isFile) return@withContext null
                     file.readText()
                 }
-                json.decodeFromString<TaskRecord>(contents).takeIf { it.id == id }
+                val data = json.decodeFromString<JsonObject>(contents)
+                val record = json.decodeFromJsonElement(TaskRecord.serializer(), data)
+                if (record.id != id) return@withContext null
+                val checkpoint = data["checkpoint"]?.let { json.decodeFromJsonElement(TaskCheckpoint.serializer(), it) }
+                SavedTask(record, checkpoint)
             } catch (_: IOException) {
                 null
             } catch (_: SerializationException) {
@@ -185,12 +197,18 @@ internal class TaskRecords(private val directory: File?) {
         else synchronized(fileAccess) { Files.deleteIfExists(directory.resolve("$id.json").toPath()) }
     }
 
-    suspend fun save(record: TaskRecord) {
+    suspend fun save(record: TaskRecord, checkpoint: TaskCheckpoint? = null) {
         if (directory == null) {
-            memory[record.id] = record
+            memory[record.id] = SavedTask(record, checkpoint)
             return
         }
-        withContext(Dispatchers.IO) { replace(record.id, json.encodeToString(record)) }
+        withContext(Dispatchers.IO) {
+            val data = json.encodeToJsonElement(TaskRecord.serializer(), record) as JsonObject
+            val saved = if (checkpoint == null) data else JsonObject(
+                data + ("checkpoint" to json.encodeToJsonElement(TaskCheckpoint.serializer(), checkpoint)),
+            )
+            replace(record.id, saved.toString())
+        }
     }
 
     private fun replace(id: String, contents: String) {

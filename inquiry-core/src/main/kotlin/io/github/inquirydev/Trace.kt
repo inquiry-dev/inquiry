@@ -32,7 +32,7 @@ enum class SpanOperation { Task, Step, Model, Tool, Wait, HostOperation }
 enum class SpanStatus { Running, Succeeded, Failed, Cancelled, LimitReached, Interrupted }
 enum class SpanError {
     PartialResponse, ToolFailure, ToolTimeout, Rejected, Interrupted,
-    ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired,
+    ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired, RecoveryUnavailable,
 }
 enum class WaitReason { Retry, Question, Queue, Approval, HostUi }
 enum class ToolOperation { Database, Network }
@@ -71,7 +71,7 @@ data class Span(
     val toolOperation: ToolOperation? = null,
 )
 
-internal class TaskTrace(private val id: String, private val store: Traces?) {
+internal class TaskTrace(private val id: String, private val store: Traces?, recovering: Boolean = false) {
     private val spans = mutableListOf<Span>()
     private val starts = mutableMapOf<Int, TimeSource.Monotonic.ValueTimeMark>()
     private val mutex = Mutex()
@@ -80,6 +80,7 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
     private var tool: Int? = null
     private var wait: Int? = null
     private var handlerStarted = false
+    private var incomplete = false
 
     private fun open(
         operation: SpanOperation,
@@ -124,17 +125,31 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
                 return@withLock null
             }
             val value = change()
-            store.save(Trace(id, spans.toList()))
+            store.save(Trace(id, spans.toList(), incomplete))
             if (starts.isEmpty()) spans.clear()
             value
         }
     }
 
     init {
-        if (store?.retention?.enabled == true) {
+        if (!recovering && store?.retention?.enabled == true) {
             open(SpanOperation.Task, null)
             store.begin(Trace(id, spans.toList()))
         }
+    }
+
+    suspend fun restore() {
+        if (store?.retention?.enabled != true) return
+        val previous = store.get(id)
+        incomplete = previous?.incomplete == true
+        if (previous == null || previous.spans.isEmpty()) {
+            open(SpanOperation.Task, null)
+        } else {
+            spans += previous.spans
+            spans[0] = spans[0].copy(status = SpanStatus.Running, error = null, durationMillis = null)
+            starts[0] = TimeSource.Monotonic.markNow()
+        }
+        store.begin(Trace(id, spans.toList(), incomplete))
     }
 
     suspend fun queued() = update {
@@ -151,7 +166,12 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
         wait = null
         close(step)
         step = open(SpanOperation.Step, 0, stepId)
-        model = open(SpanOperation.Model, step, client = client.identifier(), attempt = attempt)
+        val previous = spans.lastOrNull { it.operation == SpanOperation.Model && it.stepId == stepId }?.attempt ?: 0
+        model = open(SpanOperation.Model, step, client = client.identifier(), attempt = maxOf(attempt, previous + 1))
+    }
+
+    suspend fun continueStep(stepId: Int) = update {
+        step = open(SpanOperation.Step, 0, stepId)
     }
 
     suspend fun modelFinished(usage: TokenUsage) = update {
@@ -237,6 +257,7 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
             TaskResult.Failed.Reason.ModelClientFailure -> SpanError.ModelClientFailure
             TaskResult.Failed.Reason.RecordUnavailable -> SpanError.RecordUnavailable
             TaskResult.Failed.Reason.QuestionExpired -> SpanError.QuestionExpired
+            TaskResult.Failed.Reason.RecoveryUnavailable -> SpanError.RecoveryUnavailable
             null -> null
         }
         // A stopped handler may already have committed a side effect.

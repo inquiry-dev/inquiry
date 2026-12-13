@@ -226,7 +226,9 @@ class HostTools internal constructor(private val conversations: Conversations?) 
         val action = name to arguments
         if (action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
         val approval = entry.approval
-        if (approval.mode == Approval.Required && !task.authorizations.allows(entry, task.id)) {
+        if (approval.mode == Approval.Required &&
+            (task.checkpoint.renewApproval || !task.authorizations.allows(entry, task.id))
+        ) {
             val message = try {
                 approval.fixed ?: approval.message?.invoke(arguments) ?: entry.definition.description
             } catch (_: Exception) {
@@ -242,12 +244,14 @@ class HostTools internal constructor(private val conversations: Conversations?) 
                 return ToolResult(error = "Rejected", rejected = true)
             }
         }
-        return task.trace.handler { execute(task, name, arguments, entry) }
+        return task.trace.handler { execute(task, call, arguments, entry) }
     }
 
-    private suspend fun execute(task: TaskHandle, name: String, arguments: JsonObject, entry: Entry): ToolResult {
-        if (synchronized(this) { entries[name] !== entry }) return ToolResult(error = "Tool not found")
+    private suspend fun execute(task: TaskHandle, call: ToolCall, arguments: JsonObject, entry: Entry): ToolResult {
+        if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
         currentCoroutineContext().ensureActive()
+        task.markHandlerStarted(call)
+        if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
         return try {
             runHandler(entry.timeoutMillis) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)
