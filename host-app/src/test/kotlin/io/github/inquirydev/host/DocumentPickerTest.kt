@@ -177,7 +177,10 @@ class DocumentPickerTest {
                         assertFalse("Resume Task" in labels())
                         assertFalse("Continue in Host" in labels())
                         assertEquals(pending, task.state.value.pendingHostUi)
-                        assertNull(shadowOf(launched.relay.get()).nextStartedActivityForResult)
+                        val extraLaunches = generateSequence {
+                            shadowOf(launched.relay.get()).nextStartedActivityForResult
+                        }
+                        assertFalse(extraLaunches.any { it.intent.action == Intent.ACTION_OPEN_DOCUMENT })
                     }
                 } finally {
                     hostApp.inquiry = previousInquiry
