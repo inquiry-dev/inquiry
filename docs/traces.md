@@ -127,8 +127,9 @@ inquiry.traces.retention = TraceRetention(enabled = false) // Stop collecting ne
 ```
 
 Use `inquiry.traces.delete(id)` or `inquiry.traces.clear()` to remove diagnostics
-without changing Task records or stopping work. Deleting a live Trace prevents
-further snapshots for that Task. To remove a finished Task and its Trace
+without changing Task records or stopping work. Deleting a live or interrupted
+Trace prevents further snapshots for that Task, including after manual resume.
+To remove a finished Task and its Trace
 together, use `inquiry.delete(id)`. Delete a conversation's Tasks from newest to
 oldest so retained follow-ups keep their history. Deleting a follow-up does
 not reopen its predecessor for a new follow-up.

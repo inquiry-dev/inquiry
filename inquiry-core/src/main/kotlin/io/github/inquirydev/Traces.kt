@@ -160,6 +160,14 @@ class Traces internal constructor(private val directory: File?) {
         live[trace.taskId] = MutableStateFlow(trace.snapshot())
     }
 
+    internal suspend fun resumeRecording(id: String): Trace? = lock.withLock {
+        if (!retention.enabled) return null
+        val previous = read(id)?.takeIf { it.spans.isNotEmpty() } ?: return null
+        val spans = previous.spans.toMutableList()
+        spans[0] = spans[0].copy(status = SpanStatus.Running, error = null, durationMillis = null)
+        previous.copy(spans = spans, finishedAtEpochMillis = null).also(::begin)
+    }
+
     internal fun recording(id: String) = live.containsKey(id)
 
     /** Emit the latest complete snapshot and follow changes until completion or deletion. */

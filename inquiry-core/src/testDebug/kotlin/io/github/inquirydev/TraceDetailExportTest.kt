@@ -9,10 +9,12 @@ import java.io.File
 import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,6 +101,69 @@ class TraceDetailExportTest {
         val saved = entries.getValue("screenshots/1.png")
         assertEquals(listOf(137, 80, 78, 71), saved.take(4).map { it.toInt() and 255 })
         assertEquals(10, saved[19].toInt()) // PNG IHDR width, big endian
+    }
+
+    @Test(timeout = 30_000)
+    fun resumedExportsKeepReviewedDetailsLinkedToTheInterruptedTool() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val original = Inquiry(mapOf("local" to {
+            ToolModelClient { _, emit ->
+                emit(ModelOutput.Call(ToolCall("CREDENTIAL_CANARY", "lookup",
+                    """{"public":"permitted argument","private":"CREDENTIAL_CANARY"}""")))
+                TokenUsage(1, 1)
+            }
+        }), records)
+        enable(original, TraceLevel.Full)
+        original.tools.register("lookup", "Lookup", "{}") {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val task = original.submit(TaskRequest("fixture instruction", "local"))
+        val copied = app.noBackupFilesDir.resolve(UUID.randomUUID().toString())
+        try {
+            entered.await()
+            assertTrue(records.copyRecursively(copied))
+        } finally {
+            original.cancel(task.id)
+            task.awaitResult()
+        }
+
+        val reopened = Inquiry(mapOf("local" to {
+            ToolModelClient { request, emit ->
+                assertTrue(request.history.single().result.interrupted)
+                emit(ModelOutput.Text("fixture response"))
+                TokenUsage(1, 1)
+            }
+        }), copied)
+        enable(reopened, TraceLevel.Full)
+        var repeated = false
+        reopened.tools.register("lookup", "Lookup", "{}") {
+            repeated = true
+            null
+        }
+        val interrupted = requireNotNull(reopened.traces.get(task.id)).spans.single { it.operation == SpanOperation.Tool }
+        assertEquals(SpanStatus.Interrupted, interrupted.status)
+        assertTrue(requireNotNull(reopened.resume(task.id)).awaitResult() is TaskResult.Completed)
+        assertFalse(repeated)
+
+        val standard = export(reopened, task.id)
+        val verbose = export(reopened, task.id, TraceLevel.Verbose)
+        val output = ByteArrayOutputStream()
+        assertTrue(reopened.traces.export(task.id, output, TraceLevel.Full))
+        val full = unzip(output.toByteArray()).getValue("trace.json").decodeToString()
+        assertCanariesAbsent(standard, verbose, full)
+        assertFalse(Json.parseToJsonElement(standard).jsonObject.containsKey("details"))
+        for (document in listOf(verbose, full)) {
+            val detail = Json.parseToJsonElement(document).jsonObject.getValue("details").jsonArray
+                .map { it.jsonObject }.single { it["kind"] == JsonPrimitive("toolArguments") }
+            assertEquals(JsonPrimitive(interrupted.id), detail["spanId"])
+            assertEquals(JsonPrimitive("permitted argument"), detail["value"])
+            assertTrue(document.contains("fixture response"))
+        }
+        assertTrue(reopened.delete(task.id))
+        for (level in TraceLevel.entries) {
+            assertFalse(reopened.traces.export(task.id, ByteArrayOutputStream(), level))
+        }
     }
 
     @Test fun storageRotatesBySizeAndAgeWithoutDeletingTaskOrStandardTrace() = runBlocking {

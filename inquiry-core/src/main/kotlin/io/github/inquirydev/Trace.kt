@@ -141,17 +141,10 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
     }
 
     suspend fun restore() {
-        if (store?.retention?.enabled != true) return
-        val previous = store.get(id)
-        incomplete = previous?.incomplete == true
-        if (previous == null || previous.spans.isEmpty()) {
-            open(SpanOperation.Task, null)
-        } else {
-            spans += previous.spans
-            spans[0] = spans[0].copy(status = SpanStatus.Running, error = null, durationMillis = null)
-            starts[0] = TimeSource.Monotonic.markNow()
-        }
-        store.begin(Trace(id, spans.toList(), incomplete))
+        val restored = store?.resumeRecording(id) ?: return
+        incomplete = restored.incomplete
+        spans += restored.spans
+        starts[0] = TimeSource.Monotonic.markNow()
     }
 
     suspend fun queued() = update {

@@ -12,6 +12,7 @@ import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -96,6 +97,27 @@ class ProcessRecoveryTest {
         } finally {
             release.complete(Unit)
         }
+    }
+
+    @Test(timeout = 30_000)
+    fun deletingAnInterruptedTraceKeepsItDeletedWhenTheTaskResumesAndCancels() = runBlocking {
+        val root = directory.root
+        val (id) = killWriter(root, "effect")
+        val started = CompletableDeferred<Unit>()
+        val inquiry = Inquiry(mapOf("test" to {
+            ModelClient { _, _ ->
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }), root.resolve("records"))
+
+        assertTrue(inquiry.traces.delete(id))
+        val task = requireNotNull(inquiry.resume(id))
+        started.await()
+        assertTrue(inquiry.cancel(id))
+        assertEquals(TaskResult.Cancelled, task.awaitResult())
+        assertNull(inquiry.traces.get(id))
+        assertEquals("1", root.resolve("counter").readText())
     }
 
     @Test(timeout = 30_000)

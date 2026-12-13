@@ -249,10 +249,10 @@ class HostTools internal constructor(private val conversations: Conversations?) 
 
     private suspend fun execute(task: TaskHandle, call: ToolCall, arguments: JsonObject, entry: Entry): ToolResult {
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
+        if (!entry.screen) task.trace.toolDetail(TraceDetailKind.ToolArguments, arguments)
         currentCoroutineContext().ensureActive()
         task.markHandlerStarted(call)
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
-        if (!entry.screen) task.trace.toolDetail(TraceDetailKind.ToolArguments, arguments)
         val result = try {
             runHandler(entry.timeoutMillis) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)
