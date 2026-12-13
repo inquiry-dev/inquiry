@@ -15,6 +15,7 @@ import android.content.pm.ProviderInfo
 import android.content.pm.Signature
 import android.database.Cursor
 import android.net.Uri
+import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.view.View
@@ -108,11 +109,9 @@ class NativePickerTest {
     @After
     fun cancelUnfinishedTasks() {
         for (task in tasks) {
-            if (task.state.value.result == null) {
-                runBlocking { inquiry.cancel(task.id) }
-                await { task.state.value.result != null }
-            }
+            if (task.state.value.result == null) runBlocking { inquiry.cancel(task.id) }
         }
+        await { tasks.all { it.state.value.result != null } }
     }
 
     @Test
@@ -281,24 +280,34 @@ class NativePickerTest {
     private fun openPicker(host: Activity, task: TaskHandle): PickerLaunch {
         val takeover = dialog("Screen Takeover")
         assertTrue(takeover.labels().any { it.text == target.packageName })
-        assertNull(shadowOf(host).nextStartedActivity)
+        val hostShadow = shadowOf(host)
+        assertNull(hostShadow.nextStartedActivity)
         takeover.click("Switch apps")
-        var launch: Intent? = null
-        await { shadowOf(host).nextStartedActivity?.also { launch = it } != null }
-        val intent = checkNotNull(launch)
-        val type = Class.forName(intent.component!!.className).asSubclass(Activity::class.java)
-        val relay = Robolectric.buildActivity(type, intent).setup()
-        var started: Intent? = null
-        await { shadowOf(relay.get()).nextStartedActivityForResult?.also { started = it.intent } != null }
-        val picker = checkNotNull(started)
-        assertEquals(picker, shadowOf(host).nextStartedActivity)
-        assertEquals(target, picker.component)
-        assertEquals(Intent.ACTION_GET_CONTENT, picker.action)
-        assertEquals("application/pdf", picker.type)
-        assertEquals(setOf(Intent.CATEGORY_OPENABLE), picker.categories)
-        assertEquals(HostUiKind.FileSelection, runBlocking { inquiry.record(task.id) }!!.pendingHostUi?.kind)
-        assertTrue(runBlocking { inquiry.traces.get(task.id) }!!.spans.any { it.waitReason == WaitReason.FileSelection })
-        return PickerLaunch(relay, picker)
+        await { hostShadow.peekNextStartedActivity() != null }
+        val intent = checkNotNull(hostShadow.nextStartedActivity)
+        val type = Class.forName(checkNotNull(intent.component).className).asSubclass(Activity::class.java)
+        // Robolectric records even the relay's startActivity in the shared for-result queue.
+        assertEquals(intent, hostShadow.nextStartedActivityForResult?.intent)
+        val relay = Robolectric.buildActivity(type, intent)
+        try {
+            // Make relay activation a separate main-loop turn so this also covers delayed dispatch.
+            Handler(Looper.getMainLooper()).post { relay.setup() }
+            await { hostShadow.peekNextStartedActivity() != null }
+            val picker = checkNotNull(hostShadow.nextStartedActivity)
+            val relayShadow = shadowOf(relay.get())
+            assertEquals(picker, relayShadow.nextStartedActivityForResult?.intent)
+            assertNull(hostShadow.nextStartedActivity)
+            assertNull(relayShadow.nextStartedActivityForResult)
+            assertEquals(target, picker.component)
+            assertEquals(Intent.ACTION_GET_CONTENT, picker.action)
+            assertEquals("application/pdf", picker.type)
+            assertEquals(setOf(Intent.CATEGORY_OPENABLE), picker.categories)
+            assertEquals(HostUiKind.FileSelection, runBlocking { inquiry.record(task.id) }!!.pendingHostUi?.kind)
+            assertTrue(runBlocking { inquiry.traces.get(task.id) }!!.spans.any { it.waitReason == WaitReason.FileSelection })
+            return PickerLaunch(relay, picker)
+        } catch (failure: Throwable) {
+            relay.use { throw failure }
+        }
     }
 
     private data class PickerLaunch(val relay: ActivityController<out Activity>, val intent: Intent) : AutoCloseable {
