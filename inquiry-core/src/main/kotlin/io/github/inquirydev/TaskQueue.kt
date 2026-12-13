@@ -69,11 +69,37 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             .map { it.parked().record }
     }
 
-    suspend fun resume(id: String, entry: (SavedTask, Boolean, TaskHandle?) -> Entry): TaskHandle? = lock.withLock {
+    suspend fun resume(
+        id: String,
+        hasModel: (String) -> Boolean,
+        entry: (SavedTask, Boolean, TaskHandle?) -> Entry,
+    ): TaskHandle? = lock.withLock {
         if (id in cancelling) return@withLock null
         active(id)?.let { return@withLock it.task.takeIf { task -> task.state.value.result == null } }
         val saved = records.readSaved(id) ?: return@withLock null
         if (saved.record.result != null) return@withLock null
+        val failure = when {
+            !saved.canResume() -> TaskResult.Failed.Reason.RecoveryUnavailable
+            !hasModel(saved.record.request.modelClientId) -> TaskResult.Failed.Reason.ModelClientMissing
+            else -> null
+        }
+        if (failure != null) {
+            return@withLock withContext(NonCancellable) {
+                val result = TaskResult.Failed(failure)
+                val previous = parked[id]
+                if (previous != null) {
+                    previous.task.finish(result)
+                    parked.remove(id)
+                    previous.onSaved()
+                    return@withContext previous.task
+                }
+                // Retain historical waits and call facts for inspection.
+                val terminal = saved.parked().record.copy(result = result, queueOrder = null)
+                records.save(terminal)
+                records.authorizations.endTask(id)
+                TaskHandle(terminal)
+            }
+        }
         val recovered = saved.forResume()
         val order = if (running != null) {
             (records.unfinished().mapNotNull { it.queueOrder }.minOrNull() ?: 0L) - 1
