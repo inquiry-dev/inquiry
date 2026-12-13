@@ -65,7 +65,9 @@ class MainActivity : Activity() {
             text = "Inquiry"
             setTypeface(typeface, Typeface.BOLD)
         }
-        val intro = label(16f).text = "Search or summarize the demo week (Dec 7–13, 2026), or run an offline echo."
+        val intro = label(16f).apply {
+            text = "Search or summarize the demo week (Dec 7–13, 2026), or run an offline echo."
+        }
         val find = Button(this).apply {
             id = R.id.find_meetings
             text = FIND_MEETINGS
