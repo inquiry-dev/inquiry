@@ -8,7 +8,7 @@ else()
     add_library(inquiry::inquiry ALIAS inquiry)
 endif()
 
-add_library(inquiry_consumer SHARED echo.c consumer.cpp task_consumer.c task_consumer.cpp)
+add_library(inquiry_consumer SHARED echo.c consumer.cpp task_consumer.c task_consumer.cpp picker.cpp)
 target_compile_features(inquiry_consumer PRIVATE c_std_11 cxx_std_17)
 target_link_libraries(inquiry_consumer PRIVATE inquiry::inquiry)
 if(MSVC)

@@ -56,6 +56,19 @@ internal class DocumentTools(private val context: Context, private val authoriza
         ) { select(Action.Create, it.mimeType, it.name, it.suggestedApp, tools.files()) }
     }
 
+    suspend fun pickFile(mimeType: String, files: ConversationFiles): FileRef? {
+        val task = checkNotNull(coroutineContext[HostUiCall]).task
+        if (Action.Pick.tool in task.initial.request.disabledHostTools) throw ToolRejection()
+        val result = select(Action.Pick, mimeType, null, null, files)
+        return when (result.status) {
+            UrlStatus.Completed -> checkNotNull(result.file)
+            UrlStatus.Cancelled -> null
+            UrlStatus.Rejected -> throw ToolRejection()
+            UrlStatus.Unavailable -> throw ToolFailure("Document picker is unavailable")
+            else -> throw ToolFailure("Could not import the selected document")
+        }
+    }
+
     suspend fun find(name: String, mimeType: String?): Pair<UrlStatus, List<UrlCandidate>?>? {
         val action = Action.entries.firstOrNull { it.tool == name } ?: return null
         val task = checkNotNull(coroutineContext[HostUiCall]).task

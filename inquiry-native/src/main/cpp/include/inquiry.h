@@ -82,6 +82,28 @@ INQUIRY_API int inquiry_file_open_read(inquiry_call call, const char *id);
 /* Returns 1 on release. Subsequent opens of this ID fail. */
 INQUIRY_API int inquiry_file_release(inquiry_call call, const char *id);
 
+enum {
+    INQUIRY_PICK_FILE_COMPLETED = 0,
+    INQUIRY_PICK_FILE_CANCELLED = 1,
+    INQUIRY_PICK_FILE_FAILED = 2,
+};
+
+/* file_id is borrowed for this callback and is NULL unless status is COMPLETED. */
+typedef void (*inquiry_pick_file_callback)(inquiry_call call, int32_t status,
+                                          const char *file_id, void *user_data);
+
+/* Queue one SDK-managed picker. The request returns without waiting for the user.
+ * Only one pick may be outstanding per call. The callback runs on an SDK worker
+ * and can use the File ID with inquiry_file_open_read. Complete the tool successfully
+ * to retain the file. User cancellation delivers CANCELLED and leaves the call active.
+ * If the call ends first, the picker may be discarded without a callback.
+ * For an accepted request (1), optional release runs exactly once after callback
+ * or discard. Keep user_data valid until release. For rejection (0), the caller
+ * owns cleanup. Callbacks may start before the requesting function returns. */
+INQUIRY_API int inquiry_call_pick_file(inquiry_call call, const char *mime_type,
+                                      inquiry_pick_file_callback callback, void *user_data,
+                                      inquiry_release_callback release);
+
 /* Queues a main-thread callback. In the background the Task waits for a resumed Host Activity.
  * Both JNI arguments are callback-scoped. Return promptly and make no blocking calls.
  * If accepted (1), release runs exactly once after the callback or if the request is discarded.

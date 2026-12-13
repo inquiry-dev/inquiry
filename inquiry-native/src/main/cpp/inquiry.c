@@ -27,6 +27,7 @@ static jmethodID request_ui;
 static jmethodID import_file;
 static jmethodID open_file;
 static jmethodID release_file;
+static jmethodID request_pick_file;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *java_vm, void *reserved) {
     (void)reserved;
@@ -51,6 +52,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *java_vm, void *reserved) {
     if (!open_file) return JNI_ERR;
     release_file = (*env)->GetStaticMethodID(env, type, "releaseFile", "(J[B)Z");
     if (!release_file) return JNI_ERR;
+    request_pick_file = (*env)->GetStaticMethodID(env, type, "requestPickFile", "(J[BJJJ)Z");
+    if (!request_pick_file) return JNI_ERR;
     bridge = (*env)->NewGlobalRef(env, type);
     if (!bridge) return JNI_ERR;
     if (!inquiry_task_jni_init(env)) {
@@ -242,6 +245,42 @@ int inquiry_file_release(inquiry_call call, const char *id) {
     return file_lookup(call, id, 1);
 }
 
+int inquiry_call_pick_file(inquiry_call call, const char *mime_type,
+                           inquiry_pick_file_callback callback, void *user_data,
+                           inquiry_release_callback release) {
+    if (!mime_type || !callback) return 0;
+    int attached = 0;
+    JNIEnv *env = inquiry_worker_env(&attached);
+    if (!env || (*env)->ExceptionCheck(env)) return 0;
+    jbyteArray mime = inquiry_utf8_bytes(env, mime_type);
+    jboolean ok = JNI_FALSE;
+    if (mime && !(*env)->ExceptionCheck(env)) {
+        ok = (*env)->CallStaticBooleanMethod(env, bridge, request_pick_file, (jlong)call, mime,
+            (jlong)(intptr_t)callback, (jlong)(intptr_t)user_data, (jlong)(intptr_t)release);
+    }
+    ok = finish(env, ok);
+    (*env)->DeleteLocalRef(env, mime);
+    inquiry_detach_worker(attached);
+    return ok;
+}
+
+JNIEXPORT void JNICALL Java_io_github_inquirydev_nativebridge_NativeBridge_deliverPick(
+    JNIEnv *env, jclass type, jlong callback, jlong data, jlong call, jint status, jbyteArray file_id) {
+    (void)type;
+    char id[INQUIRY_FILE_ID_CAPACITY];
+    const char *result = NULL;
+    if (file_id && (*env)->GetArrayLength(env, file_id) == INQUIRY_FILE_ID_CAPACITY - 1) {
+        (*env)->GetByteArrayRegion(env, file_id, 0, INQUIRY_FILE_ID_CAPACITY - 1, (jbyte *)id);
+        if (!finish(env, JNI_TRUE)) status = INQUIRY_PICK_FILE_FAILED;
+        else {
+            id[INQUIRY_FILE_ID_CAPACITY - 1] = '\0';
+            result = id;
+        }
+    }
+    if (status == INQUIRY_PICK_FILE_COMPLETED && !result) status = INQUIRY_PICK_FILE_FAILED;
+    ((inquiry_pick_file_callback)(intptr_t)callback)(call, status, result, (void *)(intptr_t)data);
+}
+
 #ifdef _WIN32
 static void ignore_crt_parameter(const wchar_t *expression, const wchar_t *function,
                                  const wchar_t *file, unsigned int line, uintptr_t reserved) {
@@ -379,7 +418,7 @@ JNIEXPORT void JNICALL Java_io_github_inquirydev_nativebridge_NativeBridge_showU
     ((inquiry_host_ui_callback)(intptr_t)callback)(env, activity, (void *)(intptr_t)data);
 }
 
-JNIEXPORT void JNICALL Java_io_github_inquirydev_nativebridge_NativeBridge_releaseUi(
+JNIEXPORT void JNICALL Java_io_github_inquirydev_nativebridge_NativeBridge_releaseData(
     JNIEnv *env, jclass type, jlong release, jlong data) {
     (void)env;
     (void)type;

@@ -27,7 +27,7 @@ class ToolRejection : Exception("User refused")
 class HostTools internal constructor(
     private val conversations: Conversations?,
     urlTools: UrlTools?,
-    documentTools: DocumentTools?,
+    private val documentTools: DocumentTools?,
 ) {
     constructor() : this(null, null, null)
 
@@ -42,7 +42,15 @@ class HostTools internal constructor(
 
     /** Attach files created by [handle] only if it returns successfully. */
     suspend fun <T> withFileImports(handle: suspend (ConversationFiles) -> T): T =
-        files().withImports(handle)
+        files().withImports { imports ->
+            withContext(ToolFiles(this, imports)) { handle(imports) }
+        }
+
+    /** Import one document through the SDK's consented picker. Null means the user cancelled. */
+    suspend fun pickFile(mimeType: String): FileRef? {
+        val files = files()
+        return (documentTools ?: throw ToolFailure("Document picker is unavailable")).pickFile(mimeType, files)
+    }
 
     private class ToolFiles(val registry: HostTools, val files: ConversationFiles) :
         AbstractCoroutineContextElement(Key) {
