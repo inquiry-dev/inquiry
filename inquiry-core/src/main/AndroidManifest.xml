@@ -17,6 +17,10 @@
             <data android:mimeType="text/plain" />
         </intent>
         <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
             <action android:name="android.intent.action.SENDTO" />
             <data android:scheme="mailto" />
         </intent>
@@ -49,6 +53,11 @@
         </intent>
     </queries>
     <application>
+        <provider
+            android:name="io.github.inquirydev.SharedFileProvider"
+            android:authorities="${applicationId}.inquiry.shared-files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name="io.github.inquirydev.DocumentPickerActivity"
             android:exported="false"

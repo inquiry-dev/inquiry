@@ -16,6 +16,7 @@ internal enum class HandoffAction(
 ) {
     OpenUrl(OPEN_URL, "Open link", Intent.ACTION_VIEW),
     ShareText("share_text", "Share text", Intent.ACTION_SEND),
+    ShareFile("share_file", "Share file", Intent.ACTION_SEND),
     ComposeEmail("compose_email", "Compose email", Intent.ACTION_SENDTO, "mailto"),
     ComposeSms("compose_sms", "Compose SMS", Intent.ACTION_SENDTO, "smsto"),
     Dial("dial", "Open dialer", Intent.ACTION_DIAL, "tel"),
@@ -50,6 +51,12 @@ internal class Handoff(
 internal interface HandoffProposal {
     val suggestedApp: String?
     val modelExplanation: String?
+}
+
+@Serializable
+internal data class ShareFile(val fileId: String) : HandoffProposal {
+    override val suggestedApp get() = null
+    override val modelExplanation get() = null
 }
 
 @Serializable

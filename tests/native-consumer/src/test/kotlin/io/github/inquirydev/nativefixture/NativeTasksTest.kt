@@ -40,6 +40,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -56,8 +57,9 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.shadows.ShadowDialog
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowStatFs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE)
@@ -415,6 +417,11 @@ class NativeTasksTest {
                 addDataType("text/plain")
             })
         }
+        manager.addIntentFilterForActivity(target, IntentFilter(Intent.ACTION_SEND).apply {
+            addCategory(Intent.CATEGORY_DEFAULT)
+            addDataType("application/pdf")
+        })
+        ShadowStatFs.registerStats(app.noBackupFilesDir.resolve("inquiry-shares"), 100, 99, 99)
 
         val inquiry = Inquiry(app, mapOf("fixture" to {
             ToolModelClient { request, emit ->
@@ -425,13 +432,23 @@ class NativeTasksTest {
                         "pick_content" -> """{"mimeType":"text/plain"}"""
                         else -> "{}"
                     }
-                    emit(ModelOutput.Call(ToolCall("handoff", action, args)))
+                    val call = if (action == "share_file") ToolCall("prepare", "register_fixture_pdf", "{}")
+                    else ToolCall("handoff", action, args)
+                    emit(ModelOutput.Call(call))
+                } else if (request.history.last().call.name == "register_fixture_pdf") {
+                    val fileId = checkNotNull(request.history.last().result.value).jsonPrimitive.content
+                    val args = buildJsonObject { put("fileId", fileId) }
+                    emit(ModelOutput.Call(ToolCall("handoff", "share_file", args.toString())))
                 } else {
                     emit(ModelOutput.Text("Continued"))
                 }
                 TokenUsage(1, 1)
             }
         }))
+        inquiry.tools.register("register_fixture_pdf", "Register the synthetic PDF", """{"type":"object"}""") {
+            val file = app.cacheDir.resolve("native-approval-fixture.pdf").apply { writeText("%PDF-1.4\n%%EOF\n") }
+            JsonPrimitive(inquiry.tools.files().register(file, "application/pdf").id)
+        }
         inquiry.registerTargetAppReader("observe_fixture", "Read synthetic fixture", target,
             available = { true }, awaitRead = {
                 {
@@ -447,6 +464,7 @@ class NativeTasksTest {
             Session(TaskConsumer(), NativeTasks(inquiry)).use { native ->
                 for ((action, kind) in listOf(
                     "share_text" to HostUiKind.DataTransferApproval,
+                    "share_file" to HostUiKind.DataTransferApproval,
                     "pick_content" to HostUiKind.FileSelection,
                     "observe_fixture" to HostUiKind.SensitiveScreen,
                 )) {

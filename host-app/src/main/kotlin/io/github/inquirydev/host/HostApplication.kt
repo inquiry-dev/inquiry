@@ -60,16 +60,13 @@ class HostApplication : Application() {
             REVIEW to ::reviewModel,
             RECOVERY to recovery::model,
             NETWORK_REVIEW to ::networkReviewModel,
-        ) + PdfDemo.models(this) + OrderTrackingDemo.models()
+        ) + PdfDemo.models(this) + OrderTrackingDemo.models() + ShareDemo.models()
         val records = noBackupFilesDir.resolve("tasks")
-        inquiry = if (OrderTrackingDemo.enabled) {
-            Inquiry(this, models, recordDirectory = records, connectivity = reviewOnline)
-        } else {
-            Inquiry(models, records, connectivity = reviewOnline)
-        }
+        inquiry = Inquiry(this, models, records, connectivity = reviewOnline)
         OrderTrackingDemo.install(this, inquiry)
         notes.register(inquiry)
         recovery.register(this)
+        ShareDemo.install(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
             withHostUi { activity ->
                 activity.findViewById<TextView>(R.id.reply).apply {
