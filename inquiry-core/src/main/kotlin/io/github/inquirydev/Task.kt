@@ -210,6 +210,7 @@ sealed interface TaskEvent {
             Snapshot(step, text, steps, pendingQuestion, pendingApproval)
 
         override val stepId: Int get() = step
+        val pendingHostUi: HostUiRequest? get() = steps.lastOrNull()?.pendingHostUi
     }
 
     data class Step(val number: Int) : TaskEvent {
@@ -239,6 +240,14 @@ sealed interface TaskEvent {
         override val toolCallId: String,
         override val stepId: Int,
     ) : Tool
+
+    data class HostUiRequested(val request: HostUiRequest, override val stepId: Int) : Tool {
+        override val toolCallId: String get() = request.toolCallId
+    }
+
+    data class HostUiReturned(val request: HostUiRequest, override val stepId: Int) : Tool {
+        override val toolCallId: String get() = request.toolCallId
+    }
 
     data class QuestionAsked(val question: UserQuestion, override val stepId: Int) : Tool {
         override val toolCallId: String get() = question.toolCallId
@@ -310,6 +319,7 @@ data class TaskState(
     ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval)
 
     val step: Int get() = steps.lastOrNull()?.stepId ?: 0
+    val pendingHostUi: HostUiRequest? get() = steps.lastOrNull()?.pendingHostUi
     val text: String get() = steps.joinToString("") { it.text }
 }
 
@@ -323,6 +333,7 @@ data class TaskStep(
     val userAnswers: List<UserAnswer> = emptyList(),
     val exchanges: List<ToolExchange> = emptyList(),
     val summarized: Boolean = false,
+    val pendingHostUi: HostUiRequest? = null,
 ) {
     /** Replies saved without a tool exchange, including those from a QuestionModelClient. */
     val remainingAnswers: List<UserAnswer>
@@ -335,7 +346,7 @@ data class TaskStep(
         toolCallIds: List<String> = emptyList(),
         exchanges: List<ToolExchange> = emptyList(),
         summarized: Boolean = false,
-    ) : this(stepId, text, toolCallIds, emptyList(), emptyList(), exchanges, summarized)
+    ) : this(stepId, text, toolCallIds, emptyList(), emptyList(), exchanges, summarized, pendingHostUi)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(
@@ -344,7 +355,7 @@ data class TaskStep(
         toolCallIds: List<String> = this.toolCallIds,
         exchanges: List<ToolExchange> = this.exchanges,
         summarized: Boolean = this.summarized,
-    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     @JvmName("component5")
@@ -366,15 +377,56 @@ data class TaskStep(
         toolCallIds: List<String> = this.toolCallIds,
         userQuestions: List<UserQuestion> = this.userQuestions,
         userAnswers: List<UserAnswer> = this.userAnswers,
-    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        stepId: Int, text: String, toolCallIds: List<String> = emptyList(),
+        userQuestions: List<UserQuestion> = emptyList(), userAnswers: List<UserAnswer> = emptyList(),
+    ) : this(stepId, text, toolCallIds, userQuestions, userAnswers, emptyList(), false, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds,
+        userQuestions: List<UserQuestion> = this.userQuestions, userAnswers: List<UserAnswer> = this.userAnswers,
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    @JvmName("component6")
+    fun pendingHostUiComponent(): HostUiRequest? = pendingHostUi
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        stepId: Int,
+        text: String,
+        toolCallIds: List<String> = emptyList(),
+        userQuestions: List<UserQuestion> = emptyList(),
+        userAnswers: List<UserAnswer> = emptyList(),
+        exchanges: List<ToolExchange> = emptyList(),
+        summarized: Boolean = false,
+    ) : this(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        stepId: Int = this.stepId,
+        text: String = this.text,
+        toolCallIds: List<String> = this.toolCallIds,
+        userQuestions: List<UserQuestion> = this.userQuestions,
+        userAnswers: List<UserAnswer> = this.userAnswers,
+        exchanges: List<ToolExchange> = this.exchanges,
+        summarized: Boolean = this.summarized,
+    ) = TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
 
     constructor(stepId: Int, text: String, toolCallIds: List<String> = emptyList()) :
         this(stepId, text, toolCallIds, emptyList(), emptyList())
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(stepId: Int = this.stepId, text: String = this.text, toolCallIds: List<String> = this.toolCallIds) =
-        TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized)
+        TaskStep(stepId, text, toolCallIds, userQuestions, userAnswers, exchanges, summarized, pendingHostUi)
 }
+
+internal fun List<TaskStep>.clearHostUi(): List<TaskStep> =
+    if (lastOrNull()?.pendingHostUi == null) this else dropLast(1) + last().copy(pendingHostUi = null)
 
 @Serializable
 data class TaskRecord(
@@ -464,6 +516,7 @@ data class TaskRecord(
     ) = TaskRecord(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval)
 
     val isQueued: Boolean get() = queueOrder != null
+    val pendingHostUi: HostUiRequest? get() = steps.lastOrNull()?.pendingHostUi
 
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
         this(id, request, steps, result, null, null)
@@ -727,6 +780,15 @@ class TaskHandle internal constructor(
         val next = when (event) {
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
+            is TaskEvent.HostUiRequested -> updateStep(event.stepId) {
+                check(pendingHostUi == null)
+                copy(pendingHostUi = event.request)
+            }
+            is TaskEvent.HostUiReturned -> updateStep(event.stepId) {
+                check(pendingHostUi == event.request)
+                copy(pendingHostUi = null)
+            }
+            is TaskEvent.Tool.Result -> current.copy(steps = current.steps.clearHostUi())
             is TaskEvent.Tool -> updateStep(event.stepId) {
                 when (event) {
                     is TaskEvent.Tool.Call -> {
@@ -746,7 +808,7 @@ class TaskHandle internal constructor(
 
     internal suspend fun finish(result: TaskResult) = mutate {
         if (current.result != null) return@mutate
-        val terminal = current.copy(result = result, pendingQuestion = null, isQueued = false, pendingApproval = null)
+        val terminal = current.copy(steps = current.steps.clearHostUi(), result = result, pendingQuestion = null, isQueued = false, pendingApproval = null)
         persist(terminal, TaskEvent.Finished(result, current.step))
         waitingAnswer = null
         waitingApproval = null
@@ -794,7 +856,7 @@ class TaskHandle internal constructor(
         waitingAnswer = null
         waitingApproval = null
         authorizations.endTask(id)
-        val terminal = current.copy(result = failure, pendingQuestion = null, isQueued = false, pendingApproval = null)
+        val terminal = current.copy(steps = current.steps.clearHostUi(), result = failure, pendingQuestion = null, isQueued = false, pendingApproval = null)
         deliver(terminal, TaskEvent.Finished(failure, current.step))
     }
 

@@ -1,6 +1,7 @@
 package io.github.inquirydev.host
 
 import android.app.Application
+import android.widget.TextView
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
@@ -8,11 +9,14 @@ import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
+import io.github.inquirydev.withHostUi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 
 internal const val SCRIPTED = "scripted"
+internal const val REVIEW = "scripted-review"
 internal const val FIND_MEETINGS = "Find this week's meeting notes"
 internal const val EDIT_DEMO = "edit-demo"
 internal const val SCRIPTED_QUESTION = "scripted-question"
@@ -20,7 +24,15 @@ internal const val QUESTION_DEMO_INSTRUCTION = "Prepare notes for a week"
 internal const val SUMMARIZE_MEETINGS = "Summarize this week's meeting notes"
 internal const val LAST_MEETING = "What was the last meeting about?"
 
+internal sealed interface Review {
+    data object Idle : Review
+    data object Starting : Review
+    data class Running(val id: String) : Review
+    data object Blocked : Review
+}
+
 class HostApplication : Application() {
+    internal val review = MutableStateFlow<Review>(Review.Idle)
     val notes = Notes()
     lateinit var inquiry: Inquiry
         private set
@@ -32,10 +44,21 @@ class HostApplication : Application() {
                 SCRIPTED to ::ScriptedModelClient,
                 SCRIPTED_QUESTION to ::scriptedQuestionModel,
                 EDIT_DEMO to { editModel(notes) },
+                REVIEW to ::reviewModel,
             ),
             noBackupFilesDir.resolve("tasks"),
         )
         notes.register(inquiry)
+        inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
+            withHostUi { activity ->
+                activity.findViewById<TextView>(R.id.reply).apply {
+                    isFocusableInTouchMode = true
+                    requestFocus()
+                }
+                Unit
+            }
+            null
+        }
     }
 }
 
@@ -118,6 +141,27 @@ private fun editModel(notes: Notes) = ToolModelClient { request, emit ->
         text
     }
     TokenUsage(tokens(request.instruction), tokens(output))
+}
+
+private fun reviewModel() = ToolModelClient { request, emit ->
+    if (request.history.size < 3) delay(3_000)
+    when (request.history.size) {
+        0 -> {
+            val arguments = Json.encodeToString(Search("2026-12-07", "2026-12-14", "meeting"))
+            emit(ModelOutput.Call(ToolCall("meetings", "search_notes", arguments)))
+        }
+        1 -> {
+            val prompt = """{"prompt":"What title should the meeting summary use?"}"""
+            emit(ModelOutput.Call(ToolCall("title", "ask_user", prompt)))
+        }
+        2 -> {
+            val title = requireNotNull(request.history[1].userAnswer).text
+            val notes = Json.decodeFromJsonElement<List<Note>>(requireNotNull(request.history.first().result.value))
+            emit(ModelOutput.Text(title + "\n" + notes.joinToString("\n") { it.text }))
+            emit(ModelOutput.Call(ToolCall("summary", "show_preview", "{}")))
+        }
+    }
+    TokenUsage(0, 0)
 }
 
 private fun scriptedQuestionModel() = ToolModelClient { request, emit ->

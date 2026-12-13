@@ -5,7 +5,6 @@ import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.json.Json
@@ -22,6 +21,8 @@ class ToolFailure(val publicReason: String) : Exception(publicReason)
 class ToolRejection : Exception("User refused")
 
 class HostTools {
+    val hostUi = HostUi()
+
     /** Register a screen observation. Only its latest successful value belongs in model context. */
     fun registerScreen(
         name: String,
@@ -230,9 +231,9 @@ class HostTools {
         if (synchronized(this) { entries[name] !== entry }) return ToolResult(error = "Tool not found")
         currentCoroutineContext().ensureActive()
         return try {
-            withTimeoutOrNull(entry.timeoutMillis) {
-                ToolResult(entry.handler(arguments), screen = entry.screen)
-            } ?: ToolResult(error = "Tool timed out")
+            runHandler(entry.timeoutMillis) { ToolResult(entry.handler(arguments), screen = entry.screen) }
+        } catch (error: TaskRecords.WriteFailure) {
+            throw error
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ToolFailure) {
