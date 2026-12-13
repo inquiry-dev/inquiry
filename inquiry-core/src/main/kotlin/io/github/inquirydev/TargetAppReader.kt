@@ -39,11 +39,11 @@ internal class TargetAppReader(
         if (!authorizations.allowsTargetApp(target, task.id)) {
             val scope = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, { {} }) { activity, reply ->
-                    grantUrlApp(activity, host, null, target, reply)
+                    grantTargetApp(activity, host, null, target, reply)
                 }.value
             } ?: return status("rejected")
             if (target.identity != installedTarget()?.identity) return status("unavailable")
-            authorizations.rememberTargetApp(target, scope, task.id)
+            authorizations.rememberTargetApp(target, scope, task.id, name)
         }
 
         while (true) {
@@ -62,7 +62,7 @@ internal class TargetAppReader(
 
             if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
             val reason = SensitiveScreenReason.from((observation["reason"] as? JsonPrimitive)?.content)
-            val resume = call.targetPrompt<Unit>(HostUiKind.SensitiveScreen, { {} }) { activity, reply ->
+            val resume = call.sensitiveScreenPrompt { activity, reply ->
                 resumeSensitiveScreen(activity, host, target, reason, reply)
             }
             if (resume.value == null) return status("cancelled")

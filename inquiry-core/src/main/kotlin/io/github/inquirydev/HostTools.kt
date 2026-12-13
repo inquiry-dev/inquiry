@@ -24,8 +24,12 @@ class ToolFailure(val publicReason: String) : Exception(publicReason)
 /** A user refused the requested action. No private reason is sent to the model. */
 class ToolRejection : Exception("User refused")
 
-class HostTools internal constructor(private val conversations: Conversations?, urlTools: UrlTools?) {
-    constructor() : this(null, null)
+class HostTools internal constructor(
+    private val conversations: Conversations?,
+    urlTools: UrlTools?,
+    documentTools: DocumentTools?,
+) {
+    constructor() : this(null, null, null)
 
     val hostUi = HostUi()
 
@@ -84,7 +88,11 @@ class HostTools internal constructor(private val conversations: Conversations?, 
     }
 
     private val entries = mutableMapOf<String, Entry>()
-    private val builtIns = urlTools?.let { it.install(this); entries.toMap() }.orEmpty()
+    private val builtIns = run {
+        urlTools?.install(this, documentTools)
+        documentTools?.install(this)
+        entries.toMap()
+    }
 
     inline fun <reified A : Any, reified R> register(
         name: String,
@@ -286,6 +294,8 @@ class HostTools internal constructor(private val conversations: Conversations?, 
             throw cancelled
         } catch (failure: ToolFailure) {
             ToolResult(error = failure.publicReason)
+        } catch (_: DataTransferRejected) {
+            rejectedDataTransfer
         } catch (_: ToolRejection) {
             ToolResult(error = "User refused", rejected = true)
         } catch (_: Exception) {

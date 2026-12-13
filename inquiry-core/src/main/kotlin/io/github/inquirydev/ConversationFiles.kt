@@ -163,6 +163,59 @@ class ConversationFiles private constructor(
         }
     }
 
+    internal suspend fun registerSelection(
+        uri: Uri, name: String, mimeType: String, sizeBytes: Long?, mode: Int,
+    ): FileRef {
+        val android = resolver ?: throw FileOperationException("Android documents are unavailable")
+        val source = ExternalFile.Document(uri.toString(), mode)
+        return publish(name, mimeType, source) {
+            // Verify access while the Activity result's temporary permission is still alive.
+            if (mode and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0) source.verifyWritable(android)
+            source.open(android).use { }
+            ensureActive()
+            android.takePersistableUriPermission(uri, mode)
+            if (!source.hasGrant(android, mode)) throw FileOperationException("Could not retain document access")
+            sizeBytes
+        }.also { onCreated?.invoke(it.id) }
+    }
+
+    /**
+     * Write to a destination returned by create_document in this Conversation.
+     * The provider may keep a partial write if writing fails or is cancelled.
+     */
+    suspend fun writeDocument(id: String, write: suspend (OutputStream) -> Unit) = withContext(Dispatchers.IO) {
+        if (!isFileId(id) || !isFileId(conversationId)) {
+            throw FileOperationException("Document destination is unavailable")
+        }
+        val android = resolver ?: throw FileOperationException("Android documents are unavailable")
+        val entry = store.entry(conversationId, id)
+        val source = records.withConversationLock {
+            ensureActive()
+            if (isOpen() && !store.needsReselection(entry)) store.read(entry, id)?.external else null
+        } as? ExternalFile.Document ?: throw FileOperationException("Document destination is unavailable")
+        val mode = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        if (source.selectionMode and mode == 0 || !source.hasGrant(android, source.selectionMode)) {
+            throw FileOperationException("Document destination is unavailable")
+        }
+        try {
+            val context = currentCoroutineContext()
+            ensureActive()
+            val output = android.openOutputStream(Uri.parse(source.uri), "wt")
+                ?: throw FileNotFoundException()
+            output.use {
+                write(FileOutput(it) {
+                    context.ensureActive()
+                    ensureToolActive()
+                })
+            }
+            ensureActive()
+        } catch (error: Exception) {
+            ensureActive()
+            if (error is CancellationException) throw error
+            throw FileOperationException("Could not write document")
+        }
+    }
+
     private suspend fun publish(
         name: String,
         mimeType: String,
@@ -234,6 +287,9 @@ class ConversationFiles private constructor(
                     return@withContext FileReadResult.NeedsReselection
                 }
                 val input = try {
+                    if (saved.external is ExternalFile.Document &&
+                        !saved.external.hasGrant(checkNotNull(resolver), saved.external.selectionMode)
+                    ) throw FileNotFoundException()
                     saved.external?.open(resolver) ?: Files.newInputStream(entry.resolve("content"), NOFOLLOW_LINKS)
                 } catch (error: Exception) {
                     ensureActive()
@@ -302,7 +358,7 @@ class ConversationFiles private constructor(
 
 private val idPattern = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 internal fun isFileId(id: String): Boolean = id.matches(idPattern)
-private val mimeTypePattern = Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")
+internal val mimeTypePattern = Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")
 
 private class FileOutput(private val output: OutputStream, private val checkActive: () -> Unit) : OutputStream() {
     override fun write(byte: Int) {
@@ -359,7 +415,19 @@ internal sealed interface ExternalFile {
 
     @Serializable
     @SerialName("document")
-    data class Document(val uri: String) : ExternalFile {
+    data class Document(val uri: String, val selectionMode: Int = 0) : ExternalFile {
+        fun hasGrant(resolver: ContentResolver, mode: Int): Boolean =
+            mode == 0 || resolver.persistedUriPermissions.any {
+                it.uri == Uri.parse(uri) &&
+                    (mode and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0 || it.isReadPermission) &&
+                    (mode and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0 || it.isWritePermission)
+            }
+
+        fun verifyWritable(resolver: ContentResolver) {
+            val fd = resolver.openFileDescriptor(Uri.parse(uri), "rw") ?: throw FileNotFoundException()
+            fd.close()
+        }
+
         override suspend fun open(resolver: ContentResolver?): InputStream = suspendCancellableCoroutine { call ->
             val signal = CancellationSignal()
             call.invokeOnCancellation { signal.cancel() }

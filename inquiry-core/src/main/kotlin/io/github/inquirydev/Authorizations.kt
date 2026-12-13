@@ -95,10 +95,15 @@ class Authorizations private constructor(
     internal suspend fun allowsTargetApp(target: UrlCandidate, taskId: String) =
         access { hasTargetGrant(target, taskId) }
 
-    internal suspend fun rememberTargetApp(target: UrlCandidate, scope: ApprovalScope, taskId: String) = access {
+    internal suspend fun rememberTargetApp(
+        target: UrlCandidate,
+        scope: ApprovalScope,
+        taskId: String,
+        toolName: String,
+    ) = access {
         check(scope == ApprovalScope.Task || scope == ApprovalScope.Always)
         val id = UUID.randomUUID().toString()
-        val grant = Authorization(id, OPEN_URL, taskId.takeIf { scope == ApprovalScope.Task },
+        val grant = Authorization(id, toolName, taskId.takeIf { scope == ApprovalScope.Task },
             target.installationKey, target.packageName)
         if (scope == ApprovalScope.Task) {
             live[id] = grant

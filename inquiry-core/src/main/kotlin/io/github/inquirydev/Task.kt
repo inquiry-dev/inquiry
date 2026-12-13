@@ -746,7 +746,8 @@ class TaskHandle internal constructor(
 
     // The loop dispatches serially. JSON object equality ignores key order and whitespace.
     internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
-    internal val declinedUrls = mutableMapOf<String, UrlStatus>()
+    internal val declinedHandoffs = mutableMapOf<String, UrlStatus>()
+    internal val rejectedDocumentGrants = mutableSetOf<String>()
 
     private class WaitingApproval(
         val owner: Job,
@@ -948,7 +949,7 @@ class TaskHandle internal constructor(
             checkpoint.copy(
                 calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
                 generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
-                urlHandlerLaunched = false,
+                handoffLaunched = false,
             )
         } else checkpoint
         persist(next, event, progress = progress)
@@ -1005,6 +1006,8 @@ class TaskHandle internal constructor(
                     HostUiKind.AppSelection -> WaitReason.AppSelection
                     HostUiKind.TargetAppGrant -> WaitReason.TargetAppGrant
                     HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
+                    HostUiKind.DataTransferApproval -> WaitReason.Approval
+                    HostUiKind.FileSelection -> WaitReason.FileSelection
                     HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
                 },
                 change.toolCallId,
@@ -1072,7 +1075,8 @@ class TaskHandle internal constructor(
 
     internal fun completed(usage: TokenUsage): TaskResult.Completed {
         val snapshot = state.value
-        return TaskResult.Completed(snapshot.text, List(checkpoint.urlHandoffs) { OPEN_URL }, fileIds(), snapshot.step, usage)
+        val actions = List(checkpoint.urlHandoffs) { OPEN_URL } + checkpoint.handoffActions
+        return TaskResult.Completed(snapshot.text, actions, fileIds(), snapshot.step, usage)
     }
 
     internal fun fileIds(): List<String> = synchronized(generatedFiles) { generatedFiles.toList() }
@@ -1091,14 +1095,29 @@ class TaskHandle internal constructor(
         deliver(next, TaskEvent.Resumed(next.step))
     }
 
-    internal suspend fun lockUrlTarget(target: UrlTarget) = mutate {
-        check(checkpoint.urlTarget == null || checkpoint.urlTarget == target)
-        if (checkpoint.urlTarget == null) save(current, checkpoint.copy(urlTarget = target))
+    internal suspend fun lockHandoffTarget(action: HandoffAction, target: UrlTarget) = mutate {
+        val locked = checkpoint.targetFor(action)
+        check(locked == null || locked == target)
+        if (locked == null) {
+            save(current, checkpoint.copy(handoffTargets = checkpoint.handoffTargets + (action.toolName to target)))
+        }
     }
 
-    internal suspend fun urlLaunched() = mutate {
-        check(checkpoint.handlerStarted && checkpoint.calls.first().name == OPEN_URL && !checkpoint.urlHandlerLaunched)
-        save(current, checkpoint.copy(urlHandoffs = checkpoint.urlHandoffs + 1, urlHandlerLaunched = true))
+    internal suspend fun rejectTransfer(key: String) = mutate {
+        save(current, checkpoint.copy(rejectedTransfers = checkpoint.rejectedTransfers + key))
+    }
+
+    internal suspend fun handoffLaunched(action: HandoffAction) = mutate {
+        check(checkpoint.handlerStarted && checkpoint.calls.first().name == action.toolName && !checkpoint.handoffLaunched)
+        save(current, checkpoint.copy(handoffActions = checkpoint.handoffActions + action.toolName, handoffLaunched = true))
+    }
+
+    internal suspend fun lockDocumentTarget(action: String, target: UrlTarget) = mutate {
+        val previous = checkpoint.documentTargets[action]
+        check(previous == null || previous == target)
+        if (previous == null) {
+            save(current, checkpoint.copy(documentTargets = checkpoint.documentTargets + (action to target)))
+        }
     }
 
     internal fun fileCreated(id: String) {

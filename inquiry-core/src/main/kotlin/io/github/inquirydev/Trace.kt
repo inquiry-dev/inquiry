@@ -37,7 +37,8 @@ enum class SpanError {
     ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired, RecoveryUnavailable,
 }
 enum class WaitReason {
-    Retry, Question, Queue, Approval, HostUi, Network, AppSelection, TargetAppGrant, ScreenTakeover, SensitiveScreen
+    Retry, Question, Queue, Approval, HostUi, Network, AppSelection, TargetAppGrant, ScreenTakeover,
+    FileSelection, SensitiveScreen
 }
 enum class ToolOperation { Database, Network }
 

@@ -1,6 +1,19 @@
 package io.github.inquirydev.nativefixture
 
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.Signature
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
 import io.github.inquirydev.FileReadResult
+import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
@@ -37,7 +50,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -364,6 +381,111 @@ class NativeTasksTest {
                 observation.released()
                 assertEquals(initialCount, consumer.toolCalls())
             }
+        }
+    }
+
+    @Test
+    fun nativeObserversCanSeeSdkHandoffWaitsButCannotApproveThem() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val target = ComponentName("test.inquiry.recipient", "test.inquiry.recipient.Receive")
+        val manager = shadowOf(app.packageManager)
+        val application = ApplicationInfo().apply {
+            packageName = target.packageName
+            uid = 12345
+            enabled = true
+        }
+        manager.installPackage(PackageInfo().apply {
+            packageName = target.packageName
+            applicationInfo = application
+            signatures = arrayOf(Signature(byteArrayOf(1)))
+        })
+        manager.addOrUpdateActivity(ActivityInfo().apply {
+            packageName = target.packageName
+            name = target.className
+            applicationInfo = application
+            exported = true
+            enabled = true
+        })
+        for (action in listOf(Intent.ACTION_SEND, Intent.ACTION_GET_CONTENT)) {
+            manager.addIntentFilterForActivity(target, IntentFilter(action).apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                if (action == Intent.ACTION_GET_CONTENT) addCategory(Intent.CATEGORY_OPENABLE)
+                addDataType("text/plain")
+            })
+        }
+
+        val inquiry = Inquiry(app, mapOf("fixture" to {
+            ToolModelClient { request, emit ->
+                if (request.history.isEmpty()) {
+                    val action = request.instruction
+                    val args = if (action == "share_text") """{"text":"Synthetic draft"}"""
+                    else """{"mimeType":"text/plain"}"""
+                    emit(ModelOutput.Call(ToolCall("handoff", action, args)))
+                } else {
+                    emit(ModelOutput.Text("Continued"))
+                }
+                TokenUsage(1, 1)
+            }
+        }))
+        Robolectric.buildActivity(Activity::class.java).setup().use { screen ->
+            inquiry.tools.hostUi.attach(screen.get())
+            Session(TaskConsumer(), NativeTasks(inquiry)).use { native ->
+                for ((action, kind) in listOf(
+                    "share_text" to HostUiKind.DataTransferApproval,
+                    "pick_content" to HostUiKind.FileSelection,
+                )) {
+                    val inputs = Json.encodeToString(TaskRequest(action, "fixture", allowedApps = setOf(target.packageName)))
+                    val id = native.reply(Command.Submit, input = inputs).text("taskId")
+                    val task = checkNotNull(inquiry.get(id))
+                    native.start(Command.Observe, id).use { observer ->
+                        assertMessage(observer.next(), "snapshot", id)
+                        clickSdkButton("Grant access")
+                        clickSdkButton("Switch apps")
+                        awaitMain { task.state.value.pendingHostUi?.kind == kind }
+                        val pending = checkNotNull(task.state.value.pendingHostUi)
+                        val event = generateSequence { observer.until("hostUiRequested") }
+                            .first { it.getValue("request").jsonObject.text("kind") == kind.name }
+                        assertMessage(event, "hostUiRequested", id)
+                        assertEquals(Json.encodeToJsonElement(pending), event.getValue("request"))
+                        assertMessage(native.reply(Command.Approval, id, pending.id, allow("Once")), "noLongerPending", id)
+                        assertEquals(pending, task.state.value.pendingHostUi)
+                        val launch = shadowOf(screen.get()).nextStartedActivity
+                        if (kind == HostUiKind.FileSelection) {
+                            assertEquals("io.github.inquirydev.DocumentPickerActivity", launch?.component?.className)
+                        } else {
+                            assertNull(launch)
+                        }
+                        assertMessage(native.reply(Command.Cancel, id), "cancelled", id)
+                        awaitMain { task.state.value.result == TaskResult.Cancelled }
+                        assertMessage(observer.until("finished"), "finished", id)
+                        observer.released()
+                        assertNull(shadowOf(screen.get()).nextStartedActivity)
+                    }
+                }
+            }
+            inquiry.tools.hostUi.detach(screen.get())
+        }
+    }
+
+    private suspend fun clickSdkButton(label: String) {
+        fun find(view: View): Button? = when {
+            view is Button && view.text == label -> view
+            view is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { find(view.getChildAt(it)) }
+            else -> null
+        }
+        var button: Button? = null
+        awaitMain {
+            button = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let(::find)
+            button != null
+        }
+        assertTrue(checkNotNull(button).performClick())
+    }
+
+    private suspend fun awaitMain(ready: () -> Boolean) = withTimeout(8_000) {
+        while (true) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (ready()) break
+            delay(5)
         }
     }
 

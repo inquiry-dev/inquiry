@@ -31,7 +31,9 @@ data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostU
     fun copy(id: String = this.id, toolCallId: String = this.toolCallId) = HostUiRequest(id, toolCallId, kind)
 }
 
-enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover, SensitiveScreen }
+enum class HostUiKind {
+    Foreground, AppSelection, TargetAppGrant, ScreenTakeover, DataTransferApproval, FileSelection, SensitiveScreen
+}
 
 /** Attach an eligible Activity in onResume and detach it before leaving onPause. */
 class HostUi internal constructor() {
@@ -98,14 +100,14 @@ private suspend fun HostUiCall.awaitForeground(notify: (() -> (() -> Unit))? = n
     return attached
 }
 
-private suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend () -> T): T {
+internal suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend (HostUiRequest) -> T): T {
     val step = task.state.value.step
     val clock = checkNotNull(currentCoroutineContext()[ToolClock])
     val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind)
     clock.pause()
     try {
         task.publish(TaskEvent.HostUiRequested(request, step))
-        val reply = block()
+        val reply = block(request)
         task.publish(TaskEvent.HostUiReturned(request, step))
         return reply
     } finally {
@@ -122,26 +124,45 @@ internal suspend fun <T : Any> HostUiCall.targetPrompt(
     prompt: (Activity, (T?) -> Unit) -> Dialog,
 ): HostChoice<T> = lock.withLock {
     withContext(Dispatchers.Main.immediate) {
-        if (kind == HostUiKind.SensitiveScreen) {
-            waitForUser(kind) {
-                var choice: HostChoice<T>? = null
-                while (choice == null) {
-                    ui.awaitScreen()
-                    val attached = ui.current() ?: continue
-                    choice = showTargetPrompt(attached, prompt)
-                }
-                choice
-            }
-        } else {
-            var choice: HostChoice<T>? = null
+        var choice: HostChoice<T>? = null
+        while (choice == null) {
+            choice = promptOnScreen(awaitForeground(notify), kind, prompt)
+        }
+        choice
+    }
+}
+
+/** An approval after Screen Takeover is valid only on the screen that confirmed the switch. */
+internal suspend fun <T : Any> HostUiCall.targetPromptOn(
+    screen: HostUi.Screen,
+    kind: HostUiKind,
+    prompt: (Activity, (T?) -> Unit) -> Dialog,
+): HostChoice<T>? = lock.withLock {
+    withContext(Dispatchers.Main.immediate) { promptOnScreen(screen, kind, prompt) }
+}
+
+/** Keep the handoff pending while the User is in the Target App. */
+internal suspend fun HostUiCall.sensitiveScreenPrompt(
+    prompt: (Activity, (Unit?) -> Unit) -> Dialog,
+): HostChoice<Unit> = lock.withLock {
+    withContext(Dispatchers.Main.immediate) {
+        waitForUser(HostUiKind.SensitiveScreen) {
+            var choice: HostChoice<Unit>? = null
             while (choice == null) {
-                val attached = awaitForeground(notify)
-                choice = waitForUser(kind) { showTargetPrompt(attached, prompt) }
+                ui.awaitScreen()
+                val attached = ui.current() ?: continue
+                choice = showTargetPrompt(attached, prompt)
             }
             choice
         }
     }
 }
+
+private suspend fun <T : Any> HostUiCall.promptOnScreen(
+    attached: HostUi.Screen,
+    kind: HostUiKind,
+    prompt: (Activity, (T?) -> Unit) -> Dialog,
+): HostChoice<T>? = waitForUser(kind) { showTargetPrompt(attached, prompt) }
 
 private suspend fun <T : Any> HostUiCall.showTargetPrompt(
     attached: HostUi.Screen,
