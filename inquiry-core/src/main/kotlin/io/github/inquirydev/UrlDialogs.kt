@@ -83,12 +83,14 @@ internal fun confirmTargetAppRead(
     activity: Activity,
     host: String,
     target: UrlCandidate,
+    screenshot: Boolean,
     reply: (Unit?) -> Unit,
-): Dialog = UrlDialog(activity, host, "Read visible screen", reply).apply {
-    label("Read one visible synthetic screen?")
+): Dialog = UrlDialog(activity, host, if (screenshot) "Capture visible screen" else "Read visible screen", reply).apply {
+    label(if (screenshot) "Capture one visible synthetic screen?" else "Read one visible synthetic screen?")
     recipient(target)
+    if (screenshot) label("The image is checked on this device before it can be sent to the model.")
     label("After confirming, switch to the target app yourself within 30 seconds.")
-    actions("Cancel", "Read once") { Unit }
+    actions("Cancel", if (screenshot) "Capture once" else "Read once") { Unit }
 }
 
 internal fun resumeSensitiveScreen(

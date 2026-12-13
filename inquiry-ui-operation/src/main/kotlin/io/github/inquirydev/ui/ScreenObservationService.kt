@@ -4,8 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -13,8 +15,13 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.inquirydev.UiOperationCapability
+import io.github.inquirydev.CheckedTargetAppScreen
+import java.util.concurrent.Executor
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /** Android service entry point for the optional NON_PLAY module. */
@@ -59,11 +66,30 @@ class ScreenObservationService : AccessibilityService() {
     // During an explicitly armed read, subscribe to transition metadata for the target and
     // framework authentication only. Release the subscription before inspecting any nodes.
     internal suspend fun awaitRead(target: ComponentName): (() -> Observation)? =
+        when (val transition = awaitTransition(target)) {
+            is Transition.Protected -> { { Observation("waiting_for_user", transition.reason, target.packageName) } }
+            is Transition.Target -> { { observe(target, transition.windowId) } }
+            null -> null
+        }
+
+    internal suspend fun awaitScreenshot(
+        target: ComponentName,
+        session: ScreenshotSession,
+        trusted: () -> Boolean,
+    ): (suspend () -> CheckedTargetAppScreen)? = when (val transition = awaitTransition(target)) {
+        is Transition.Protected -> suspend { Observation("waiting_for_user", transition.reason, target.packageName).checked() }
+        is Transition.Target -> suspend {
+            checkScreenshot(target, transition.windowId, session, trusted)
+        }
+        null -> null
+    }
+
+    private suspend fun awaitTransition(target: ComponentName): Transition? =
         withContext(Dispatchers.Main.immediate) {
             if (connected !== this@ScreenObservationService || pending != null) return@withContext null
             val request = PendingRead(target)
             pending = request
-            val transition = try {
+            try {
                 if (!setTransitionEvents(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, target.packageName)) {
                     return@withContext null
                 }
@@ -73,14 +99,87 @@ class ScreenObservationService : AccessibilityService() {
                 pending = null
                 request.signal.close()
                 if (connected === this@ScreenObservationService) setTransitionEvents(0, target.packageName)
-            } ?: return@withContext null
-            return@withContext {
-                when (transition) {
-                    is Transition.Protected -> Observation("waiting_for_user", transition.reason, target.packageName)
-                    is Transition.Target -> observe(target, transition.windowId)
-                }
             }
         }
+
+    private suspend fun checkScreenshot(
+        target: ComponentName,
+        id: Int,
+        session: ScreenshotSession,
+        trusted: () -> Boolean,
+    ): CheckedTargetAppScreen {
+        if (Build.VERSION.SDK_INT < 34 || !trusted()) return Observation("unavailable").checked()
+        fun verify() = if (trusted()) observe(target, id, forScreenshot = true) else Observation("unavailable")
+        val read = verify()
+        if (read.status != "observed") return read.checked()
+        val source = TargetWindowScreenshot(read, ::verify) { captureWindow(id, read.markers) }
+        return try {
+            session.check(source)
+        } finally {
+            source.disarm()
+        }
+    }
+
+    @android.annotation.TargetApi(34)
+    private suspend fun captureWindow(id: Int, markers: List<ScreenMarker>): TargetWindowCapture {
+        val bounds = try {
+            withTargetWindow(id) { Rect().also(it::getBoundsInScreen) }
+        } catch (_: ProtectedWindow) {
+            return TargetWindowCapture.Failed("protected_window")
+        } ?: return TargetWindowCapture.Failed("window_changed")
+        return suspendCancellableCoroutine { continuation ->
+            val requestedAt = SystemClock.uptimeMillis()
+            try {
+                takeScreenshotOfWindow(id, imageExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val image = screenshot.hardwareBuffer.use { buffer ->
+                            if (!continuation.isActive || screenshot.timestamp < requestedAt ||
+                                buffer.width != bounds.width() || buffer.height != bounds.height() ||
+                                buffer.width.toLong() * buffer.height > 12_000_000
+                            ) return@use null
+                            try {
+                                val hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    ?: return@use null
+                                try {
+                                    hardware.copy(Bitmap.Config.ARGB_8888, true)
+                                } finally {
+                                    hardware.recycle()
+                                }
+                            } catch (_: RuntimeException) {
+                                null
+                            } catch (_: OutOfMemoryError) {
+                                null
+                            }
+                        }
+                        if (image == null) {
+                            continuation.resume(TargetWindowCapture.Failed("capture_failed"))
+                        } else {
+                            val localMarkers = markers.map { marker ->
+                                ScreenMarker(marker.number, Rect(marker.bounds).apply {
+                                    offset(-bounds.left, -bounds.top)
+                                })
+                            }
+                            continuation.resume(TargetWindowCapture.Frame(image, localMarkers)) { _, frame, _ ->
+                                (frame as TargetWindowCapture.Frame).bitmap.recycle()
+                            }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        val reason = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "protected_window"
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "capture_interval"
+                            ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "window_changed"
+                            else -> "capture_failed"
+                        }
+                        continuation.resume(TargetWindowCapture.Failed(reason))
+                    }
+                })
+            } catch (_: RuntimeException) {
+                continuation.resume(TargetWindowCapture.Failed("capture_failed"))
+            }
+        }
+    }
 
     private fun setTransitionEvents(types: Int, targetPackage: String): Boolean {
         val info = serviceInfo ?: return false
@@ -93,7 +192,7 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun deviceLocked(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
 
-    private fun observe(component: ComponentName, windowId: Int): Observation {
+    private fun observe(component: ComponentName, windowId: Int, forScreenshot: Boolean = false): Observation {
         val targetPackage = component.packageName
         return try {
             val result = withTargetWindow(windowId) { window ->
@@ -102,7 +201,7 @@ class ScreenObservationService : AccessibilityService() {
                     Observation("waiting_for_user", "protected_window", targetPackage)
                 } else AndroidNode(root, targetPackage, windowId).use {
                     val app = packageManager.getApplicationInfo(targetPackage, 0)
-                    VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString())
+                    VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString(), forScreenshot)
                 }
             } ?: Observation("unexpected_screen")
             if (result.status != "observed") return result
@@ -175,6 +274,7 @@ class ScreenObservationService : AccessibilityService() {
 
         private val systemPackages = setOf("android", "com.android.systemui")
         private val systemAuthentication = Regex("biometric|keyguard|confirmdevicecredential", RegexOption.IGNORE_CASE)
+        private val imageExecutor = Executor { Dispatchers.Default.dispatch(EmptyCoroutineContext, it) }
     }
 }
 
@@ -211,6 +311,7 @@ private class AndroidNode(
     }
     override val container get() = node.className?.toString() in containers && !node.isClickable && !node.isLongClickable
     override val childCount get() = node.childCount
+    override val screenBounds get() = Rect().also(node::getBoundsInScreen)
     override fun child(index: Int): VisibleNode? {
         val child = if (Build.VERSION.SDK_INT >= 33) node.getChild(index, 0) else node.getChild(index)
         return child?.let { AndroidNode(it, targetPackage, window) }

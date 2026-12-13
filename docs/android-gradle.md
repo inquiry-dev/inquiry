@@ -98,9 +98,13 @@ dependencies {
 }
 ```
 
-Use the same flavor-specific dependency scope for `inquiry-ui-screenshot`. The build checks each Android application variant's resolved compile and runtime dependencies, including transitive components. Its errors identify conflicting modules and the version, distribution, minimum SDK, or ABI requirement that failed.
+For optional screenshots, use `inquiry-ui-screenshot` in that flavor. It brings in `inquiry-ui-operation` transitively and bundles ML Kit Text Recognition v2 Chinese, Japanese and Korean models. The build checks each Android application variant's resolved compile and runtime dependencies, including transitive components. Its errors identify conflicting modules and the version, distribution, minimum SDK, or ABI requirement that failed.
 
-The core works at API 26. UI Operation and screenshots require API 30. If you add the [native bridge](native-host-tools.md), target `arm64-v8a` or `x86_64`. Kotlin-only apps can use the core by itself.
+The core works at API 26. Both UI libraries can be installed at API 30. Window-scoped screenshots require API 34, where Android can reject a secure target window. Query `UiOperationCapability` and `ScreenshotCapability` independently. When the screenshot module is installed, its `UiScreenshot.Installation.capability()` also reports live service and recognizer status.
+
+The screenshot dependency adds an accessibility screenshot capability, bundled native OCR libraries and model assets, and ML Kit's manifest contributions. Recognition runs on the device. ML Kit documents usage and performance metrics separately from recognition. The synthetic demo removes the Internet permission and uses a local scripted model. [ML Kit terms](https://developers.google.com/ml-kit/terms)
+
+If you add the [native bridge](native-host-tools.md), target `arm64-v8a` or `x86_64`. Kotlin-only apps can use the core by itself.
 
 ## Verify the local integration
 

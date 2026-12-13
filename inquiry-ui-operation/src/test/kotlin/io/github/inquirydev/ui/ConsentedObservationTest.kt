@@ -23,15 +23,27 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.TextView
 import io.github.inquirydev.HostUiKind
+import io.github.inquirydev.CheckedTargetAppScreen
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelImage
+import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TargetAppScreenshotReader
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.TraceDetailReview
+import io.github.inquirydev.TraceLevel
 import io.github.inquirydev.UiOperationCapability
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipInputStream
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -54,6 +66,94 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [30], manifest = Config.NONE, shadows = [ConsentedObservationTest.ServiceConnection::class])
 @Suppress("DEPRECATION")
 class ConsentedObservationTest {
+    @Test fun screenshotAttachmentRequiresAnImageModelAndNeverSurvivesSensitiveHandoff() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val target = installSyntheticTarget(activity)
+            val captureName = "capture_fixture"
+            val approved = ModelImage("image/png", "Y2hlY2tlZA==")
+            val withheld = ModelImage("image/png", "d2l0aGhlbGQ=")
+            val reads = AtomicInteger()
+            val closed = AtomicInteger()
+            val modelResults = AtomicInteger()
+
+            fun model(acceptsImages: Boolean) = object : ToolModelClient {
+                override val supportsImages = acceptsImages
+
+                override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+                    if (request.history.isEmpty()) {
+                        check(request.tools.any { it.name == captureName } == acceptsImages)
+                        if (acceptsImages) emit(ModelOutput.Call(ToolCall("capture", captureName, "{}")))
+                        else emit(ModelOutput.Text("Tree only"))
+                    } else {
+                        check(request.images == listOf(approved))
+                        check(request.history.single().result.value.toString() ==
+                            """{"status":"screenshot_observed"}""")
+                        modelResults.incrementAndGet()
+                        emit(ModelOutput.Text("Checked image received"))
+                    }
+                    return TokenUsage(1, 1)
+                }
+            }
+
+            activity.applicationInfo.flags = activity.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+            val inquiry = Inquiry(activity, mapOf("image" to { model(true) }, "text" to { model(false) }),
+                File(activity.noBackupFilesDir, "screenshot-test"))
+            runBlocking {
+                inquiry.traces.configureDetails(activity, TraceLevel.Full, TraceDetailReview { _, candidate -> candidate })
+            }
+            inquiry.registerTargetAppScreenshotReader(captureName, "Capture fixture", target, { true }) {
+                object : TargetAppScreenshotReader {
+                    override suspend fun awaitRead(): suspend () -> CheckedTargetAppScreen = {
+                        if (reads.incrementAndGet() == 1) {
+                            CheckedTargetAppScreen(buildJsonObject {
+                                put("status", "waiting_for_user")
+                                put("reason", "verification_code")
+                            }, withheld)
+                        } else {
+                            CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") }, approved)
+                        }
+                    }
+
+                    override fun close() { closed.incrementAndGet() }
+                }
+            }
+            inquiry.tools.hostUi.attach(activity)
+            fun submit(model: String) = inquiry.submit(TaskRequest("Read the synthetic shipment", model,
+                integrations = setOf(captureName), allowedApps = setOf(target.packageName),
+                targetApps = mapOf(captureName to target.packageName)))
+
+            val textTask = submit("text")
+            await { textTask.state.value.result != null }
+            assertEquals("Tree only", (textTask.state.value.result as TaskResult.Completed).text)
+            assertEquals(0, reads.get())
+            val imageTask = submit("image")
+            click("Target App Grant", "Grant access")
+            assertEquals(0, reads.get())
+            click("Capture visible screen", "Capture once")
+            await { imageTask.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
+            assertEquals(0, modelResults.get())
+            click("Sensitive screen", "Continue")
+            click("Capture visible screen", "Capture once")
+            await { imageTask.state.value.result != null }
+            assertEquals("Checked image received", (imageTask.state.value.result as TaskResult.Completed).text)
+            assertEquals(2, reads.get())
+            assertEquals(1, closed.get())
+            val record = imageTask.state.value.steps.toString()
+            assertFalse(record.contains(approved.base64))
+            assertFalse(record.contains(withheld.base64))
+            val output = ByteArrayOutputStream()
+            assertTrue(runBlocking { inquiry.traces.export(imageTask.id, output, TraceLevel.Full) })
+            ZipInputStream(output.toByteArray().inputStream()).use { trace ->
+                assertEquals("trace.json", trace.nextEntry.name)
+                val exported = trace.readBytes().decodeToString()
+                assertFalse(exported.contains(approved.base64))
+                assertFalse(exported.contains(withheld.base64))
+                assertNull(trace.nextEntry)
+            }
+        }
+    }
+
     @Test fun readsCurrentContentAndHandsOffNeutralIdSensitiveScreensThroughThePublicSdk() {
         Robolectric.buildActivity(Activity::class.java).setup().use { activityController ->
             val activity = activityController.get()

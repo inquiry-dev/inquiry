@@ -54,4 +54,15 @@ Build `:host-app:assembleAutomationDebug` from the repository root and install t
 
 The result shows the labels, roles and states exposed by the current visible accessibility tree. If the Task reaches a sensitive screen, it pauses observation and waits for the User to complete the step. Return to the reader, tap **Continue**, and confirm a fresh read when ready. The image fixture reports that the screen is unreadable. An unexpected foreground window stops the observation. Use **Forget logistics grant** to revoke access in the demo.
 
+## Try the checked screenshot demo
+
+Build `:host-app:assembleFullDebug` from the repository root and install it alongside the Logistics debug APK built with the same signing key. Open **Inquiry Logistics Reader** from the full build on Android 14 or newer and enable its **Inquiry Screen Reader** in Accessibility Settings. On Android 11–13 the full build reports screenshots as unsupported and still offers the tree reader.
+
+1. In the synthetic Logistics app, open **Delivery status image**. Return to the full reader, tap **Read logistics screen**, then grant access and confirm **Read once**. Switch to Logistics within 30 seconds.
+2. After the tree read, return to the reader. Confirm **Capture once**, then switch back to the same Logistics screen. Inquiry checks the whole window at its original resolution with the three recognizers in sequence. It adds the tree's component numbers after the checks pass.
+3. Return to the reader to see that the scripted model received a checked image. The script verifies delivery to the model interface. It does not infer the status shown in the image.
+4. Repeat using **Read with text-only model** or the automation build. The image is unreadable through the tree, and the model receives no capture tool. The secure sign-in and verification screens require the User to finish the step before starting a fresh read.
+
+Each capture requires a fresh confirmation and a focused, unobscured window from the matching synthetic fixture. Use **Cancel read** to stop the Task. Missing models, incomplete recognition, changed windows, and cancellation withhold the image. The eight-second capture limit includes setup and its single retry for temporary initialization failures. Recognized text stays on the checking path and screenshot bytes stay out of Task history and Trace. The demo requires no credentials or network access.
+
 Call `UiOperationCapability.query(context)` to check inclusion and enablement from a Host App. In an eligible variant, call `UiOperation.install(context, inquiry, name, target, isTrustedTarget)` with a fixed synthetic activity and a target trust check. Declare that app in the Host App's package visibility queries and attach the resumed Activity to `inquiry.tools.hostUi`. Wire `UiOperation.openSettings(activity)` to a User-controlled settings button. The regular `core` host variant can query capability and reports that the module is absent.

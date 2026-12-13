@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.os.Bundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
+import io.github.inquirydev.ScreenshotCapability
 import io.github.inquirydev.UiOperationCapability
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +29,7 @@ class CapabilityTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             assertEquals(UiOperationCapability.NotInstalled, UiOperationCapability.query(activity))
+            assertEquals(ScreenshotCapability.NotInstalled, ScreenshotCapability.query(activity))
             assertFalse(UiOperation.openSettings(activity))
 
             val service = ServiceInfo().apply {
@@ -54,7 +56,33 @@ class CapabilityTest {
             manager.setEnabled(true)
             manager.setEnabledAccessibilityServiceList(listOf(enabled))
             assertEquals(UiOperationCapability.Available, UiOperationCapability.query(activity))
+            assertEquals(ScreenshotCapability.NotInstalled, ScreenshotCapability.query(activity))
             assertFalse(UiOperation.openSettings(activity))
+
+            service.metaData.putBoolean("io.github.inquirydev.ui.screenshot", true)
+            packages.addOrUpdateService(service)
+            assertTrue(ScreenshotCapability.query(activity) is ScreenshotCapability.Unsupported)
+            assertEquals(UiOperationCapability.Available, UiOperationCapability.query(activity))
+        }
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun screenshotInstallationDoesNotEnableTheAccessibilityService() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val context = controller.get()
+            shadowOf(context.packageManager).addOrUpdateService(ServiceInfo().apply {
+                packageName = context.packageName
+                name = ScreenObservationService::class.java.name
+                permission = Manifest.permission.BIND_ACCESSIBILITY_SERVICE
+                metaData = Bundle().apply {
+                    putString("io.github.inquirydev.ui.distribution", "NON_PLAY")
+                    putBoolean("io.github.inquirydev.ui.screenshot", true)
+                }
+            })
+            assertEquals(UiOperationCapability.Disabled, UiOperationCapability.query(context))
+            assertEquals(ScreenshotCapability.Unavailable("Enable Inquiry Screen Reader."),
+                ScreenshotCapability.query(context))
         }
     }
 }

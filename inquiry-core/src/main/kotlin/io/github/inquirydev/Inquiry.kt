@@ -154,8 +154,24 @@ class Inquiry private constructor(
         awaitRead: suspend () -> (() -> JsonObject)?,
     ) {
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
-        TargetAppReader(app, authorizations, name, component, available, awaitRead)
+        TargetAppReader(app, authorizations, name, component, available, screenshot = false) {
+            awaitRead()?.let { read -> suspend { CheckedTargetAppScreen(read()) } }
+        }
             .register(tools, description)
+    }
+
+    /** Register the optional checked, consented screenshot adapter for one fixed Target App. */
+    fun registerTargetAppScreenshotReader(
+        name: String,
+        description: String,
+        component: ComponentName,
+        available: () -> Boolean,
+        createReader: () -> TargetAppScreenshotReader,
+    ) {
+        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
+        TargetAppReader(app, authorizations, name, component, available, screenshot = true) {
+            checkNotNull(kotlin.coroutines.coroutineContext[ModelScreens]).reader(name, createReader).awaitRead()
+        }.register(tools, description)
     }
 
     private fun TaskRequest.snapshot() = copy(

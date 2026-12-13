@@ -30,9 +30,24 @@ android {
             manifestPlaceholders["inquiryDistribution"] = "NON_PLAY"
             ndk.abiFilters += setOf("arm64-v8a", "x86_64")
         }
+        create("full") {
+            dimension = "capabilities"
+            applicationIdSuffix = ".full"
+            minSdk = 30
+            manifestPlaceholders["inquiryDistribution"] = "NON_PLAY"
+            ndk.abiFilters += setOf("arm64-v8a", "x86_64")
+        }
     }
 
-    sourceSets.named("automation") { kotlin.srcDir("src/native/kotlin") }
+    sourceSets.named("automation") {
+        kotlin.srcDir("src/native/kotlin")
+        kotlin.srcDir("src/uiDemo/kotlin")
+    }
+    sourceSets.named("full") {
+        kotlin.srcDir("src/native/kotlin")
+        kotlin.srcDir("src/uiDemo/kotlin")
+        manifest.srcFile("src/automation/AndroidManifest.xml")
+    }
 
     testOptions.unitTests.all {
         providers.gradleProperty("fixtureNativeLibraryPath").orNull?.let { path ->
@@ -57,6 +72,9 @@ dependencies {
     "automationImplementation"(project(":inquiry"))
     "automationImplementation"(project(":host-app:native-pdf"))
     "automationImplementation"(project(":inquiry-ui-operation"))
+    "fullImplementation"(project(":inquiry"))
+    "fullImplementation"(project(":host-app:native-pdf"))
+    "fullImplementation"(project(":inquiry-ui-screenshot"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")

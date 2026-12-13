@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -11,6 +12,7 @@ import android.widget.TextView
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.ScreenshotCapability
 import io.github.inquirydev.TaskHandle
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
@@ -34,22 +36,32 @@ class LogisticsObservationActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var settings: Button
     private lateinit var read: Button
+    private lateinit var textOnly: Button
+    private lateinit var cancelRead: Button
+    private lateinit var screenshot: TextView
+    private lateinit var queryScreenshot: () -> ScreenshotCapability
     private var task: TaskHandle? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        inquiry = Inquiry(this, mapOf("logistics" to ::demoModel))
-        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN,
-            ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")) {
+        inquiry = Inquiry(this, mapOf(
+            "logistics" to { demoModel(supportsImages = LogisticsScreenshotDemo.installed) },
+            "logistics-text" to { demoModel(supportsImages = false) },
+        ))
+        val target = ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")
+        val trustTarget = {
             val app = applicationContext
             app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
         }
+        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, trustTarget)
+        queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry, target, trustTarget)
         val gap = (20 * resources.displayMetrics.density).toInt()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(gap, gap, gap, gap)
         }
         capability = TextView(this).also(panel::addView)
+        screenshot = TextView(this).also(panel::addView)
         settings = Button(this).apply {
             text = "Open accessibility settings"
             setOnClickListener {
@@ -60,7 +72,16 @@ class LogisticsObservationActivity : Activity() {
         }.also(panel::addView)
         read = Button(this).apply {
             text = "Read logistics screen"
-            setOnClickListener { readScreen() }
+            setOnClickListener { readScreen(false) }
+        }.also(panel::addView)
+        textOnly = Button(this).apply {
+            text = "Read with text-only model"
+            visibility = if (LogisticsScreenshotDemo.installed) View.VISIBLE else View.GONE
+            setOnClickListener { readScreen(true) }
+        }.also(panel::addView)
+        cancelRead = Button(this).apply {
+            text = "Cancel read"
+            setOnClickListener { task?.let { handle -> scope.launch { inquiry.cancel(handle.id) } } }
         }.also(panel::addView)
         panel.addView(Button(this).apply {
             text = "Forget logistics grant"
@@ -108,21 +129,38 @@ class LogisticsObservationActivity : Activity() {
         }
         settings.isEnabled = state == UiOperationCapability.Disabled
         read.isEnabled = state == UiOperationCapability.Available && task == null
+        textOnly.isEnabled = read.isEnabled
+        cancelRead.isEnabled = task != null
+        screenshot.text = when (val capture = queryScreenshot()) {
+            ScreenshotCapability.NotInstalled -> "Screenshots are not installed."
+            is ScreenshotCapability.Unsupported -> capture.reason
+            ScreenshotCapability.Initializing -> "Preparing on-device screenshot checks."
+            ScreenshotCapability.Ready -> "Checked screenshots are available on request."
+            is ScreenshotCapability.Unavailable -> capture.reason
+        }
     }
 
-    private fun readScreen() {
+    private fun readScreen(textOnly: Boolean) {
         if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
-        val request = TaskRequest("Read the current synthetic logistics screen.", "logistics",
-            integrations = setOf(READ_LOGISTICS_SCREEN),
+        val model = if (textOnly) "logistics-text" else "logistics"
+        val tools = if (LogisticsScreenshotDemo.installed && !textOnly) {
+            setOf(READ_LOGISTICS_SCREEN, CAPTURE_LOGISTICS_SCREEN)
+        } else setOf(READ_LOGISTICS_SCREEN)
+        val request = TaskRequest("Read the current synthetic logistics screen.", model,
+            integrations = tools,
             allowedApps = setOf(LOGISTICS_FIXTURE),
-            targetApps = mapOf(READ_LOGISTICS_SCREEN to LOGISTICS_FIXTURE))
+            targetApps = tools.associateWith { LOGISTICS_FIXTURE })
         val handle = inquiry.submit(request)
         task = handle
         status.text = "Waiting for the read to finish."
         updateCapability()
         scope.launch {
             val result = handle.awaitResult()
-            status.text = (result as? TaskResult.Completed)?.text ?: "The read ended."
+            status.text = when (result) {
+                is TaskResult.Completed -> result.text
+                TaskResult.Cancelled -> "The read was cancelled."
+                else -> "The read ended."
+            }
             task = null
             updateCapability()
         }
@@ -131,8 +169,11 @@ class LogisticsObservationActivity : Activity() {
 
 private const val LOGISTICS_FIXTURE = "dev.inquiry.logistics"
 private const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
+internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
 
-private fun demoModel() = object : ToolModelClient {
+internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
+    override val supportsImages = supportsImages
+
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
             emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN, "{}")))
@@ -140,12 +181,25 @@ private fun demoModel() = object : ToolModelClient {
             val result = request.history.lastOrNull()?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
             val status = result?.get("status")?.jsonPrimitive?.contentOrNull
-            emit(ModelOutput.Text(tree ?: when (status) {
-                "unreadable" -> "This screen has no readable delivery status or visible detail."
-                "unexpected_screen" -> "The visible screen was outside the expected logistics demo."
-                "cancelled", "rejected" -> "The read was cancelled."
-                else -> "The reader or matching demo is unavailable."
-            }))
+            if (status == "unreadable" && request.history.last().call.name == READ_LOGISTICS_SCREEN &&
+                request.tools.any { it.name == CAPTURE_LOGISTICS_SCREEN }
+            ) {
+                emit(ModelOutput.Call(ToolCall("capture", CAPTURE_LOGISTICS_SCREEN, "{}")))
+                return TokenUsage(0, 0)
+            }
+            val response = when {
+                status == "screenshot_observed" && request.images.size == 1 ->
+                    "The scripted model received a checked screenshot. It does not interpret the delivery status."
+                status == "screenshot_observed" -> "The screenshot was unavailable to the model."
+                tree != null -> tree
+                else -> when (status) {
+                    "unreadable" -> "The delivery status could not be read from the available screen data."
+                    "unexpected_screen" -> "The visible screen was outside the expected logistics demo."
+                    "cancelled", "rejected" -> "The read was cancelled."
+                    else -> "The reader or matching demo is unavailable."
+                }
+            }
+            emit(ModelOutput.Text(response))
         }
         return TokenUsage(0, 0)
     }

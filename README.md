@@ -23,6 +23,7 @@ Tap **Start process recovery demo** to try an interrupted tool with a visible co
 
 See [Open content in another app](docs/open-url.md) for the Android SDK's handoff tools and approval flow.
 See [Kotlin App Integrations](docs/app-integrations.md) to register a named action and try the core sample's order lookup.
+See [the synthetic Logistics demo](logistics/README.md#try-the-checked-screenshot-demo) to compare the non-Play tree reader and optional screenshot variant.
 
 See [Android Gradle integration](docs/android-gradle.md) to publish and consume Inquiry from a local Maven repository.
 

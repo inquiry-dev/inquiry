@@ -17,10 +17,11 @@ internal class TargetAppReader(
     private val name: String,
     private val component: ComponentName,
     private val available: () -> Boolean,
-    private val awaitRead: suspend () -> (() -> JsonObject)?,
+    private val screenshot: Boolean,
+    private val awaitRead: suspend () -> (suspend () -> CheckedTargetAppScreen)?,
 ) {
     fun register(tools: HostTools, description: String) {
-        tools.registerTargetAppReader(name, description, available) { arguments ->
+        tools.registerTargetAppReader(name, description, available, component.packageName.takeIf { screenshot }) { arguments ->
             if (arguments.isEmpty()) observe() else status("invalid_arguments")
         }
     }
@@ -31,7 +32,9 @@ internal class TargetAppReader(
         val request = task.initial.request
         val targetPackage = component.packageName
         if (!request.permitsIntegration(name) || request.allowedApps?.contains(targetPackage) == false ||
-            request.targetApps[name]?.let { it != targetPackage } == true
+            request.targetApps[name]?.let { it != targetPackage } == true ||
+            (screenshot && (request.allowedApps?.contains(targetPackage) != true ||
+                request.targetApps[name] != targetPackage))
         ) return status("out_of_scope")
         if (!available()) return status("unavailable")
         val target = installedTarget() ?: return status("unavailable")
@@ -50,17 +53,25 @@ internal class TargetAppReader(
             if (!available() || target.identity != installedTarget()?.identity) return status("unavailable")
             if (!authorizations.allowsTargetApp(target, task.id)) return status("rejected")
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
-                confirmTargetAppRead(activity, host, target, reply)
+                confirmTargetAppRead(activity, host, target, screenshot, reply)
             }
             if (confirm.value == null) return status("cancelled")
             if (!available() || target.identity != installedTarget()?.identity) return status("unavailable")
             val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
-            val observation = authorizations.withTargetGrant(target, task.id) {
-                if (!available() || target.identity != installedTarget()?.identity) status("unavailable")
-                else read()
+            val screen = authorizations.withTargetGrant(target, task.id) {
+                if (!available() || target.identity != installedTarget()?.identity) {
+                    CheckedTargetAppScreen(status("unavailable"))
+                } else read()
             } ?: return status("rejected")
 
-            if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
+            val observation = screen.observation
+            val screenStatus = (observation["status"] as? JsonPrimitive)?.content
+            if (screenStatus != "waiting_for_user") {
+                if (screenshot && screenStatus == "screenshot_observed") {
+                    coroutineContext[ScreenAttachment]?.image = screen.image
+                }
+                return observation
+            }
             val reason = SensitiveScreenReason.from((observation["reason"] as? JsonPrimitive)?.content)
             val resume = call.sensitiveScreenPrompt { activity, reply ->
                 resumeSensitiveScreen(activity, host, target, reason, reply)

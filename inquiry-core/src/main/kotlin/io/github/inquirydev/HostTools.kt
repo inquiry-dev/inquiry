@@ -4,6 +4,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -70,9 +71,11 @@ class HostTools internal constructor(
         name: String,
         description: String,
         available: () -> Boolean,
+        imageTargetPackage: String?,
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, """{"type":"object","additionalProperties":false}""",
-        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler, available = available, targetReader = true)
+        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler,
+        available = available, targetReader = true, imageTargetPackage = imageTargetPackage)
 
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
@@ -87,6 +90,7 @@ class HostTools internal constructor(
         val integration: RegisteredAppIntegration? = null,
         val available: () -> Boolean,
         val targetReader: Boolean,
+        val imageTargetPackage: String?,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
         val approvalKey by lazy {
@@ -272,6 +276,7 @@ class HostTools internal constructor(
         integration: RegisteredAppIntegration? = null,
         available: () -> Boolean = { true },
         targetReader: Boolean = false,
+        imageTargetPackage: String? = null,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(timeoutMillis > 0)
@@ -280,14 +285,17 @@ class HostTools internal constructor(
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
         entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler,
-            integration, available, targetReader)
+            integration, available, targetReader, imageTargetPackage)
     }
 
     @Synchronized
-    internal fun snapshot(request: TaskRequest, structured: Boolean): Map<String, Entry> {
+    internal fun snapshot(request: TaskRequest, structured: Boolean, supportsImages: Boolean = false): Map<String, Entry> {
         val offered = entries.filter { (name, entry) ->
             val integration = entry.integration != null || entry === builtIns[name] || entry.targetReader
+            val imageTarget = entry.imageTargetPackage
             name !in request.disabledHostTools &&
+                (imageTarget == null || supportsImages && request.targetApps[name] == imageTarget &&
+                    request.allowedApps?.contains(imageTarget) == true) &&
                 (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name))) &&
                 entry.available()
         }
@@ -337,14 +345,14 @@ class HostTools internal constructor(
         currentCoroutineContext().ensureActive()
         task.markHandlerStarted(call)
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
+        val attachment = entry.imageTargetPackage?.let { ScreenAttachment() }
         val result = try {
             runHandler(entry.timeoutMillis) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)
-                val value = if (files == null) {
-                    entry.handler(arguments)
-                } else {
-                    withContext(ToolFiles(this@HostTools, files)) { entry.handler(arguments) }
-                }
+                val context = (attachment ?: EmptyCoroutineContext) +
+                    (files?.let { ToolFiles(this@HostTools, it) } ?: EmptyCoroutineContext)
+                val value = if (context == EmptyCoroutineContext) entry.handler(arguments)
+                else withContext(context) { entry.handler(arguments) }
                 ToolResult(value, screen = entry.screen)
             }
         } catch (error: TaskRecords.WriteFailure) {
@@ -360,6 +368,10 @@ class HostTools internal constructor(
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             ToolResult(error = "Internal tool error")
+        }
+        currentCoroutineContext().ensureActive()
+        if (attachment != null && result.error == null) {
+            currentCoroutineContext()[ModelScreens]?.image = attachment.image
         }
         if (!entry.screen && result.error == null) {
             result.value?.let { task.trace.toolDetail(TraceDetailKind.ToolResult, it) }

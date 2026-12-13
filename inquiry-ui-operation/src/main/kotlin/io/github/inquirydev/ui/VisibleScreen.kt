@@ -1,8 +1,10 @@
 package io.github.inquirydev.ui
 
+import android.graphics.Rect
 import java.text.Normalizer
 import java.util.Locale
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /** One visible accessibility node from the current Target App window. */
 internal interface VisibleNode : AutoCloseable {
@@ -20,6 +22,7 @@ internal interface VisibleNode : AutoCloseable {
     val enabled: Boolean
     val container: Boolean
     val childCount: Int
+    val screenBounds: Rect? get() = null
     fun child(index: Int): VisibleNode?
     override fun close() {}
 }
@@ -30,11 +33,14 @@ internal data class Observation(
     val reason: String? = null,
     val app: String? = null,
     val tree: String? = null,
+    @Transient val markers: List<ScreenMarker> = emptyList(),
+    @Transient val imageOnly: Boolean = false,
 )
 
 internal object VisibleScreen {
-    fun observe(root: VisibleNode, targetPackage: String, appLabel: String): Observation {
+    fun observe(root: VisibleNode, targetPackage: String, appLabel: String, forScreenshot: Boolean = false): Observation {
         val lines = mutableListOf<String>()
+        val markers = mutableListOf<ScreenMarker>()
         var visited = 0
         var hasVisibleDetail = false
         var unreadableScreen = false
@@ -62,6 +68,11 @@ internal object VisibleScreen {
                 val states = listOfNotNull(enabled, displayText(state)).joinToString(", ")
                 val number = lines.size + 1
                 lines += "  ".repeat(indentation) + "$number $type: $label [$states]"
+                if (forScreenshot) {
+                    val bounds = node.screenBounds ?: throw Stop("unreadable")
+                    if (bounds.isEmpty) throw Stop("unreadable")
+                    markers += ScreenMarker(number, bounds)
+                }
             }
             val childIndent = indentation + if (label != null || node.container && node.id != null) 1 else 0
             for (index in 0 until node.childCount) {
@@ -73,13 +84,14 @@ internal object VisibleScreen {
         return try {
             visit(root, 0, 0)
             when {
-                unreadableScreen -> Observation("unreadable")
+                unreadableScreen && !forScreenshot -> Observation("unreadable")
                 lines.isEmpty() -> Observation("unexpected_screen")
                 !hasVisibleDetail -> Observation("unreadable")
                 else -> {
                     val name = displayText(appLabel) ?: targetPackage
                     Observation("observed", app = targetPackage,
-                        tree = "$name ($targetPackage)\n" + lines.joinToString("\n"))
+                        tree = "$name ($targetPackage)\n" + lines.joinToString("\n"),
+                        markers = markers, imageOnly = unreadableScreen)
                 }
             }
         } catch (stop: Stop) {
@@ -92,7 +104,7 @@ internal object VisibleScreen {
 
     private class Stop(val status: String, val reason: String? = null) : RuntimeException()
 
-    private fun sensitiveRole(vararg labels: String?): String? {
+    fun sensitiveRole(vararg labels: String?): String? {
         for (label in labels) {
             if (label.isNullOrBlank()) continue
             if (label.length > 4096) return "protected_input"
