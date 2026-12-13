@@ -252,7 +252,8 @@ class HostTools internal constructor(private val conversations: Conversations?) 
         currentCoroutineContext().ensureActive()
         task.markHandlerStarted(call)
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
-        return try {
+        if (!entry.screen) task.trace.toolDetail(TraceDetailKind.ToolArguments, arguments)
+        val result = try {
             runHandler(entry.timeoutMillis) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)
                 val value = if (files == null) {
@@ -274,6 +275,10 @@ class HostTools internal constructor(private val conversations: Conversations?) 
             currentCoroutineContext().ensureActive()
             ToolResult(error = "Internal tool error")
         }
+        if (!entry.screen && result.error == null) {
+            result.value?.let { task.trace.toolDetail(TraceDetailKind.ToolResult, it) }
+        }
+        return result
     }
 }
 
