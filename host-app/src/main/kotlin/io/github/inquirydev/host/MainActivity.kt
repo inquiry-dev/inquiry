@@ -17,20 +17,32 @@ import android.widget.TextView
 import io.github.inquirydev.AnswerResult
 import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.UserQuestion
 import io.github.inquirydev.showApprovals
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : Activity() {
     private val screen = MainScope()
     private var taskId: String? = null
     private var resumed = false
     private var refreshQuestion: (() -> Unit)? = null
+    private var taskObservation: Job? = null
+    private var openReview: ((Intent) -> Unit)? = null
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openReview?.invoke(intent)
+    }
 
     override fun onResume() {
         super.onResume()
@@ -177,6 +189,23 @@ class MainActivity : Activity() {
             refreshNotes = addNoteEditor((application as HostApplication).notes)
             form.addView(this)
         }
+        val offlineReview = Button(this).apply {
+            id = R.id.offline_review
+            text = "Try offline recovery"
+            form.addView(this)
+        }
+        val restoreNetwork = Button(this).apply {
+            id = R.id.restore_network
+            text = "Restore simulated connection"
+            visibility = View.GONE
+            form.addView(this)
+        }
+        val resumeReview = Button(this).apply {
+            id = R.id.resume_review
+            text = "Resume offline review"
+            visibility = View.GONE
+            form.addView(this)
+        }
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
@@ -214,9 +243,11 @@ class MainActivity : Activity() {
             questionDemo.isEnabled = enabled
             approvalDemo.isEnabled = enabled
             review.isEnabled = enabled
+            offlineReview.isEnabled = enabled
         }
         fun showTask(id: String) {
-            if (taskId == id) return
+            if (taskId == id && taskObservation?.isActive == true) return
+            taskObservation?.cancel()
             taskId = id
             enableSubmission(false)
             follow.visibility = View.GONE
@@ -225,7 +256,7 @@ class MainActivity : Activity() {
             reply.text = ""
             result.text = ""
             progress.text = "Starting…"
-            screen.launch {
+            taskObservation = screen.launch {
                 val task = inquiry.get(id)
                 if (task == null) {
                     progress.text = "Task unavailable"
@@ -288,6 +319,21 @@ class MainActivity : Activity() {
                             reply.text = event.text
                             renderQuestion(event.pendingQuestion)
                             if (event.pendingApproval != null) progress.text = "Waiting for approval"
+                            if (event.pendingNetworkWait != null) progress.text = "Waiting for a connection"
+                            if (event.pauseReason == TaskPauseReason.NetworkTimeout) {
+                                progress.text = "Review paused while offline"
+                                enableSubmission(true)
+                            }
+                        }
+                        is TaskEvent.NetworkWaiting -> progress.text = "Waiting for a connection"
+                        is TaskEvent.NetworkRestored -> progress.text = "Connection restored"
+                        is TaskEvent.Paused -> {
+                            progress.text = "Review paused while offline"
+                            enableSubmission(true)
+                        }
+                        is TaskEvent.Resumed -> {
+                            progress.text = "Resuming review…"
+                            enableSubmission(false)
                         }
                         is TaskEvent.Step -> progress.text = "Step ${event.number}"
                         is TaskEvent.ApprovalRequested -> progress.text = "Waiting for approval"
@@ -313,14 +359,35 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                if (task.state.value.isInterrupted) result.text = "Interrupted"
+                if (task.state.value.isInterrupted && task.state.value.pauseReason == null) result.text = "Interrupted"
                 refreshQuestion = null
                 enableSubmission(true)
             }
         }
 
-        val active = (host.review.value as? Review.Running)?.id
+        val active = when (val reviewState = host.review.value) {
+            is Review.Running -> reviewState.id
+            is Review.Paused -> reviewState.id
+            else -> null
+        }
         (active ?: savedInstanceState?.getString("taskId"))?.let(::showTask)
+        fun restorePausedReview(id: String? = null) {
+            if (host.review.value != Review.Idle) return
+            screen.launch {
+                val candidates = withContext(Dispatchers.IO) {
+                    if (id == null) inquiry.unfinished() else listOfNotNull(inquiry.record(id))
+                }
+                val paused = candidates.firstOrNull {
+                    it.pauseReason == TaskPauseReason.NetworkTimeout && it.request.modelClientId == NETWORK_REVIEW
+                } ?: return@launch
+                if (host.review.value == Review.Idle) {
+                    host.review.value = Review.Paused(paused.id)
+                    showTask(paused.id)
+                }
+            }
+        }
+        openReview = { open -> open.getStringExtra(REVIEW_TASK_ID)?.let { restorePausedReview(it) } }
+        openReview?.invoke(intent)
         summarize.setOnClickListener {
             instruction.setText(SUMMARIZE_MEETINGS)
             submit.performClick()
@@ -348,23 +415,39 @@ class MainActivity : Activity() {
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
                 if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
-                cancel.visibility = if (reviewState is Review.Running) View.VISIBLE else View.GONE
+                cancel.visibility = if (reviewState is Review.Running || reviewState is Review.Paused) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
                 launchers.forEach { it.visibility = if (busy) View.GONE else View.VISIBLE }
+                offlineReview.visibility = if (busy || reviewState is Review.Paused) View.GONE else View.VISIBLE
+                restoreNetwork.visibility =
+                    if (reviewState is Review.Running && reviewState.controlledNetwork) View.VISIBLE else View.GONE
+                resumeReview.visibility = if (reviewState is Review.Paused) View.VISIBLE else View.GONE
                 when (reviewState) {
                     Review.Starting -> progress.text = "Starting review…"
                     is Review.Running -> {
                         showTask(reviewState.id)
                         cancel.setOnClickListener { screen.launch { inquiry.cancel(reviewState.id) } }
                     }
+                    is Review.Paused -> {
+                        showTask(reviewState.id)
+                        cancel.setOnClickListener {
+                            screen.launch {
+                                if (inquiry.cancel(reviewState.id)) {
+                                    getSystemService(NotificationManager::class.java).cancel(PAUSED_NOTICE)
+                                    host.review.value = Review.Idle
+                                    result.text = "Cancelled"
+                                }
+                            }
+                        }
+                    }
                     Review.Blocked -> progress.text = "Android blocked the review. Try again while Inquiry is open."
-                    Review.Idle -> Unit
+                    Review.Idle -> restorePausedReview()
                 }
             }
         }
-        review.setOnClickListener {
+        fun startReview(serviceIntent: Intent) {
             if (!resumed || isFinishing || host.review.value is Review.Running || host.review.value == Review.Starting) {
-                return@setOnClickListener
+                return
             }
             val notifications = getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 33 &&
@@ -372,22 +455,32 @@ class MainActivity : Activity() {
             ) {
                 progress.text = "Allow notifications, then tap Start background review again."
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
-                return@setOnClickListener
+                return
             }
             if (!notifications.areNotificationsEnabled() ||
                 notifications.getNotificationChannel(REVIEW_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
             ) {
                 progress.text = "Turn on Note reviews in Inquiry’s notification settings and try again."
-                return@setOnClickListener
+                return
             }
             host.review.value = Review.Starting
             try {
-                if (startForegroundService(Intent(this, ReviewService::class.java)) == null) {
+                if (startForegroundService(serviceIntent) == null) {
                     host.review.value = Review.Blocked
                 }
             } catch (_: RuntimeException) {
                 host.review.value = Review.Blocked
             }
+        }
+        review.setOnClickListener { startReview(Intent(this, ReviewService::class.java)) }
+        offlineReview.setOnClickListener {
+            startReview(Intent(this, ReviewService::class.java).setAction(OFFLINE_REVIEW_ACTION))
+        }
+        restoreNetwork.setOnClickListener { host.reviewOnline.value = true }
+        resumeReview.setOnClickListener {
+            val paused = host.review.value as? Review.Paused ?: return@setOnClickListener
+            host.reviewOnline.value = true
+            startReview(Intent(this, ReviewService::class.java).putExtra(REVIEW_TASK_ID, paused.id))
         }
         find.setOnClickListener {
             instruction.setText(FIND_MEETINGS)

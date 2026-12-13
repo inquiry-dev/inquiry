@@ -34,7 +34,7 @@ enum class SpanError {
     PartialResponse, ToolFailure, ToolTimeout, Rejected, Interrupted,
     ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired,
 }
-enum class WaitReason { Retry, Question, Queue, Approval, HostUi }
+enum class WaitReason { Retry, Question, Queue, Approval, HostUi, Network }
 enum class ToolOperation { Database, Network }
 
 private class ToolScope(val trace: TaskTrace, val parent: Int) : AbstractCoroutineContextElement(Key) {
@@ -71,7 +71,7 @@ data class Span(
     val toolOperation: ToolOperation? = null,
 )
 
-internal class TaskTrace(private val id: String, private val store: Traces?) {
+internal class TaskTrace(private val id: String, private val store: Traces?, paused: Boolean = false) {
     private val spans = mutableListOf<Span>()
     private val starts = mutableMapOf<Int, TimeSource.Monotonic.ValueTimeMark>()
     private val mutex = Mutex()
@@ -80,6 +80,7 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
     private var tool: Int? = null
     private var wait: Int? = null
     private var handlerStarted = false
+    private var priorRunMillis = 0L
 
     private fun open(
         operation: SpanOperation,
@@ -110,13 +111,14 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
     ) {
         if (index == null) return
         val start = starts.remove(index) ?: return
+        val duration = start.elapsedNow().inWholeMilliseconds + if (index == 0) priorRunMillis else 0
         spans[index] = spans[index].copy(
-            status = status, durationMillis = start.elapsedNow().inWholeMilliseconds, usage = usage, error = error,
+            status = status, durationMillis = duration, usage = usage, error = error,
         )
     }
 
     // Concurrent children have their own parent in coroutine context. Never hold the lock across a handler.
-    private suspend fun <T> update(change: () -> T): T? = withContext(NonCancellable) {
+    private suspend fun <T> update(parked: Boolean = false, change: () -> T): T? = withContext(NonCancellable) {
         mutex.withLock {
             if (store == null || !store.recording(id)) {
                 spans.clear()
@@ -124,14 +126,14 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
                 return@withLock null
             }
             val value = change()
-            store.save(Trace(id, spans.toList()))
+            store.save(Trace(id, spans.toList()), parked)
             if (starts.isEmpty()) spans.clear()
             value
         }
     }
 
     init {
-        if (store?.retention?.enabled == true) {
+        if (!paused && store?.retention?.enabled == true) {
             open(SpanOperation.Task, null)
             store.begin(Trace(id, spans.toList()))
         }
@@ -163,6 +165,37 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
         close(model, SpanStatus.Failed, SpanError.PartialResponse)
         close(step, SpanStatus.Failed, SpanError.PartialResponse)
         if (retry) wait = open(SpanOperation.Wait, 0, reason = WaitReason.Retry)
+    }
+
+    suspend fun waitForNetwork() = update {
+        close(wait)
+        wait = open(SpanOperation.Wait, 0, reason = WaitReason.Network)
+    }
+
+    suspend fun networkInterrupted() = update {
+        close(model, SpanStatus.Interrupted)
+        close(step, SpanStatus.Interrupted)
+    }
+
+    suspend fun park() = update(parked = true) {
+        close(wait, SpanStatus.Interrupted)
+        starts.keys.toList().asReversed().forEach { close(it, SpanStatus.Interrupted) }
+        wait = null
+        step = null
+        model = null
+    }
+
+    suspend fun resume() {
+        mutex.withLock {
+            store?.resume(id) { trace ->
+                spans.clear()
+                spans.addAll(trace.spans)
+                priorRunMillis = spans[0].durationMillis ?: 0
+                spans[0] = spans[0].copy(status = SpanStatus.Running, durationMillis = null, error = null)
+                starts[0] = TimeSource.Monotonic.markNow()
+                trace.copy(spans = spans.toList(), finishedAtEpochMillis = null)
+            }
+        }
     }
 
     suspend fun tool(callId: String, registeredName: String?) = update {

@@ -5,6 +5,7 @@ import android.widget.TextView
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.NetworkModelClient
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 internal const val SCRIPTED = "scripted"
 internal const val REVIEW = "scripted-review"
+internal const val NETWORK_REVIEW = "scripted-network-review"
 internal const val FIND_MEETINGS = "Find this week's meeting notes"
 internal const val EDIT_DEMO = "edit-demo"
 internal const val SCRIPTED_QUESTION = "scripted-question"
@@ -27,12 +29,14 @@ internal const val LAST_MEETING = "What was the last meeting about?"
 internal sealed interface Review {
     data object Idle : Review
     data object Starting : Review
-    data class Running(val id: String) : Review
+    data class Running(val id: String, val controlledNetwork: Boolean = false) : Review
+    data class Paused(val id: String) : Review
     data object Blocked : Review
 }
 
 class HostApplication : Application() {
     internal val review = MutableStateFlow<Review>(Review.Idle)
+    internal val reviewOnline = MutableStateFlow(true)
     val notes = Notes()
     lateinit var inquiry: Inquiry
         private set
@@ -45,8 +49,10 @@ class HostApplication : Application() {
                 SCRIPTED_QUESTION to ::scriptedQuestionModel,
                 EDIT_DEMO to { editModel(notes) },
                 REVIEW to ::reviewModel,
+                NETWORK_REVIEW to ::networkReviewModel,
             ),
             noBackupFilesDir.resolve("tasks"),
+            connectivity = reviewOnline,
         )
         notes.register(inquiry)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
@@ -59,6 +65,13 @@ class HostApplication : Application() {
             }
             null
         }
+    }
+}
+
+private fun networkReviewModel() = object : ToolModelClient, NetworkModelClient {
+    override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        emit(ModelOutput.Text("The simulated network review finished."))
+        return TokenUsage(0, 0)
     }
 }
 

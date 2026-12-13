@@ -28,6 +28,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -40,6 +41,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AnthropicModelClientTest {
+    @Test(timeout = 10_000)
+    fun aRemoteConfigurationWaitsOfflineWhileALoopbackConfigurationCanRun() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("Local")) }
+            val remote = AnthropicModelClient(AnthropicSettings("fixture", 1_000, maxOutputTokens = 100)) {
+                error("Credentials should only be requested when online")
+            }
+            val local = endpoint.client()
+            val inquiry = Inquiry(
+                mapOf("remote" to { remote }, "local" to { local }), connectivity = MutableStateFlow(false),
+            )
+            val task = inquiry.submit(TaskRequest("Remote", "remote"))
+            task.state.first { it.pendingNetworkWait != null }
+            assertTrue(inquiry.cancel(task.id))
+            assertEquals(TaskResult.Cancelled, task.awaitResult())
+            val reply = inquiry.submit(TaskRequest("Local", "local")).awaitResult() as TaskResult.Completed
+            assertEquals("Local", reply.text)
+        }
+    }
+
     @Test(timeout = 12_000)
     fun followUpKeepsDirectAnswersSeparateFromSummarizedToolData() = runBlocking {
         Endpoint().use { endpoint ->

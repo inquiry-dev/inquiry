@@ -162,13 +162,20 @@ class Traces internal constructor(private val directory: File?) {
         }))
     }
 
-    internal suspend fun save(trace: Trace) = lock.withLock {
+    internal suspend fun resume(id: String, reopen: (Trace) -> Trace) = lock.withLock {
+        if (!retention.enabled) return@withLock
+        val trace = read(id)?.takeIf { it.spans.isNotEmpty() } ?: return@withLock
+        finished.remove(id)
+        begin(reopen(trace))
+    }
+
+    internal suspend fun save(trace: Trace, parked: Boolean = false) = lock.withLock {
         val active = live[trace.taskId] ?: return@withLock
         val next = trace.copy(incomplete = trace.incomplete || active.value?.incomplete == true)
         if (next.running) {
             active.value = write(next)
         } else {
-            active.value = complete(next)
+            active.value = if (parked) write(next) else complete(next)
             live.remove(trace.taskId)
         }
     }

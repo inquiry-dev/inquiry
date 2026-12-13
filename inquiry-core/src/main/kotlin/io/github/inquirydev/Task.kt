@@ -134,11 +134,24 @@ data class TaskLimits(
     val maxSteps: Int = 50,
     val maxTokens: Long? = null,
     val totalTimeoutMillis: Long? = null,
+    val networkWaitTimeoutMillis: Long = 600_000,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null) :
+        this(maxSteps, maxTokens, totalTimeoutMillis, 600_000)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        maxSteps: Int = this.maxSteps,
+        maxTokens: Long? = this.maxTokens,
+        totalTimeoutMillis: Long? = this.totalTimeoutMillis,
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis)
+
     init {
         require(maxSteps > 0)
         require(maxTokens == null || maxTokens > 0)
         require(totalTimeoutMillis == null || totalTimeoutMillis > 0)
+        require(networkWaitTimeoutMillis > 0)
     }
 }
 
@@ -172,6 +185,8 @@ sealed interface TaskResult {
     }
 }
 
+enum class TaskPauseReason { NetworkTimeout }
+
 sealed interface TaskEvent {
     /** One-based within the Task, or zero before the first model call. */
     val stepId: Int
@@ -182,7 +197,27 @@ sealed interface TaskEvent {
         val steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
         val pendingQuestion: UserQuestion? = null,
         val pendingApproval: ApprovalRequest? = null,
+        val pendingNetworkWait: NetworkWait? = null,
+        val pauseReason: TaskPauseReason? = null,
     ) : TaskEvent {
+        @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+        constructor(
+            step: Int,
+            text: String,
+            steps: List<TaskStep> = if (step == 0) emptyList() else listOf(TaskStep(step, text)),
+            pendingQuestion: UserQuestion? = null,
+            pendingApproval: ApprovalRequest? = null,
+        ) : this(step, text, steps, pendingQuestion, pendingApproval, null, null)
+
+        @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+        fun copy(
+            step: Int = this.step,
+            text: String = this.text,
+            steps: List<TaskStep> = this.steps,
+            pendingQuestion: UserQuestion? = this.pendingQuestion,
+            pendingApproval: ApprovalRequest? = this.pendingApproval,
+        ) = Snapshot(step, text, steps, pendingQuestion, pendingApproval, pendingNetworkWait, pauseReason)
+
         constructor(
             step: Int,
             text: String,
@@ -218,6 +253,11 @@ sealed interface TaskEvent {
     }
 
     data class TextDelta(val text: String, override val stepId: Int = 1) : TaskEvent
+
+    data class NetworkWaiting(val wait: NetworkWait, override val stepId: Int) : TaskEvent
+    data class NetworkRestored(override val stepId: Int) : TaskEvent
+    data class Paused(val reason: TaskPauseReason, override val stepId: Int) : TaskEvent
+    data class Resumed(override val stepId: Int) : TaskEvent
 
     /** Events for the same call share this ID, including its eventual result. */
     interface Tool : TaskEvent {
@@ -273,7 +313,29 @@ data class TaskState(
     val pendingQuestion: UserQuestion? = null,
     val isQueued: Boolean = false,
     val pendingApproval: ApprovalRequest? = null,
+    val pendingNetworkWait: NetworkWait? = null,
+    val pauseReason: TaskPauseReason? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        steps: List<TaskStep>,
+        result: TaskResult?,
+        isInterrupted: Boolean = false,
+        pendingQuestion: UserQuestion? = null,
+        isQueued: Boolean = false,
+        pendingApproval: ApprovalRequest? = null,
+    ) : this(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval, null, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        isInterrupted: Boolean = this.isInterrupted,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+        isQueued: Boolean = this.isQueued,
+        pendingApproval: ApprovalRequest? = this.pendingApproval,
+    ) = TaskState(steps, result, isInterrupted, pendingQuestion, isQueued, pendingApproval, pendingNetworkWait, pauseReason)
+
     constructor(steps: List<TaskStep>, result: TaskResult?, isInterrupted: Boolean = false) :
         this(steps, result, isInterrupted, null, false)
 
@@ -442,7 +504,38 @@ data class TaskRecord(
     val conversationId: String = id,
     val previousTaskId: String? = null,
     val pendingApproval: ApprovalRequest? = null,
+    val pendingNetworkWait: NetworkWait? = null,
+    val networkCheckpoint: NetworkCheckpoint? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        id: String,
+        request: TaskRequest,
+        steps: List<TaskStep> = emptyList(),
+        result: TaskResult? = null,
+        pendingQuestion: UserQuestion? = null,
+        queueOrder: Long? = null,
+        conversationId: String = id,
+        previousTaskId: String? = null,
+        pendingApproval: ApprovalRequest? = null,
+    ) : this(id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId, pendingApproval, null, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        id: String = this.id,
+        request: TaskRequest = this.request,
+        steps: List<TaskStep> = this.steps,
+        result: TaskResult? = this.result,
+        pendingQuestion: UserQuestion? = this.pendingQuestion,
+        queueOrder: Long? = this.queueOrder,
+        conversationId: String = this.conversationId,
+        previousTaskId: String? = this.previousTaskId,
+        pendingApproval: ApprovalRequest? = this.pendingApproval,
+    ) = TaskRecord(
+        id, request, steps, result, pendingQuestion, queueOrder, conversationId, previousTaskId,
+        pendingApproval, pendingNetworkWait, networkCheckpoint,
+    )
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         id: String,
@@ -519,6 +612,8 @@ data class TaskRecord(
 
     val isQueued: Boolean get() = queueOrder != null
     val pendingHostUi: HostUiRequest? get() = steps.lastOrNull()?.pendingHostUi
+    val pauseReason: TaskPauseReason?
+        get() = if (result == null && queueOrder == null && networkCheckpoint != null) TaskPauseReason.NetworkTimeout else null
 
     constructor(id: String, request: TaskRequest, steps: List<TaskStep> = emptyList(), result: TaskResult? = null) :
         this(id, request, steps, result, null, null)
@@ -574,7 +669,7 @@ class TaskHandle internal constructor(
         return turns.asReversed()
     }
 
-    internal val trace = TaskTrace(id, records?.traces)
+    internal val trace = TaskTrace(id, records?.traces, paused = initial.pauseReason != null)
     private val result = CompletableDeferred<TaskResult>().apply { initial.result?.let { complete(it) } }
     private var current = TaskState(
         initial.steps, initial.result,
@@ -582,12 +677,14 @@ class TaskHandle internal constructor(
         pendingQuestion = initial.pendingQuestion,
         isQueued = records != null || initial.isQueued,
         pendingApproval = initial.pendingApproval,
+        pendingNetworkWait = initial.pendingNetworkWait,
+        pauseReason = initial.pauseReason,
     )
     private val latest = MutableStateFlow(current)
     private val observers = mutableSetOf<Channel<TaskEvent>>()
 
     private val mutations = Mutex()
-    private val generatedFiles = mutableListOf<String>()
+    private val generatedFiles = initial.networkCheckpoint?.fileIds.orEmpty().toMutableList()
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
@@ -751,9 +848,7 @@ class TaskHandle internal constructor(
         synchronized(observers) {
             if (includeSnapshot) {
                 inbox.trySend(
-                    TaskEvent.Snapshot(
-                        current.step, current.text, current.steps, current.pendingQuestion, current.pendingApproval,
-                    ),
+                    current.snapshot(),
                 )
             }
             val end = current.result
@@ -785,6 +880,8 @@ class TaskHandle internal constructor(
         val next = when (event) {
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
+            is TaskEvent.NetworkWaiting -> current.copy(pendingNetworkWait = event.wait)
+            is TaskEvent.NetworkRestored -> current.copy(pendingNetworkWait = null)
             is TaskEvent.HostUiRequested -> updateStep(event.stepId) {
                 check(pendingHostUi == null)
                 copy(pendingHostUi = event.request)
@@ -806,13 +903,14 @@ class TaskHandle internal constructor(
             }
             is TaskEvent.Finished -> error("Finish the Task through finish()")
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
+            is TaskEvent.Paused, is TaskEvent.Resumed -> error("Only the queue controls paused Tasks")
         }
         persist(next, event)
     }
 
     internal suspend fun finish(result: TaskResult) = mutate {
         if (current.result != null) return@mutate
-        val terminal = current.copy(steps = current.steps.clearHostUi(), result = result, pendingQuestion = null, isQueued = false, pendingApproval = null)
+        val terminal = current.terminal(result)
         persist(terminal, TaskEvent.Finished(result, current.step))
         waitingAnswer = null
         waitingApproval = null
@@ -836,15 +934,18 @@ class TaskHandle internal constructor(
             is TaskEvent.HostUiReturned -> trace.answered()
             is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
             is TaskEvent.Finished -> trace.finish(change.result)
+            is TaskEvent.NetworkWaiting -> trace.waitForNetwork()
+            is TaskEvent.NetworkRestored -> trace.answered()
             else -> Unit
         }
         deliver(next, event, following)
     }
 
-    private suspend fun save(next: TaskState) {
+    private suspend fun save(next: TaskState, checkpoint: NetworkCheckpoint? = null) {
         val record = initial.copy(
             steps = next.steps, result = next.result,
             pendingQuestion = next.pendingQuestion, pendingApproval = next.pendingApproval,
+            queueOrder = null, pendingNetworkWait = next.pendingNetworkWait, networkCheckpoint = checkpoint,
         )
         checkNotNull(records).save(record)
     }
@@ -855,7 +956,7 @@ class TaskHandle internal constructor(
         execution.ensureActive()
         if (current.steps.last().text.isEmpty()) return@mutate
         val next = updateStep(current.step) { copy(text = "") }
-        persist(next, TaskEvent.Snapshot(next.step, next.text, next.steps, next.pendingQuestion, next.pendingApproval))
+        persist(next, next.snapshot())
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {
@@ -871,7 +972,7 @@ class TaskHandle internal constructor(
         waitingAnswer = null
         waitingApproval = null
         authorizations.endTask(id)
-        val terminal = current.copy(steps = current.steps.clearHostUi(), result = failure, pendingQuestion = null, isQueued = false, pendingApproval = null)
+        val terminal = current.terminal(failure)
         deliver(terminal, TaskEvent.Finished(failure, current.step))
     }
 
@@ -892,11 +993,35 @@ class TaskHandle internal constructor(
 
     internal fun completed(usage: TokenUsage): TaskResult.Completed {
         val snapshot = state.value
-        val files = synchronized(generatedFiles) { generatedFiles.toList() }
-        return TaskResult.Completed(snapshot.text, emptyList(), files, snapshot.step, usage)
+        return TaskResult.Completed(snapshot.text, emptyList(), fileIds(), snapshot.step, usage)
+    }
+
+    internal fun fileIds(): List<String> = synchronized(generatedFiles) { generatedFiles.toList() }
+
+    internal suspend fun park(checkpoint: NetworkCheckpoint) = mutate {
+        val reason = TaskPauseReason.NetworkTimeout
+        val paused = current.copy(pendingNetworkWait = null, pauseReason = reason)
+        save(paused, checkpoint)
+        authorizations.endTask(id)
+        trace.park()
+        deliver(paused, TaskEvent.Paused(reason, paused.step))
+    }
+
+    internal suspend fun resumed(queued: Boolean) = mutate {
+        val next = current.copy(isInterrupted = false, isQueued = queued, pauseReason = null)
+        deliver(next, TaskEvent.Resumed(next.step))
     }
 
     internal fun fileCreated(id: String) {
         synchronized(generatedFiles) { generatedFiles.add(id) }
     }
 }
+
+private fun TaskState.snapshot() = TaskEvent.Snapshot(
+    step, text, steps, pendingQuestion, pendingApproval, pendingNetworkWait, pauseReason,
+)
+
+private fun TaskState.terminal(result: TaskResult) = copy(
+    steps = steps.clearHostUi(), result = result, pendingQuestion = null, isQueued = false,
+    pendingApproval = null, pendingNetworkWait = null, pauseReason = null,
+)

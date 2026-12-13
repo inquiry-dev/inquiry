@@ -18,6 +18,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -33,6 +34,30 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class OpenAiTaskTest {
+    @Test(timeout = 10_000)
+    fun aRemoteConfigurationWaitsOfflineWhileALoopbackConfigurationCanRun() = runBlocking {
+        LocalEndpoint({
+            sse(
+                """{"choices":[{"delta":{"content":"Local"},"finish_reason":"stop"}]}""",
+                """{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}""", "[DONE]",
+            )
+        }).use { endpoint ->
+            val remote = OpenAiModelClient("https://example.invalid/v1", "fixture", 1_000) {
+                error("Credentials should only be requested when online")
+            }
+            val local = OpenAiModelClient(endpoint.baseUrl, "fixture", 1_000) { "fixture-token" }
+            val inquiry = Inquiry(
+                mapOf("remote" to { remote }, "local" to { local }), connectivity = MutableStateFlow(false),
+            )
+            val task = inquiry.submit(TaskRequest("Remote", "remote"))
+            task.state.first { it.pendingNetworkWait != null }
+            assertTrue(inquiry.cancel(task.id))
+            assertEquals(TaskResult.Cancelled, task.awaitResult())
+            val reply = inquiry.submit(TaskRequest("Local", "local")).awaitResult() as TaskResult.Completed
+            assertEquals("Local", reply.text)
+        }
+    }
+
     @Test(timeout = 12_000)
     fun followUpKeepsDirectAnswersSeparateFromSummarizedToolData() = runBlocking {
         LocalEndpoint({
