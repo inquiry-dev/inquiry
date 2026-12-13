@@ -130,7 +130,9 @@ internal class UrlTools(
                     candidates(request, url, target).isEmpty() -> UrlStatus.Unavailable
                     else -> {
                         coroutineContext.ensureActive()
-                        launch(takeover.screen.activity, url, target)
+                        launch(takeover.screen.activity, url, target).also {
+                            if (it == UrlStatus.Unconfirmed) task.urlLaunched()
+                        }
                     }
                 }.let(::Dispatch)
             } ?: return declined(UrlStatus.Rejected)

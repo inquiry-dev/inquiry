@@ -28,6 +28,8 @@ Attach the eligible Activity with `inquiry.tools.hostUi.attach(activity)` in `on
 
 Use `inquiry.authorizations.list()` and `revoke(id)` to manage Grants. A Grant entry identifies the app in `targetPackage`. **This task** expires with Task completion. **Always allow** is stored privately for the Host App.
 
-`unconfirmed` means Android accepted the handoff without a result from the Target App. Ask the User to confirm any outcome that later work depends on. `cancelled` means the User stopped selection or takeover, `rejected` means a policy or Grant prevented the launch, `unavailable` means the SDK could not use an eligible handler, and `failed` means the launch failed. The User can return to the Host App through Android.
+`unconfirmed` means Android accepted the handoff without a result from the Target App. When the Task completes, `TaskResult.Completed.unconfirmedActions` contains an `open_url` entry for each such handoff. The saved result retains these entries and carries only the action name in this list. Ask the User to confirm any outcome that later work depends on. `cancelled` means the User stopped selection or takeover, `rejected` means a policy or Grant prevented the launch, `unavailable` means the SDK could not use an eligible handler, and `failed` means the launch failed. The User can return to the Host App through Android.
+
+Use `TaskRequest.disabledHostTools` to disable either SDK URL tool for a Task. The SDK reserves both names in the Android registry.
 
 The [review recording](examples/open-url-robolectric.mp4) uses Robolectric native graphics. It shows the live SDK dialogs from `UrlOpenTest` as the test selects a different app, grants access, cancels one takeover, and confirms a later one. The test observes the requested Android launch and the `unconfirmed` result. Device behavior remains untested.

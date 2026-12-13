@@ -647,6 +647,7 @@ class TaskHandle internal constructor(
     internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
     internal var urlTarget: UrlCandidate? = null
     internal val declinedUrls = mutableMapOf<String, UrlStatus>()
+    private val unconfirmedActions = mutableListOf<String>()
 
     private class WaitingApproval(
         val owner: Job,
@@ -936,7 +937,11 @@ class TaskHandle internal constructor(
     internal fun completed(usage: TokenUsage): TaskResult.Completed {
         val snapshot = state.value
         val files = synchronized(generatedFiles) { generatedFiles.toList() }
-        return TaskResult.Completed(snapshot.text, emptyList(), files, snapshot.step, usage)
+        return TaskResult.Completed(snapshot.text, unconfirmedActions.toList(), files, snapshot.step, usage)
+    }
+
+    internal fun urlLaunched() {
+        unconfirmedActions.add(OPEN_URL)
     }
 
     internal fun fileCreated(id: String) {

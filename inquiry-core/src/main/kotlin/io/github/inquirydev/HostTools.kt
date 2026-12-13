@@ -50,8 +50,9 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
 
+    /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
-    fun remove(name: String): Boolean = entries.remove(name) != null
+    fun remove(name: String): Boolean = name !in builtIns && entries.remove(name) != null
 
     internal class Entry(
         val definition: ToolDefinition,
