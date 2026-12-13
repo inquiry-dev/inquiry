@@ -24,8 +24,8 @@ internal data class TaskCheckpoint(
     val handoffActions: List<String> = emptyList(),
     val rejectedTransfers: Set<String> = emptySet(),
 ) {
-    fun targetFor(action: HandoffAction) = handoffTargets[action.toolName]
-        ?: urlTarget.takeIf { action == HandoffAction.OpenUrl }
+    fun targetFor(action: String) = handoffTargets[action]
+        ?: urlTarget.takeIf { action == OPEN_URL }
 }
 
 internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {

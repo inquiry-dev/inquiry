@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.serializer
 
 sealed interface FollowUpResult {
     data class Started(val task: TaskHandle) : FollowUpResult
@@ -51,8 +52,16 @@ class Inquiry private constructor(
         modelClients: Map<String, () -> ModelClient>,
         fixedUrls: Set<String>,
         recordDirectory: File? = null,
-    ) : this(context.applicationContext, modelClients, recordDirectory, fixedUrls.toSet(),
-        androidConnectivity(context.applicationContext))
+    ) : this(context, modelClients, fixedUrls, recordDirectory, androidConnectivity(context.applicationContext))
+
+    /** Enable Android tools with a Host-provided connectivity signal. */
+    constructor(
+        context: Context,
+        modelClients: Map<String, () -> ModelClient>,
+        fixedUrls: Set<String> = emptySet(),
+        recordDirectory: File? = null,
+        connectivity: Flow<Boolean>,
+    ) : this(context.applicationContext, modelClients, recordDirectory, fixedUrls.toSet(), connectivity)
 
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
@@ -69,6 +78,18 @@ class Inquiry private constructor(
     init {
         require(factories.isNotEmpty()) { "Register at least one Model Client" }
     }
+
+    /**
+     * Register a named, typed screen handoff. [prepare] builds the request without side effects.
+     * It may be called for discovery as well as execution. Leave consequential work to the User.
+     */
+    inline fun <reified A : Any> appIntegration(
+        name: String,
+        description: String,
+        candidatePackages: Set<String>,
+        result: ActivityResultSemantics,
+        noinline prepare: (A) -> ActivityRequest,
+    ) = tools.registerAppIntegration(name, description, candidatePackages, result, serializer<A>(), prepare)
 
     /** Reattach to a live Task or open its last saved state without starting work. */
     suspend fun get(id: String): TaskHandle? {
@@ -124,6 +145,7 @@ class Inquiry private constructor(
         allowedApps = allowedApps?.let { Collections.unmodifiableSet(it.toSet()) },
         targetApps = Collections.unmodifiableMap(targetApps.toMap()),
         directUrls = Collections.unmodifiableSet(directUrls.toSet()),
+        integrations = integrations?.let { Collections.unmodifiableSet(it.toSet()) },
     )
 
     private fun entry(initial: TaskRecord) = entry(SavedTask(initial, TaskCheckpoint()), false)

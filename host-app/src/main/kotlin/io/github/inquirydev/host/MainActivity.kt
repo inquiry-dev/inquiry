@@ -99,6 +99,13 @@ class MainActivity : Activity() {
             visibility = View.GONE
             form.addView(this)
         } else null
+        val trackingRequest = OrderTrackingDemo.request()
+        val trackOrder = trackingRequest?.let { request ->
+            Button(this).apply {
+                text = request.instruction
+                form.addView(this)
+            }
+        }
         val instruction = EditText(this).apply {
             id = R.id.instruction
             hint = "Enter an instruction"
@@ -143,7 +150,10 @@ class MainActivity : Activity() {
             text = "Review saved tasks"
             form.addView(this)
         }
-        val launchers = listOf(intro, find, summarize, instruction, submit, questionDemo, approvalDemo, review, reviewHint, recoveryDemo, savedTasks)
+        val launchers = listOfNotNull(
+            intro, find, summarize, trackOrder, instruction, submit, questionDemo, approvalDemo,
+            review, reviewHint, recoveryDemo, savedTasks,
+        )
         val reviewTitle = label(24f).apply {
             text = "Meeting summary"
             setTypeface(typeface, Typeface.BOLD)
@@ -262,6 +272,7 @@ class MainActivity : Activity() {
 
         fun enableSubmission(enabled: Boolean) {
             submit.isEnabled = enabled
+            trackOrder?.isEnabled = enabled
             find.isEnabled = enabled
             summarize.isEnabled = enabled
             questionDemo.isEnabled = enabled
@@ -452,6 +463,9 @@ class MainActivity : Activity() {
         if (intent.action == OPEN_SAVED_TASKS && savedInstanceState == null) selectSavedTask()
         recoveryDemo.setOnClickListener {
             showTask(inquiry.submit(TaskRequest(RECOVERY_INSTRUCTION, RECOVERY)).id)
+        }
+        trackOrder?.setOnClickListener {
+            showTask(inquiry.submit(requireNotNull(trackingRequest)).id)
         }
         fun restorePausedReview(id: String? = null) {
             if (host.review.value != Review.Idle) return

@@ -14,13 +14,37 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal val unconfirmedHandoff = handoffResult("unconfirmed")
 internal val rejectedDataTransfer = handoffResult("rejected", rejected = true)
 internal class DataTransferRejected : Exception()
+internal const val FIND_APPS = "find_apps_for_action"
+private val handoffJson = Json { encodeDefaults = true }
+
+internal class RegisteredAppIntegration(
+    val name: String,
+    val description: String,
+    val candidatePackages: Set<String>,
+    val prepare: (JsonObject) -> ActivityRequest,
+) {
+    fun handoff(arguments: JsonObject): Handoff? {
+        val activity = prepare(arguments)
+        val fields = activity.fields()
+        if (fields.sumOf { (key, value) -> key.length.toLong() + value.length } > MAX_TRANSFER_LENGTH) return null
+        return Handoff(name, description, activity.intent(), fields, integrationProposal,
+            candidatePackages = candidatePackages)
+    }
+}
+
+private val integrationProposal = object : HandoffProposal {
+    override val suggestedApp: String? = null
+    override val modelExplanation: String? = null
+}
 
 private fun handoffResult(status: String, rejected: Boolean = false) = ToolResult(
     buildJsonObject {
@@ -65,7 +89,12 @@ internal class UrlTools(
     private val authorizations: Authorizations,
 ) {
     @Serializable
-    private data class Find(val action: String, val url: String? = null, val mimeType: String? = null)
+    private data class Find(
+        val action: String,
+        val url: String? = null,
+        val mimeType: String? = null,
+        val arguments: JsonObject? = null,
+    )
 
     @Serializable
     private data class App(val packageName: String, val label: String)
@@ -74,12 +103,33 @@ internal class UrlTools(
     private data class Result(val status: UrlStatus, val candidates: List<App>? = null)
 
     fun install(tools: HostTools, documents: DocumentTools?) {
-        tools.register<Find, Result>(
-            "find_apps_for_action",
+        tools.register(
+            FIND_APPS,
             "Find eligible Target Apps for open_url, share_text, compose_email, compose_sms, dial, open_map, " +
                 "pick_content, open_document, or create_document. For open_url, supply the exact URL. " +
-                "For document actions, supply the MIME type.",
-        ) { find(it, documents) }
+                "For document actions, supply the MIME type. For a registered action, supply its typed arguments " +
+                "as an arguments object.",
+            """
+            {
+              "type":"object",
+              "properties":{
+                "action":{"type":"string"},
+                "url":{"anyOf":[{"type":"string"},{"type":"null"}]},
+                "mimeType":{"anyOf":[{"type":"string"},{"type":"null"}]},
+                "arguments":{"anyOf":[{"type":"object"},{"type":"null"}]}
+              },
+              "required":["action"],
+              "additionalProperties":false
+            }
+            """.trimIndent(),
+        ) { input ->
+            val query = try {
+                Json.decodeFromJsonElement(Find.serializer(), input)
+            } catch (_: IllegalArgumentException) {
+                throw ToolFailure("Invalid arguments")
+            }
+            handoffJson.encodeToJsonElement(Result.serializer(), find(query, tools, documents))
+        }
         tools.register<OpenUrl, Result>(
             OPEN_URL,
             "Open an HTTP or HTTPS URL. URLs other than fixed pages and exact User-provided links require " +
@@ -107,10 +157,20 @@ internal class UrlTools(
         }
     }
 
-    private suspend fun find(input: Find, documents: DocumentTools?): Result {
+    private suspend fun find(input: Find, tools: HostTools, documents: DocumentTools?): Result {
         val task = checkNotNull(coroutineContext[HostUiCall]).task
         val request = task.initial.request
-        if (input.action in request.disabledHostTools) return Result(UrlStatus.Unavailable)
+        if (input.action in request.disabledHostTools || !request.permitsIntegration(input.action)) {
+            return Result(UrlStatus.Unavailable)
+        }
+        val integration = tools.appIntegration(input.action)
+        if (integration != null) {
+            integrationScope(request, integration)?.let { return Result(it) }
+            val handoff = integration.handoff(input.arguments ?: return Result(UrlStatus.Rejected))
+                ?: return Result(UrlStatus.Rejected)
+            return available(candidates(request, handoff.name, handoff.intent,
+                task.checkpoint.targetFor(handoff.name), handoff.candidatePackages))
+        }
         val action = HandoffAction.entries.firstOrNull { it.toolName == input.action }
         if (action == null) {
             val found = documents?.find(input.action, input.mimeType) ?: return Result(UrlStatus.Unavailable)
@@ -121,10 +181,30 @@ internal class UrlTools(
             val url = input.url?.let(::webUrl) ?: return Result(UrlStatus.Rejected)
             action.intent(url)
         } else action.intent()
-        val candidates = candidates(request, action, intent, task.checkpoint.targetFor(action))
-            .distinctBy { it.packageName }.map { App(it.packageName, it.label) }
-        return if (candidates.isEmpty()) Result(UrlStatus.Unavailable)
-        else Result(UrlStatus.Available, candidates)
+        return available(candidates(request, input.action, intent, task.checkpoint.targetFor(input.action)))
+    }
+
+    private fun available(candidates: List<UrlCandidate>): Result {
+        val apps = candidates.distinctBy { it.packageName }.map { App(it.packageName, it.label) }
+        return if (apps.isEmpty()) Result(UrlStatus.Unavailable) else Result(UrlStatus.Available, apps)
+    }
+
+    private fun integrationScope(request: TaskRequest, integration: RegisteredAppIntegration): UrlStatus? {
+        val name = integration.name
+        if (!request.permitsIntegration(name) || name in request.disabledHostTools) return UrlStatus.Unavailable
+        if (outsideTargetScope(request, name)) return UrlStatus.Rejected
+        val selected = request.targetApps[name]
+        if (selected != null && selected !in integration.candidatePackages) return UrlStatus.Unavailable
+        if (request.allowedApps?.none(integration.candidatePackages::contains) == true) return UrlStatus.Unavailable
+        return null
+    }
+
+    suspend fun openIntegration(integration: RegisteredAppIntegration, arguments: JsonObject): JsonElement {
+        val request = checkNotNull(coroutineContext[HostUiCall]).task.initial.request
+        val status = integrationScope(request, integration) ?: run {
+            integration.handoff(arguments)?.let { open(it) } ?: UrlStatus.Rejected
+        }
+        return handoffJson.encodeToJsonElement(Result.serializer(), Result(status))
     }
 
     private suspend fun openUrl(input: OpenUrl): UrlStatus {
@@ -140,8 +220,8 @@ internal class UrlTools(
         val call = checkNotNull(coroutineContext[HostUiCall])
         val task = call.task
         val request = task.initial.request
-        val action = handoff.action
-        if (outsideTargetScope(request, action.toolName)) return UrlStatus.Rejected
+        val action = handoff.name
+        if (!request.permitsIntegration(action) || outsideTargetScope(request, action)) return UrlStatus.Rejected
         if (!handoff.fixedUrl && handoff.fields.any { !Charsets.UTF_8.newEncoder().canEncode(it.second) }) {
             return UrlStatus.Rejected
         }
@@ -153,7 +233,8 @@ internal class UrlTools(
             return status
         }
 
-        fun candidates(locked: UrlTarget?) = candidates(request, action, handoff.intent, locked)
+        fun candidates(locked: UrlTarget?) =
+            candidates(request, action, handoff.intent, locked, handoff.candidatePackages)
         val notify = { notifyForeground(call, action) }
         val eligible = candidates(task.checkpoint.targetFor(action)).distinctBy { it.packageName }
         val target = when (eligible.size) {
@@ -161,7 +242,7 @@ internal class UrlTools(
             1 -> eligible.single()
             else -> call.targetPrompt<UrlCandidate>(HostUiKind.AppSelection, notify) { activity, reply ->
                 chooseTargetApp(activity, hostLabel(), handoff.description, eligible, handoff.proposal.suggestedApp, reply,
-                    prompt = if (action == HandoffAction.OpenUrl) "Choose which app receives this link."
+                    prompt = if (action == OPEN_URL) "Choose which app receives this link."
                     else "Choose which app handles this request.")
             }.value ?: return declined(UrlStatus.Cancelled)
         }
@@ -175,13 +256,13 @@ internal class UrlTools(
                 }
             }?.value ?: return declined(UrlStatus.Rejected)
             if (candidates(identity).isEmpty()) return UrlStatus.Unavailable
-            authorizations.rememberTargetApp(target, choice, task.id, action.toolName)
+            authorizations.rememberTargetApp(target, choice, task.id, action)
         }
 
         while (true) {
             val takeover = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, notify) { activity, reply ->
                 confirmTargetTakeover(activity, hostLabel(), handoff.description, target, reply,
-                    prompt = if (action == HandoffAction.OpenUrl) "Switch to this app and open the link?"
+                    prompt = if (action == OPEN_URL) "Switch to this app and open the link?"
                     else "Switch to this app?")
             }
             if (takeover.value == null) return declined(UrlStatus.Cancelled)
@@ -231,12 +312,25 @@ internal class UrlTools(
     private enum class DataApproval { Departed, Rejected, Allowed }
 
     private fun Handoff.rejectionKey(): String {
-        val transfer = Json.encodeToString(listOf(action.toolName) + fields.map { it.second })
+        val data = if (candidatePackages == null) fields.map { it.second }
+        else fields.flatMap { (key, value) -> listOf(key, value) }
+        val transfer = Json.encodeToString(listOf(name) + data)
         return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(transfer.toByteArray()))
     }
 
-    private fun candidates(request: TaskRequest, action: HandoffAction, intent: Intent, locked: UrlTarget?) =
-        targetCandidates(context, intent, request.allowedApps, request.targetApps[action.toolName], locked)
+    private fun candidates(
+        request: TaskRequest,
+        action: String,
+        intent: Intent,
+        locked: UrlTarget?,
+        registeredPackages: Set<String>? = null,
+    ): List<UrlCandidate> {
+        val selected = request.targetApps[action]
+        if (registeredPackages == null) return targetCandidates(context, intent, request.allowedApps, selected, locked)
+        val allowed = request.allowedApps?.intersect(registeredPackages) ?: registeredPackages
+        if (allowed.isEmpty() || (locked != null && locked.packageName !in allowed)) return emptyList()
+        return targetCandidates(context, intent, allowed, selected ?: allowed.singleOrNull(), locked)
+    }
 
     private fun launch(activity: Context, intent: Intent, target: UrlCandidate): UrlStatus = try {
         activity.startActivity(Intent(intent).setComponent(target.component))
@@ -249,7 +343,7 @@ internal class UrlTools(
 
     private fun hostLabel() = context.applicationInfo.loadLabel(context.packageManager).toString()
 
-    private fun notifyForeground(call: HostUiCall, action: HandoffAction): () -> Unit =
-        notifyTargetForeground(context, call.task.id, if (action == HandoffAction.OpenUrl)
+    private fun notifyForeground(call: HostUiCall, action: String): () -> Unit =
+        notifyTargetForeground(context, call.task.id, if (action == OPEN_URL)
             "Review your pending request to open a link." else "Review your pending app handoff.")
 }
