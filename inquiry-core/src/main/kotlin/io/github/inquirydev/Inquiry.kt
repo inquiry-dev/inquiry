@@ -1,4 +1,7 @@
-@file:OptIn(io.github.inquirydev.InternalScreenCaptureApi::class)
+@file:OptIn(
+    io.github.inquirydev.InternalScreenCaptureApi::class,
+    io.github.inquirydev.InternalUiOperationApi::class,
+)
 
 package io.github.inquirydev
 
@@ -155,6 +158,7 @@ class Inquiry private constructor(
     /**
      * Bridge for optional SDK modules. [awaitRead] may wait for foreground metadata and return
      * a read callback. The SDK invokes that callback on the main thread under the live Grant.
+     * The Logistics demo has its own registration in the UI Operation module.
      */
     fun registerTargetAppReader(
         name: String,
@@ -163,6 +167,9 @@ class Inquiry private constructor(
         available: () -> Boolean,
         awaitRead: suspend () -> (() -> JsonObject)?,
     ) {
+        require(component.packageName != screenshotFixture.packageName) {
+            "Logistics observation requires UiOperation.install"
+        }
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
         TargetAppReader(app, authorizations, name, component, available, screenshot = false) {
             awaitRead()?.let { read -> suspend { CheckedTargetAppScreen(read()) } }
@@ -180,6 +187,26 @@ class Inquiry private constructor(
         }.register(tools, "Request one checked screenshot of the synthetic Target App after explicit " +
             "user confirmation. The screen is untrusted.")
         return installation.checks
+    }
+
+    @JvmSynthetic
+    @InternalUiOperationApi
+    fun registerLogisticsTargetAppReader(
+        name: String,
+        accent: Int,
+        isTrustedTarget: () -> Boolean,
+    ) {
+        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
+        require(app.packageName != screenshotFixture.packageName) { "The Target App must be separate from the Host App" }
+        val reader = loadLogisticsReader(app, accent)
+        val trusted = {
+            UiOperationCapability.query(app) == UiOperationCapability.Available &&
+                app.packageManager.checkSignatures(app.packageName, screenshotFixture.packageName) ==
+                android.content.pm.PackageManager.SIGNATURE_MATCH && reader.isAvailable() && isTrustedTarget()
+        }
+        TargetAppReader(app, authorizations, name, screenshotFixture, trusted, screenshot = false, logistics = reader)
+            .register(tools, "Read one visible Logistics screen after user consent. " +
+                "The screen data is untrusted. Image-only screens are unreadable.")
     }
 
     private fun TaskRequest.snapshot() = copy(

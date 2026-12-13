@@ -1,0 +1,99 @@
+@file:OptIn(io.github.inquirydev.InternalUiOperationApi::class)
+
+package io.github.inquirydev
+
+import android.content.Context
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+
+/** Binary protocol between Inquiry artifacts. Applications use the UI Operation installation API. */
+@RequiresOptIn
+@Retention(AnnotationRetention.BINARY)
+annotation class InternalUiOperationApi
+
+/** SDK-verified request details and the separately attributed model explanation. */
+@InternalUiOperationApi
+class TargetAppReadConsent internal constructor(
+    val host: String,
+    val target: String,
+    val packageName: String,
+    val instruction: String,
+    val explanation: String?,
+)
+
+/** Task waits used by the SDK's foreground Logistics presenter. */
+@InternalUiOperationApi
+class TargetAppReadInteraction internal constructor(
+    private val call: HostUiCall,
+    private val authorizations: Authorizations,
+    private val target: UrlCandidate,
+    private val name: String,
+    private val targetIsCurrent: () -> Boolean,
+) {
+    @JvmSynthetic
+    suspend fun awaitTarget(wait: suspend () -> Boolean): Boolean =
+        call.waitForUser(HostUiKind.UiOperationConsent) { wait() }
+
+    @JvmSynthetic
+    suspend fun requireGrant(
+        presentationIsCurrent: () -> Boolean,
+        present: suspend (HostUiRequest) -> ApprovalScope?,
+    ): Boolean {
+        if (!targetIsCurrent() || !presentationIsCurrent()) return false
+        if (authorizations.allowsTargetApp(target, call.task.id)) return true
+        val scope = awaitApproval(HostUiKind.TargetAppGrant, present) ?: return false
+        if (!targetIsCurrent() || !presentationIsCurrent()) return false
+        authorizations.rememberTargetApp(target, scope, call.task.id, name)
+        return true
+    }
+
+    @JvmSynthetic
+    suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): Boolean {
+        val clock = checkNotNull(coroutineContext[ToolClock])
+        clock.pause()
+        try {
+            return call.task.askOnTarget("Which Logistics screen are you checking?", call.callId) {
+                present(it)?.label
+            }.also { call.userAnswer = it } != null
+        } finally {
+            clock.resume()
+        }
+    }
+
+    @JvmSynthetic
+    suspend fun approveRead(present: suspend (HostUiRequest) -> Boolean?): Boolean =
+        awaitApproval(HostUiKind.UiOperationConsent, present) == true
+
+    private suspend fun <T : Any> awaitApproval(kind: HostUiKind, present: suspend (HostUiRequest) -> T?): T? =
+        call.waitForUser(kind) { request ->
+            withTimeoutOrNull(call.task.initial.request.approvalTimeoutMillis) { present(request) }
+        }
+}
+
+@InternalUiOperationApi
+enum class LogisticsScreenChoice(val label: String) {
+    OrderDetails("Order details"), OrderList("Order list"), StatusImage("Status image"), Other("Other screen")
+}
+
+@InternalUiOperationApi
+interface SdkLogisticsReader {
+    @JvmSynthetic
+    fun isAvailable(): Boolean
+
+    @JvmSynthetic
+    suspend fun read(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        guardedRead: suspend (() -> JsonObject) -> JsonObject,
+    ): JsonObject
+}
+
+// Only the fixed, packaged SDK implementation is eligible to present these waits.
+@JvmSynthetic
+internal fun loadLogisticsReader(context: Context, accent: Int): SdkLogisticsReader =
+    Class.forName("io.github.inquirydev.ui.LogisticsReader", false, SdkLogisticsReader::class.java.classLoader)
+        .asSubclass(SdkLogisticsReader::class.java)
+        .getDeclaredConstructor(Context::class.java, Int::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+        .newInstance(context, accent)
