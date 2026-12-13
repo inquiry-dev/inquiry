@@ -1,0 +1,342 @@
+package io.github.inquirydev.nativefixture
+
+import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.nativebridge.NativeHostTools
+import io.github.inquirydev.nativebridge.NativeTasks
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [26], manifest = Config.NONE)
+class NativeTasksTest {
+    @Test
+    fun nativeAndKotlinSeeTheSameTaskAndRequests() = runBlocking {
+        val start = CompletableDeferred<Unit>()
+        val questionGate = CompletableDeferred<Unit>()
+        val model = ToolModelClient { request, emit ->
+            if (request.instruction == "next") {
+                emit(ModelOutput.Text("Follow-up"))
+            } else {
+                when (request.history.size) {
+                    0 -> {
+                        start.await()
+                        emit(ModelOutput.Text("第一段🙂"))
+                        questionGate.await()
+                        emit(ModelOutput.Call(ToolCall("question-call", "ask_user", """{"prompt":"Which one?"}""")))
+                    }
+                    1 -> emit(ModelOutput.Call(ToolCall("count-call", "native_count", "{}")))
+                    else -> emit(ModelOutput.Text("Finished ✓"))
+                }
+            }
+            TokenUsage(2, 3)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        val adapter = NativeTasks(inquiry)
+        val consumer = TaskConsumer()
+        val initialCount = consumer.toolCalls()
+        assertTrue(consumer.registerTool(NativeHostTools(inquiry.tools)))
+        Session(consumer, adapter).use { native ->
+            val id = native.reply(Command.Submit, input = request("root")).text("taskId")
+            val task = checkNotNull(inquiry.get(id))
+            val kotlinSnapshot = CompletableDeferred<Unit>()
+            val kotlinView = async {
+                withTimeout(8_000) {
+                    task.observe().onEach { if (it is TaskEvent.Snapshot) kotlinSnapshot.complete(Unit) }.toList()
+                }
+            }
+            withTimeout(8_000) { kotlinSnapshot.await() }
+
+            native.start(Command.Observe, id).use { first ->
+                assertMessage(first.next(), "snapshot", id)
+                start.complete(Unit)
+                assertEquals("第一段🙂", first.until("textDelta").text("text"))
+                assertTrue(first.stop())
+                first.released()
+                assertFalse(first.stop())
+                assertNull(task.state.value.result)
+                assertNull(first.take())
+            }
+
+            native.start(Command.Observe, id).use { second ->
+                assertEquals("第一段🙂", second.next().text("text"))
+                questionGate.complete(Unit)
+                val questionEvent = second.until("questionAsked")
+                val question = questionEvent.getValue("question").jsonObject
+                val questionId = question.text("id")
+                assertEquals(task.state.value.pendingQuestion?.id, questionId)
+                assertEquals("question-call", questionEvent.text("toolCallId"))
+                assertMessage(native.reply(Command.Answer, id, questionId, "第二個🙂"), "applied", id)
+                assertMessage(native.reply(Command.Answer, id, questionId, "late"), "noLongerPending", id)
+                val answer = second.until("questionAnswered").getValue("answer").jsonObject
+                assertEquals("第二個🙂", answer.text("text"))
+
+                assertEquals("question-call", second.until("toolResult").text("toolCallId"))
+                assertEquals("count-call", second.until("toolCall").text("toolCallId"))
+                val approvalEvent = second.until("approvalRequested")
+                val approval = approvalEvent.getValue("request").jsonObject
+                val approvalId = approval.text("id")
+                assertEquals(task.state.value.pendingApproval?.id, approvalId)
+                assertEquals("count-call", approvalEvent.text("toolCallId"))
+                assertMessage(native.reply(Command.Approval, id, approvalId, allow("Always")), "invalidRequest", id)
+                assertMessage(native.reply(Command.Approval, id, "unknown", allow("Once")), "noLongerPending", id)
+                assertMessage(native.reply(Command.Approval, id, approvalId, allow("Once")), "applied", id)
+                assertMessage(native.reply(Command.Approval, id, approvalId, allow("Once")), "noLongerPending", id)
+                assertEquals(approvalId, second.until("approvalResolved").text("requestId"))
+                assertEquals("count-call", second.until("toolResult").text("toolCallId"))
+                val terminal = second.until("finished")
+                second.released()
+
+                val kotlinEvents = kotlinView.await()
+                assertEquals("第一段🙂", kotlinEvents.filterIsInstance<TaskEvent.TextDelta>().first().text)
+                assertEquals(questionId, kotlinEvents.filterIsInstance<TaskEvent.QuestionAsked>().single().question.id)
+                assertEquals(approvalId, kotlinEvents.filterIsInstance<TaskEvent.ApprovalRequested>().single().request.id)
+                assertEquals(1, kotlinEvents.filterIsInstance<TaskEvent.Tool.Result>().count { it.toolCallId == "count-call" })
+                val kotlinResult = kotlinEvents.filterIsInstance<TaskEvent.Finished>().single().result
+                assertEquals(Json.encodeToJsonElement(kotlinResult), terminal.getValue("result"))
+                assertEquals(initialCount + 1, consumer.toolCalls())
+                val record = native.reply(Command.Record, id)
+                assertMessage(record, "record", id)
+                assertEquals(Json { encodeDefaults = true }.encodeToJsonElement(inquiry.record(id)), record.getValue("record"))
+                val result = native.reply(Command.Result, id)
+                assertMessage(result, "result", id)
+                assertEquals(terminal.getValue("result"), result.getValue("result"))
+            }
+
+            native.start(Command.Observe, id).use { saved ->
+                assertMessage(saved.next(), "snapshot", id)
+                assertMessage(saved.next(), "finished", id)
+                saved.released()
+                assertNull(saved.take())
+            }
+            val next = native.reply(Command.FollowUp, id, input = request("next"))
+            assertEquals("started", next.text("kind"))
+            assertEquals(task.conversationId, next.text("conversationId"))
+            val nextId = next.text("taskId")
+            assertNotEquals(id, nextId)
+            assertEquals(id, checkNotNull(inquiry.get(nextId)).previousTaskId)
+            val stale = native.reply(Command.FollowUp, id, input = request("stale"))
+            assertMessage(stale, "notLatest", id)
+            assertEquals(nextId, stale.text("latestTaskId"))
+            assertEquals("Follow-up", native.reply(Command.Result, nextId).getValue("result").jsonObject.text("text"))
+        }
+    }
+
+    @Test
+    fun observerReleaseIsIndependentOfTaskCancellation() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val model = ToolModelClient { _, emit ->
+            gate.await()
+            emit(ModelOutput.Text("Continued"))
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        val adapter = NativeTasks(inquiry)
+        val consumer = TaskConsumer()
+        Session(consumer, adapter).use { native ->
+            val id = native.reply(Command.Submit, input = request("working")).text("taskId")
+            val live = checkNotNull(inquiry.get(id))
+            native.start(Command.Observe, id, stopInCallback = true).use { selfStopping ->
+                assertMessage(selfStopping.next(), "snapshot", id)
+                selfStopping.released()
+                assertTrue(consumer.stoppedInCallback(selfStopping.handle))
+                assertNull(live.state.value.result)
+                assertNull(selfStopping.take())
+            }
+            Session(consumer, adapter).use { other ->
+                other.start(Command.Observe, id).use { closed ->
+                    assertMessage(closed.next(), "snapshot", id)
+                    other.close()
+                    closed.released()
+                    assertFalse(closed.stop())
+                    assertEquals(0L, consumer.launch(other.id, Command.Record.ordinal, id.encodeToByteArray(), null, null, false))
+                    assertNull(live.state.value.result)
+                    assertNull(closed.take())
+                }
+            }
+            native.start(Command.Result, id).use { result ->
+                native.start(Command.Observe, id).use { observation ->
+                    assertMessage(observation.next(), "snapshot", id)
+                    assertMessage(native.reply(Command.FollowUp, id, input = request("early")), "unfinished", id)
+                    assertMessage(native.reply(Command.Cancel, id), "cancelled", id)
+                    assertEquals(TaskResult.Cancelled, withTimeout(8_000) { live.awaitResult() })
+                    assertEquals("cancelled", observation.until("finished").getValue("result").jsonObject.text("type"))
+                    observation.released()
+                }
+                assertEquals("cancelled", result.next().getValue("result").jsonObject.text("type"))
+                result.released()
+            }
+            assertMessage(native.reply(Command.Cancel, id), "notCancelled", id)
+            assertMessage(native.reply(Command.Record, "missing"), "notFound", "missing")
+            assertEquals("invalidRequest", native.reply(Command.Submit, input = "{").text("kind"))
+        }
+    }
+
+    @Test
+    fun callbacksRetainRequestIdsAfterQuestionAndApprovalDeadlines() {
+        val questionGate = CompletableDeferred<Unit>()
+        val approvalGate = CompletableDeferred<Unit>()
+        val model = ToolModelClient { request, emit ->
+            when (request.instruction) {
+                "question" -> {
+                    questionGate.await()
+                    emit(ModelOutput.Call(ToolCall("expires", "ask_user", """{"prompt":"Still there?"}""")))
+                }
+                "approval" -> if (request.history.isEmpty()) {
+                    approvalGate.await()
+                    emit(ModelOutput.Call(ToolCall("expires", "native_count", "{}")))
+                } else {
+                    emit(ModelOutput.Text("Approval expired"))
+                }
+            }
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        val adapter = NativeTasks(inquiry)
+        val consumer = TaskConsumer()
+        assertTrue(consumer.registerTool(NativeHostTools(inquiry.tools)))
+        val initialCount = consumer.toolCalls()
+        Session(consumer, adapter).use { native ->
+            val questionRequest = """{"instruction":"question","modelClientId":"fixture","questionTimeoutMillis":100}"""
+            val questionTask = native.reply(Command.Submit, input = questionRequest).text("taskId")
+            native.start(Command.Observe, questionTask).use { observation ->
+                assertMessage(observation.next(), "snapshot", questionTask)
+                questionGate.complete(Unit)
+                val questionId = observation.until("questionAsked").getValue("question").jsonObject.text("id")
+                val result = observation.until("finished").getValue("result").jsonObject
+                assertEquals("QuestionExpired", result.text("reason"))
+                observation.released()
+                assertMessage(native.reply(Command.Answer, questionTask, questionId, "late"), "noLongerPending", questionTask)
+            }
+
+            val approvalRequest = """{"instruction":"approval","modelClientId":"fixture","approvalTimeoutMillis":100}"""
+            val approvalTask = native.reply(Command.Submit, input = approvalRequest).text("taskId")
+            native.start(Command.Observe, approvalTask).use { observation ->
+                assertMessage(observation.next(), "snapshot", approvalTask)
+                approvalGate.complete(Unit)
+                val approvalId = observation.until("approvalRequested").getValue("request").jsonObject.text("id")
+                val resolved = observation.until("approvalResolved")
+                assertEquals(approvalId, resolved.text("requestId"))
+                assertEquals("reject", resolved.getValue("decision").jsonObject.text("kind"))
+                assertMessage(native.reply(Command.Approval, approvalTask, approvalId, allow("Once")), "noLongerPending", approvalTask)
+                assertMessage(observation.until("finished"), "finished", approvalTask)
+                observation.released()
+                assertEquals(initialCount, consumer.toolCalls())
+            }
+        }
+    }
+
+    private enum class Command { Submit, FollowUp, Observe, Record, Result, Cancel, Answer, Approval }
+
+    private class Session(private val consumer: TaskConsumer, adapter: NativeTasks) : AutoCloseable {
+        val id = consumer.open(adapter).also { check(it != 0L) }
+        fun start(
+            command: Command,
+            task: String? = null,
+            request: String? = null,
+            input: String? = null,
+            stopInCallback: Boolean = false,
+        ) = Stream(
+            consumer,
+            consumer.launch(
+                id, command.ordinal, task?.encodeToByteArray(), request?.encodeToByteArray(),
+                input?.encodeToByteArray(), stopInCallback,
+            ).also { check(it != 0L) },
+        )
+
+        fun reply(command: Command, task: String? = null, request: String? = null, input: String? = null) =
+            start(command, task, request, input).use {
+                val message = it.next()
+                it.released()
+                assertNull(it.take())
+                message
+            }
+
+        override fun close() = consumer.close(id)
+    }
+
+    private class Stream(private val consumer: TaskConsumer, val handle: Long) : AutoCloseable {
+        fun take(): JsonObject? = consumer.take(handle)?.let { Json.parseToJsonElement(it.decodeToString()).jsonObject }
+        fun next(): JsonObject {
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while (System.nanoTime() < deadline) {
+                take()?.let { return it }
+                if (consumer.releases(handle) != 0) {
+                    return checkNotNull(take()) { "Native stream closed before the expected message" }
+                }
+                Thread.sleep(5)
+            }
+            error("Timed out waiting for a native Task message")
+        }
+
+        fun until(kind: String): JsonObject {
+            while (true) {
+                val next = next()
+                if (next.text("kind") == kind) return next
+            }
+        }
+
+        fun released() {
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while (consumer.releases(handle) == 0 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(1, consumer.releases(handle))
+        }
+
+        fun stop(): Boolean = consumer.stop(handle)
+        override fun close() = consumer.dispose(handle)
+    }
+
+    private companion object {
+        fun request(instruction: String) = Json.encodeToString(TaskRequest(instruction, "fixture"))
+        fun allow(scope: String) = """{"kind":"allow","scope":"$scope"}"""
+        fun JsonObject.text(key: String): String = getValue(key).jsonPrimitive.content
+        fun assertMessage(message: JsonObject, kind: String, taskId: String) {
+            assertEquals("1", message.text("version"))
+            assertEquals(kind, message.text("kind"))
+            assertEquals(taskId, message.text("taskId"))
+        }
+    }
+}
+
+private class TaskConsumer {
+    init {
+        System.loadLibrary("inquiry_consumer")
+    }
+
+    external fun registerTool(registry: NativeHostTools): Boolean
+    external fun toolCalls(): Int
+    external fun open(adapter: NativeTasks): Long
+    external fun close(session: Long)
+    external fun launch(
+        session: Long, command: Int, task: ByteArray?, request: ByteArray?, input: ByteArray?, stopInCallback: Boolean,
+    ): Long
+    external fun take(handle: Long): ByteArray?
+    external fun releases(handle: Long): Int
+    external fun stoppedInCallback(handle: Long): Boolean
+    external fun stop(handle: Long): Boolean
+    external fun dispose(handle: Long)
+}
