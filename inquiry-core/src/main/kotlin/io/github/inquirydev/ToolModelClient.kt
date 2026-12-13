@@ -145,6 +145,7 @@ internal suspend fun runModelLoop(
         val offered = tools.snapshot(request.disabledHostTools)
         val calls = mutableListOf<ToolCall>()
         val usage = try {
+            task.trace.modelDetail(TraceDetailKind.ModelInput, request.instruction)
             if (client is ToolModelClient) {
                 val definitions = offered.values.map { it.definition } + askUserTool
                 val input = ModelRequest(
@@ -178,6 +179,8 @@ internal suspend fun runModelLoop(
         currentCoroutineContext().ensureActive()
         retries = 0
         check(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        val text = task.state.value.steps.last().text
+        if (text.isNotEmpty()) task.trace.modelDetail(TraceDetailKind.ModelOutput, text)
         task.trace.modelFinished(usage)
         if (step == limits.maxSteps) return TaskResult.LimitReached
         limits.maxTokens?.let { limit ->

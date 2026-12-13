@@ -11,6 +11,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class Trace(
@@ -157,6 +159,16 @@ internal class TaskTrace(private val id: String, private val store: Traces?) {
     suspend fun modelFinished(usage: TokenUsage) = update {
         close(model, usage = usage)
         model = null
+    }
+
+    suspend fun modelDetail(kind: TraceDetailKind, text: String) {
+        val parent = model ?: return
+        store?.reviewDetail(id, parent, kind, JsonPrimitive(text))
+    }
+
+    suspend fun toolDetail(kind: TraceDetailKind, value: JsonElement) {
+        val parent = tool ?: return
+        store?.reviewDetail(id, parent, kind, value)
     }
 
     suspend fun partial(retry: Boolean) = update {
