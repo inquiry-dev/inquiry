@@ -17,6 +17,8 @@ import io.github.inquirydev.ApprovalDecision
 import io.github.inquirydev.ApprovalScope
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.TaskLimits
+import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
@@ -52,6 +54,58 @@ import org.robolectric.shadows.ShadowDialog
 class TaskInspectorTest {
     private val host get() = RuntimeEnvironment.getApplication() as HostApplication
     private val inquiry get() = host.inquiry
+
+    @Test
+    fun networkWaitCanRestoreOnceOrRequireExplicitResumeAfterExpiry() {
+        host.reviewOnline.value = false
+        val live = inquiry.submit(TaskRequest("Wait for a connection", NETWORK_REVIEW))
+        try {
+            await("Public network wait recorded") { live.state.value.pendingNetworkWait != null }
+            openInspector().use { screen ->
+                fun view() = screen.get()
+                await("Task is listed") { view().buttons("Inspect Task").isNotEmpty() }
+                view().tap("Inspect Task")
+                await("Inspector identifies the network wait") { view().has("Waiting for network") }
+                assertFalse(view().has("Resume Task"))
+                assertFalse(view().has("Continue in Host"))
+                assertNotNull(sdk { inquiry.record(live.id)?.pendingNetworkWait })
+                view().capture("10-network-wait")
+                screen.recreate()
+                await("Recreation reattaches to the live wait") { view().has("Waiting for network") }
+                host.reviewOnline.value = true
+                await("Restored network completes live work") { view().has("Completed") }
+            }
+            host.reviewOnline.value = false
+            val paused = inquiry.submit(TaskRequest("Wait until the connection expires", NETWORK_REVIEW,
+                limits = TaskLimits(networkWaitTimeoutMillis = 150)))
+            try {
+                await("Public pause recorded") { paused.state.value.pauseReason == TaskPauseReason.NetworkTimeout }
+                openInspector().use { screen ->
+                    fun view() = screen.get()
+                    await("Task is listed") { view().buttons("Inspect Task").isNotEmpty() }
+                    view().tap("Inspect Task")
+                    await("Inspector identifies the paused network wait") { view().has("Paused after network timeout") }
+                    assertEquals(TaskPauseReason.NetworkTimeout, sdk { inquiry.record(paused.id)?.pauseReason })
+                    view().capture("11-network-paused")
+                    screen.recreate()
+                    await("Recreation keeps the explicit resume action") { view().has("Resume Task") }
+                    host.reviewOnline.value = true
+                    assertNull(paused.state.value.result)
+                    assertTrue(sdk { inquiry.awaitingResume().any { it.id == paused.id } })
+                    view().tap("Resume Task")
+                    confirm(AlertDialog.BUTTON_POSITIVE)
+                    await("Explicit resume completed") { view().has("Completed") }
+                    assertEquals(paused.id, sdk { inquiry.record(paused.id) }?.id)
+                    assertTrue(paused.state.value.result is TaskResult.Completed)
+                }
+            } finally {
+                sdk { inquiry.cancel(paused.id) }
+            }
+        } finally {
+            host.reviewOnline.value = true
+            sdk { inquiry.cancel(live.id) }
+        }
+    }
 
     @Test
     fun hostOpensTheInspectorFromItsLauncher() {
@@ -250,6 +304,9 @@ class TaskInspectorTest {
             view().tap("Capabilities & approvals")
             await("Remembered grant listed") { view().has("Always allowed") }
             assertTrue(view().has("Available capabilities"))
+            assertTrue(view().labels().any { it.contains("open_document") })
+            assertEquals(PdfDemo.enabled, view().has("Native Host Tool  ·  weekly_pdf"))
+            assertEquals(PdfDemo.enabled, view().labels().any { it.contains(WEEKLY_PDF_MODEL) })
             assertFalse(view().has("Enable UI Operation"))
             view().capture("08-approval")
             view().tap("Revoke approval")
@@ -333,7 +390,7 @@ class TaskInspectorTest {
     }
 }
 
-private fun View.descendants(): Sequence<View> = sequence {
+internal fun View.descendants(): Sequence<View> = sequence {
     yield(this@descendants)
     if (this@descendants is ViewGroup) {
         for (index in 0 until childCount) yieldAll(getChildAt(index).descendants())

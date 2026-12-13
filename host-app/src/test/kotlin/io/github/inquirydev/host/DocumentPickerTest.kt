@@ -21,6 +21,7 @@ import android.provider.OpenableColumns
 import android.view.View
 import android.view.ViewGroup
 import android.widget.RadioButton
+import android.widget.Button
 import android.widget.TextView
 import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.FollowUpResult
@@ -128,6 +129,7 @@ class DocumentPickerTest {
     }
 
     @Test
+    @Config(application = HostApplication::class)
     fun openDocumentWaitsForForegroundLocksTheRecipientAndReopensOnlyWithCurrentPermission() {
         val action = "open_document"
         val selected = installPicker("test.documents.selected", 1, Intent.ACTION_OPEN_DOCUMENT)
@@ -156,6 +158,30 @@ class DocumentPickerTest {
                 val pending = runBlocking { inquiry.record(task.id) }!!.pendingHostUi
                 assertEquals(HostUiKind.FileSelection, pending?.kind)
                 assertEquals("picker", pending?.toolCallId)
+                val inspectorIntent = Intent(app, TaskInspectorActivity::class.java)
+                    .putExtra(INSPECTOR_TASK_ID, task.id)
+                val hostApp = app as HostApplication
+                val previousInquiry = hostApp.inquiry
+                hostApp.inquiry = inquiry
+                try {
+                    Robolectric.buildActivity(TaskInspectorActivity::class.java, inspectorIntent).setup().use { inspector ->
+                        fun labels() = inspector.get().window.decorView.descendants()
+                            .filterIsInstance<TextView>().map { it.text.toString() }.toList()
+                        await { "Waiting for file selection" in labels() }
+                        assertTrue(inspector.get().window.decorView.descendants().filterIsInstance<Button>()
+                            .single { it.text == "Inspect Task" }.performClick())
+                        await { "Complete or cancel the selection in the Android picker." in labels() }
+                        inspector.recreate()
+                        await { "Complete or cancel the selection in the Android picker." in labels() }
+                        assertTrue("Cancel Task" in labels())
+                        assertFalse("Resume Task" in labels())
+                        assertFalse("Continue in Host" in labels())
+                        assertEquals(pending, task.state.value.pendingHostUi)
+                        assertNull(shadowOf(launched.relay.get()).nextStartedActivityForResult)
+                    }
+                } finally {
+                    hostApp.inquiry = previousInquiry
+                }
                 assertTrue(records.copyRecursively(copied, overwrite = true))
                 val recovered = runBlocking { open(action, copied).record(task.id) }!!
                 assertEquals(pending, recovered.pendingHostUi)

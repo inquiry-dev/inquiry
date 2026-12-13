@@ -1,15 +1,19 @@
 package io.github.inquirydev.host
 
+import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Span
 import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.SpanStatus
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TaskState
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.Trace
 import io.github.inquirydev.WaitReason
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 internal data class TaskSummary(val title: String, val reason: String, val openHost: Boolean = false)
 
@@ -22,15 +26,44 @@ internal fun TaskState.summary(trace: Trace?): TaskSummary {
         null -> Unit
     }
     return when {
-        isInterrupted -> TaskSummary("Interrupted", "Saved progress is paused. Resume to continue.")
+        pauseReason == TaskPauseReason.NetworkTimeout ->
+            TaskSummary("Paused after network timeout", "Restore the connection, then resume from saved progress.")
+        isInterrupted -> {
+            val savedWait = when {
+                pendingHostUi != null -> pendingHostUi?.kind?.summary()?.title
+                pendingApproval != null -> "Waiting for approval"
+                pendingQuestion != null -> "Waiting for an answer"
+                pendingNetworkWait != null -> "Waiting for network"
+                else -> null
+            }
+            val reason = "Saved progress is paused. Resume to continue."
+            TaskSummary("Interrupted", if (savedWait == null) reason else "Last saved wait: $savedWait. $reason")
+        }
         isQueued -> TaskSummary("Queued", "Waiting for another Task to release the execution slot.")
+        pendingNetworkWait != null ->
+            TaskSummary("Waiting for network", "The Task continues automatically if the connection returns before the wait expires.")
         pendingApproval != null -> TaskSummary("Waiting for approval", "Review the ${pendingApproval?.toolName} request in the Host.", true)
         pendingQuestion != null -> TaskSummary("Waiting for an answer", "Supply the requested information in the Host.", true)
-        pendingHostUi != null -> TaskSummary("Waiting for Host screen", "Return to the Host to let its tool use the screen.", true)
+        pendingHostUi != null -> checkNotNull(pendingHostUi).kind.summary()
         trace?.spans?.any { it.waitReason == WaitReason.Retry && it.status == SpanStatus.Running } == true ->
             TaskSummary("Waiting to retry", "The model attempt ended early. Inquiry will retry.")
         else -> TaskSummary("Running", if (step == 0) "Starting the Task." else "Working on step $step.")
     }
+}
+
+private fun HostUiKind.summary(): TaskSummary = when (this) {
+    HostUiKind.Foreground ->
+        TaskSummary("Waiting for Host screen", "Return to the Host to let its tool use the screen.", true)
+    HostUiKind.AppSelection ->
+        TaskSummary("Waiting for app selection", "Choose which app should handle the request in the Host.", true)
+    HostUiKind.TargetAppGrant ->
+        TaskSummary("Waiting for Target App Grant", "Review access for the selected app in the Host.", true)
+    HostUiKind.ScreenTakeover ->
+        TaskSummary("Waiting for Screen Takeover", "Confirm or cancel the switch in the Host.", true)
+    HostUiKind.DataTransferApproval ->
+        TaskSummary("Waiting for data transfer approval", "Review the recipient and data in the Host.", true)
+    HostUiKind.FileSelection ->
+        TaskSummary("Waiting for file selection", "Complete or cancel the selection in the Android picker.")
 }
 
 internal data class CallKey(val step: Int, val id: String)
@@ -83,10 +116,10 @@ internal class InspectorCalls {
             val span = trace?.spans?.firstOrNull { it.operation == SpanOperation.Tool && it.matches(key) }
             val questions = step?.userQuestions.orEmpty().filter { it.toolCallId == raw.id }
             val name = span?.toolName ?: (exchange?.call?.name ?: events?.name)
-                ?.takeIf { it in demoTools }
+                ?.takeIf { it in demoToolNames }
                 ?: if (questions.isEmpty()) "Tool call" else "ask_user"
             val result = exchange?.result ?: events?.result
-            val outcome = result?.display() ?: when {
+            val outcome = result?.display(name) ?: when {
                 span?.status == SpanStatus.Interrupted -> "Interrupted · Outcome unknown"
                 state.result != null || state.isInterrupted -> "No result recorded"
                 else -> "Result pending"
@@ -103,11 +136,17 @@ internal class InspectorCalls {
 }
 
 internal val demoTools = listOf("search_notes", "edit_note", "show_preview", "increment_recovery_counter", "ask_user")
+internal val handoffTools = listOf("open_url", "share_text", "compose_email", "compose_sms", "dial", "open_map")
+internal val pickerTools = listOf("pick_content", "open_document", "create_document")
+private val demoToolNames = demoTools + "find_apps_for_action" + handoffTools + pickerTools +
+    listOfNotNull("weekly_pdf".takeIf { PdfDemo.enabled })
 
-private fun ToolResult.display() = when {
+private fun ToolResult.display(tool: String) = when {
     interrupted -> "Interrupted · Outcome unknown"
     rejected -> "Rejected"
     error != null -> "Tool reported an error"
+    tool in handoffTools && ((value as? JsonObject)?.get("status") as? JsonPrimitive)?.content == "unconfirmed" ->
+        "Handed off · Outcome unconfirmed"
     screen || format == ToolResult.Format.ScreenOmitted -> "Screen result"
     format == ToolResult.Format.Truncated -> "Result returned · Truncated"
     format == ToolResult.Format.Summary -> "Result returned · Summary"
@@ -128,7 +167,12 @@ internal fun Span.title(): String = when (operation) {
         WaitReason.Question -> "Wait · User answer"
         WaitReason.Retry -> "Wait · Model retry"
         WaitReason.HostUi -> "Wait · Host screen"
-        else -> "Wait"
+        WaitReason.Network -> "Wait · Network"
+        WaitReason.AppSelection -> "Wait · App selection"
+        WaitReason.TargetAppGrant -> "Wait · Target App Grant"
+        WaitReason.ScreenTakeover -> "Wait · Screen Takeover"
+        WaitReason.FileSelection -> "Wait · File selection"
+        null -> "Wait"
     }
     SpanOperation.HostOperation -> toolOperation?.name ?: "Host operation"
 }

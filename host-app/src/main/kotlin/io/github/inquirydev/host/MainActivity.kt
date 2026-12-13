@@ -236,7 +236,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
             form.addView(this)
         }
-        val inspector = Button(this).apply {
+        Button(this).apply {
             text = "Task Inspector"
             isAllCaps = false
             setOnClickListener {
@@ -516,7 +516,6 @@ class MainActivity : Activity() {
                 val busy = reviewState == Review.Starting || reviewState is Review.Running
                 reviewTitle.visibility = if (busy) View.VISIBLE else View.GONE
                 notes.visibility = if (busy) View.GONE else View.VISIBLE
-                inspector.visibility = if (busy) View.GONE else View.VISIBLE
                 if (busy) forgetEdit.visibility = View.GONE else refreshApproval()
                 cancel.visibility = if (reviewState is Review.Running || reviewState is Review.Paused) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
@@ -531,12 +530,12 @@ class MainActivity : Activity() {
                     is Review.Running -> {
                         reviewTitle.text = if (reviewState.pdf) CREATE_WEEKLY_PDF else "Meeting summary"
                         cancel.text = if (reviewState.pdf) "Cancel PDF" else "Cancel review"
-                        showTask(reviewState.id)
+                        if (intent.getStringExtra(INSPECTOR_TASK_ID) == null) showTask(reviewState.id)
                         cancel.setOnClickListener { screen.launch { inquiry.cancel(reviewState.id) } }
                     }
                     is Review.Paused -> {
                         cancel.text = "Cancel review"
-                        showTask(reviewState.id)
+                        if (intent.getStringExtra(INSPECTOR_TASK_ID) == null) showTask(reviewState.id)
                         cancel.setOnClickListener {
                             screen.launch {
                                 if (inquiry.cancel(reviewState.id)) {
@@ -572,6 +571,7 @@ class MainActivity : Activity() {
                 progress.text = "Turn on Note reviews in Inquiry’s notification settings and try again."
                 return
             }
+            intent.removeExtra(INSPECTOR_TASK_ID)
             host.review.value = Review.Starting
             try {
                 if (startForegroundService(serviceIntent) == null) {

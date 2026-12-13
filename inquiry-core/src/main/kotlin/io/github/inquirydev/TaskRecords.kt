@@ -160,6 +160,7 @@ internal class TaskRecords(private val directory: File?) {
                 SavedTask(
                     record, checkpoint,
                     checkpointUnreadable = checkpoint == null && (version != null || payload != null),
+                    implicitLegacyAppScope = version == null && record.request.allowedApps == null,
                 )
             } catch (_: IOException) {
                 null

@@ -48,7 +48,7 @@ class HostApplication : Application() {
     internal lateinit var recovery: RecoveryDemo
         private set
     lateinit var inquiry: Inquiry
-        private set
+        internal set
     internal lateinit var modelClientIds: Set<String>
         private set
 
@@ -64,7 +64,7 @@ class HostApplication : Application() {
             NETWORK_REVIEW to ::networkReviewModel,
         ) + PdfDemo.models(this)
         modelClientIds = models.keys
-        inquiry = Inquiry(models, noBackupFilesDir.resolve("tasks"), connectivity = reviewOnline)
+        inquiry = Inquiry(this, models, noBackupFilesDir.resolve("tasks"), connectivity = reviewOnline)
         notes.register(inquiry)
         recovery.register(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {

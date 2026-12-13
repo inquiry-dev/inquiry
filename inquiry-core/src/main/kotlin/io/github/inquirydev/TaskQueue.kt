@@ -84,9 +84,17 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
             else -> null
         }
         if (failure != null) {
-            val terminal = saved.parked().record.copy(result = TaskResult.Failed(failure), queueOrder = null)
-            // Retain historical waits and call facts. There is no live response channel.
             return@withLock withContext(NonCancellable) {
+                val result = TaskResult.Failed(failure)
+                val previous = parked[id]
+                if (previous != null) {
+                    previous.task.finish(result)
+                    parked.remove(id)
+                    previous.onSaved()
+                    return@withContext previous.task
+                }
+                // Retain historical waits and call facts for inspection.
+                val terminal = saved.parked().record.copy(result = result, queueOrder = null)
                 records.save(terminal)
                 records.authorizations.endTask(id)
                 TaskHandle(terminal)

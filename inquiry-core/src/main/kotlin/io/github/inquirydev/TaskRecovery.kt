@@ -29,7 +29,10 @@ internal data class TaskCheckpoint(
 
     fun matches(record: TaskRecord): Boolean {
         val step = record.steps.lastOrNull()
-        if (modelStep !in 0..(step?.stepId ?: 0)) return false
+        val lastStep = step?.stepId ?: 0
+        if (modelStep !in (lastStep - 1).coerceAtLeast(0)..lastStep) return false
+        if (handoffLaunched && !handlerStarted) return false
+        if (completed && (record.pendingNetworkWait != null || record.pendingQuestion != null)) return false
         if (calls.isEmpty()) return !handlerStarted && record.pendingApproval == null && step?.pendingHostUi == null
         if (step == null || step.stepId != modelStep || completed) return false
         val first = calls.first()
@@ -45,6 +48,7 @@ internal data class SavedTask(
     val record: TaskRecord,
     val checkpoint: TaskCheckpoint?,
     val checkpointUnreadable: Boolean = false,
+    val implicitLegacyAppScope: Boolean = false,
 ) {
     fun canResume(): Boolean {
         if (checkpointUnreadable) return false
@@ -56,7 +60,14 @@ internal data class SavedTask(
         if (checkpoint == null && (record.pauseReason != TaskPauseReason.NetworkTimeout ||
             record.pendingApproval != null || record.pendingQuestion != null || record.pendingHostUi != null)
         ) return false
-        return !hasUnidentifiedCall()
+        return record.steps.none { step ->
+            val knownCalls = checkpoint?.takeIf { it.modelStep == step.stepId }?.calls.orEmpty()
+            step.toolCallIds.any { id ->
+                step.exchanges.none { it.call.id == id } &&
+                    step.userQuestions.none { it.toolCallId == id } &&
+                    knownCalls.none { it.id == id }
+            }
+        }
     }
 
     /** Project a dead handler as unknown, without writing anything on passive reads. */
@@ -70,12 +81,11 @@ internal data class SavedTask(
         } else {
             ToolResult(error = "Interrupted: outcome unknown", interrupted = true)
         }
-        return SavedTask(
-            record.copy(steps = record.steps.dropLast(1) + step.copy(
+        return copy(
+            record = record.copy(steps = record.steps.dropLast(1) + step.copy(
                 exchanges = step.exchanges + ToolExchange(call, result),
-                pendingHostUi = step.pendingHostUi?.takeIf { it.kind == HostUiKind.FileSelection },
             )),
-            progress.copy(
+            checkpoint = progress.copy(
                 calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, handoffLaunched = false,
             ),
         )
@@ -94,8 +104,17 @@ internal data class SavedTask(
             )
         }
         val recordedCall = progress?.calls?.firstOrNull()?.id in parked.record.steps.lastOrNull()?.toolCallIds.orEmpty()
+        val request = parked.record.request
+        val appScope = if (implicitLegacyAppScope) {
+            // Older writers may have saved the Task before Android handoffs were available.
+            // Preserve explicit and previously locked targets when the old record has them.
+            (request.targetApps.values + listOfNotNull(progress?.urlTarget?.packageName) +
+                progress?.handoffTargets.orEmpty().values.map { it.packageName } +
+                progress?.documentTargets.orEmpty().values.map { it.packageName }).toSet()
+        } else request.allowedApps
         return SavedTask(
             parked.record.copy(
+                request = request.copy(allowedApps = appScope),
                 steps = parked.record.steps.clearHostUi(), pendingQuestion = null,
                 pendingApproval = null, pendingNetworkWait = null,
             ),

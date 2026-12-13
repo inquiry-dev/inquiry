@@ -2,6 +2,7 @@ package io.github.inquirydev.host
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -194,10 +195,13 @@ class TaskInspectorActivity : Activity() {
             Section.Access -> {
                 content.heading("Available capabilities")
                 content.card {
-                    label("Core demo", 17f, ink, true)
+                    label(if (PdfDemo.enabled) "Native demo" else "Core demo", 17f, ink, true)
                     label("Scripted offline models, Host Tools, user questions and approvals, Task recovery and Trace diagnostics.")
                     label("Model clients  ·  " + host.modelClientIds.joinToString(), 14f, muted)
                     label("Demo tools  ·  " + demoTools.joinToString(), 14f, muted)
+                    label("App handoff  ·  " + (listOf("find_apps_for_action") + handoffTools).joinToString(), 14f, muted)
+                    label("Document picker  ·  " + pickerTools.joinToString(), 14f, muted)
+                    if (PdfDemo.enabled) label("Native Host Tool  ·  weekly_pdf", 14f, muted)
                 }
                 content.heading("Saved authorizations")
                 details = content.columnWithPadding(0, 0)
@@ -230,11 +234,10 @@ class TaskInspectorActivity : Activity() {
 
     private suspend fun loadTasks() {
         val records = inquiry.unfinished()
-        val parked = inquiry.awaitingResume().mapTo(hashSetOf()) { it.id }
         val latest = recent?.takeIf { id -> records.none { it.id == id } }?.let { inquiry.record(it) }
-        val rows = (records + listOfNotNull(latest)).map {
-            val state = TaskState(it.steps, it.result, it.id in parked, it.pendingQuestion, it.isQueued, it.pendingApproval)
-            TaskRow(it.id, it.request.instruction, state.summary(null).title)
+        val rows = (records + listOfNotNull(latest)).mapNotNull { record ->
+            val state = inquiry.get(record.id)?.state?.value ?: return@mapNotNull null
+            TaskRow(record.id, record.request.instruction, state.summary(null).title)
         }
         if (lastRows == rows) return
         lastRows = rows
@@ -295,7 +298,8 @@ class TaskInspectorActivity : Activity() {
             details.label("Task record unavailable. Check the Task ID.", 15f, muted)
             return
         }
-        val elapsed = currentTrace.elapsed(state.result == null && !state.isInterrupted)
+        val resumable = state.result == null && (state.isInterrupted || state.pauseReason != null)
+        val elapsed = currentTrace.elapsed(state.result == null && !resumable)
         val calls = liveCalls.rows(state, currentTrace, requireNotNull(selected))
         elapsedLabel?.text = "Elapsed  $elapsed"
         if (lastState == state && lastTrace == currentTrace && lastCalls == calls) return
@@ -309,12 +313,12 @@ class TaskInspectorActivity : Activity() {
             label(summary.title, 20f, accent, true)
             label(summary.reason, 15f)
             val next = when {
-                state.isInterrupted -> "Resume Task"
+                resumable -> "Resume Task"
                 summary.openHost -> "Continue in Host"
                 else -> null
             }
             if (next != null) action(next) {
-                if (state.isInterrupted) confirmResume(requireNotNull(selected))
+                if (resumable) confirmResume(requireNotNull(selected))
                 else openHost(requireNotNull(selected))
             }.isEnabled = !busy
             if (state.result == null) action("Cancel Task", outlined = true) {
@@ -418,22 +422,27 @@ class TaskInspectorActivity : Activity() {
     private suspend fun loadAuthorizations() {
         val grants = inquiry.authorizations.list()
         details.removeAllViews()
-        if (grants.isEmpty()) details.label("No remembered approvals.", 15f, muted)
+        if (grants.none { it.targetPackage == null }) details.label("No remembered approvals.", 15f, muted)
+        if (grants.none { it.targetPackage != null }) details.label("No remembered Target App Grants.", 15f, muted)
         grants.forEach { grant ->
+            val target = grant.targetPackage
+            val kind = if (target == null) "approval" else "Target App Grant"
             details.card {
-                label(grant.toolName, 17f, ink, true)
+                label(target ?: grant.toolName, 17f, ink, true)
+                if (target != null) label("Target App Grant · ${grant.toolName}")
                 label(if (grant.taskId == null) "Always allowed" else "Allowed for this Task")
                 grant.taskId?.let { identifier("Task  $it") }
-                action("Revoke approval", outlined = true) {
+                action("Revoke $kind", outlined = true) {
                     AlertDialog.Builder(this@TaskInspectorActivity)
-                        .setTitle("Revoke ${grant.toolName} approval?")
+                        .setTitle("Revoke $kind for ${target ?: grant.toolName}?")
                         .setMessage("Future calls may ask for approval again.")
                         .setNegativeButton("Keep", null)
                         .setPositiveButton("Revoke") { _, _ ->
                             change {
                                 val revoked = inquiry.authorizations.revoke(grant.id)
                                 loadAuthorizations()
-                                notice(if (revoked) "Approval revoked." else "Approval already removed.")
+                                val subject = if (target == null) "Approval" else "Target App Grant"
+                                notice(if (revoked) "$subject revoked." else "$subject already removed.")
                             }
                         }.show()
                 }
@@ -448,12 +457,40 @@ class TaskInspectorActivity : Activity() {
             .setNegativeButton("Keep paused", null)
             .setPositiveButton("Resume") { _, _ ->
                 change {
+                    val review = host.review.value as? Review.Paused
+                    if (review?.id == id) {
+                        resumeReview(review)
+                        return@change
+                    }
                     val resumed = inquiry.resume(id)
                     replaceHandle(id, resumed)
                     host.refreshRecoveryNotice()
                     if (resumed == null) notice("This Task is no longer awaiting resume.")
                 }
             }.show()
+    }
+
+    private fun resumeReview(review: Review.Paused) {
+        val notifications = getSystemService(NotificationManager::class.java)
+        if (!notifications.areNotificationsEnabled() ||
+            notifications.getNotificationChannel(REVIEW_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        ) {
+            notice("Enable Note reviews in Inquiry’s notification settings to resume this Task.")
+            return
+        }
+        if (!host.review.compareAndSet(review, Review.Starting)) return
+        val wasOnline = host.reviewOnline.value
+        host.reviewOnline.value = true
+        val started = try {
+            startForegroundService(Intent(this, ReviewService::class.java).putExtra(REVIEW_TASK_ID, review.id)) != null
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (!started) {
+            host.reviewOnline.value = wasOnline
+            host.review.compareAndSet(Review.Starting, review)
+            notice("Android blocked the review. Try again while Inquiry is open.")
+        }
     }
 
     private fun confirmCancel(id: String) {
@@ -463,6 +500,10 @@ class TaskInspectorActivity : Activity() {
             .setPositiveButton("Cancel Task") { _, _ ->
                 change {
                     val accepted = inquiry.cancel(id)
+                    val review = host.review.value as? Review.Paused
+                    if (accepted && review?.id == id && host.review.compareAndSet(review, Review.Idle)) {
+                        getSystemService(NotificationManager::class.java).cancel(PAUSED_NOTICE)
+                    }
                     replaceHandle(id, inquiry.get(id))
                     host.refreshRecoveryNotice()
                     notice(if (accepted) "Cancellation requested." else "This Task can no longer be cancelled.")

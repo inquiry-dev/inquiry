@@ -54,6 +54,14 @@ class Inquiry private constructor(
     ) : this(context.applicationContext, modelClients, recordDirectory, fixedUrls.toSet(),
         androidConnectivity(context.applicationContext))
 
+    /** Enable Android tools with a caller-provided connectivity signal. */
+    constructor(
+        context: Context,
+        modelClients: Map<String, () -> ModelClient>,
+        recordDirectory: File?,
+        connectivity: Flow<Boolean>,
+    ) : this(context.applicationContext, modelClients, recordDirectory, emptySet(), connectivity)
+
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
     val authorizations = queue.records.authorizations.forTargetApps(context?.noBackupFilesDir)
