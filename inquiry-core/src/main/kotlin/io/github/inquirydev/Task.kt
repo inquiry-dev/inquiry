@@ -587,6 +587,7 @@ class TaskHandle internal constructor(
     private val observers = mutableSetOf<Channel<TaskEvent>>()
 
     private val mutations = Mutex()
+    private val generatedFiles = mutableListOf<String>()
     private lateinit var execution: Job
     private var waitingAnswer: WaitingAnswer? = null
 
@@ -891,6 +892,11 @@ class TaskHandle internal constructor(
 
     internal fun completed(usage: TokenUsage): TaskResult.Completed {
         val snapshot = state.value
-        return TaskResult.Completed(snapshot.text, emptyList(), emptyList(), snapshot.step, usage)
+        val files = synchronized(generatedFiles) { generatedFiles.toList() }
+        return TaskResult.Completed(snapshot.text, emptyList(), files, snapshot.step, usage)
+    }
+
+    internal fun fileCreated(id: String) {
+        synchronized(generatedFiles) { generatedFiles.add(id) }
     }
 }

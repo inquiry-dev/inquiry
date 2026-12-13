@@ -1,5 +1,7 @@
 package io.github.inquirydev
 
+import android.content.ContentResolver
+import android.content.Context
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -15,12 +17,24 @@ sealed interface FollowUpResult {
     data object Unavailable : FollowUpResult
 }
 
-class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) {
-    val tools = HostTools()
+class Inquiry private constructor(
+    modelClients: Map<String, () -> ModelClient>,
+    recordDirectory: File?,
+    resolver: ContentResolver?,
+) {
+    constructor(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
+        this(modelClients, recordDirectory, null)
+
+    /** Enable Android content documents using the Host App's application resolver. */
+    constructor(context: Context, modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
+        this(modelClients, recordDirectory, context.applicationContext.contentResolver)
+
     val authorizations get() = queue.records.authorizations
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
     val traces: Traces = queue.records.traces
+    val conversations = Conversations(queue, resolver)
+    val tools = HostTools(conversations)
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
 
     init {
@@ -28,11 +42,18 @@ class Inquiry(modelClients: Map<String, () -> ModelClient>, recordDirectory: Fil
     }
 
     /** Reattach to a live Task or open its last saved state without starting work. */
-    suspend fun get(id: String): TaskHandle? = tasks[id] ?: record(id)?.let { TaskHandle(it) }
+    suspend fun get(id: String): TaskHandle? {
+        val live = tasks[id]
+        if (live != null) {
+            val result = live.state.value.result
+            if (result == null || result == TaskResult.Failed(TaskResult.Failed.Reason.RecordUnavailable)) return live
+        }
+        return record(id)?.let { live ?: TaskHandle(it) }
+    }
 
     suspend fun record(id: String): TaskRecord? = queue.record(id)
 
-    /** Delete a finished Task and its Trace if no retained follow-up depends on its history. */
+    /** Delete a finished Task and its Trace. Deleting the root also releases its Conversation's File IDs. */
     suspend fun delete(id: String): Boolean {
         if (!queue.delete(id)) return false
         tasks.remove(id)

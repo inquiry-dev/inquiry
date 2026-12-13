@@ -53,6 +53,30 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
 
     suspend fun delete(id: String): Boolean = lock.withLock { records.delete(id) }
 
+    // Share the admission lock with append so a follow-up cannot slip into a closing Conversation.
+    suspend fun closeConversation(id: String): ConversationCloseResult = lock.withLock {
+        records.withConversationLock {
+            if (!records.hasConversation(id)) return@withConversationLock ConversationCloseResult.Unavailable
+            val active = running?.entry?.let {
+                it.owner === this && it.task.conversationId == id && it.task.state.value.result == null
+            } == true
+            val queued = waiting.values.any { it.owner === this && it.task.conversationId == id }
+            if (active || queued || records.unfinished().any { it.conversationId == id }) {
+                return@withConversationLock ConversationCloseResult.Unfinished
+            }
+            records.files.close(id)
+            ConversationCloseResult.Closed
+        }
+    }
+
+    suspend fun deleteHistory(id: String): Boolean = lock.withLock {
+        records.withConversationLock {
+            if (!records.hasConversation(id) || !records.files.isClosed(id)) return@withConversationLock false
+            records.deleteHistory(id)
+            true
+        }
+    }
+
     suspend fun cancel(id: String): Boolean {
         val execution: Deferred<TaskResult>?
         val queued: Entry?

@@ -7,8 +7,10 @@ import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.SpanError
 import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.WaitReason
 import io.github.inquirydev.TaskEvent
@@ -19,6 +21,7 @@ import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.withHostUi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -36,10 +39,11 @@ import org.robolectric.annotation.Config
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class BackgroundReviewTest {
     @Test
-    fun waitingForAScreenPausesOnlyTheToolClock() {
+    fun fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines() {
         val model = ToolModelClient { request, emit ->
             if (request.history.isEmpty()) {
-                emit(ModelOutput.Call(ToolCall("preview", "focus", "{}")))
+                val tool = if (request.instruction == "Slow") "focus_slow" else "focus"
+                emit(ModelOutput.Call(ToolCall("preview", tool, "{}")))
             } else {
                 emit(ModelOutput.Text(request.history.single().result.error ?: "Done"))
             }
@@ -48,12 +52,19 @@ class BackgroundReviewTest {
         val inquiry = Inquiry(mapOf("local" to { model }))
         val callbacks = mutableListOf<android.app.Activity>()
         inquiry.tools.register("focus", "Show preview", "{}", timeoutMillis = 500) {
+            val files = inquiry.tools.files()
             withHostUi {
                 check(Looper.myLooper() == Looper.getMainLooper())
                 callbacks.add(it)
                 inquiry.tools.hostUi.detach(it)
             }
+            files.create("preview.txt", "text/plain") { it.write(42) }
             null
+        }
+        inquiry.tools.register("focus_slow", "Slow preview", "{}", timeoutMillis = 500) {
+            inquiry.tools.files()
+            withHostUi { }
+            awaitCancellation()
         }
         val request = TaskRequest("Show", "local")
         val first = inquiry.submit(request)
@@ -66,6 +77,11 @@ class BackgroundReviewTest {
             await { first.state.value.result != null }
             assertEquals("Done", (first.state.value.result as TaskResult.Completed).text)
             assertEquals(listOf(screen.get()), callbacks)
+            val ref = (first.state.value.result as TaskResult.Completed).fileIds.single()
+            val opened = runBlocking { inquiry.conversations.files(first.conversationId).openRead(ref) }
+            assertEquals(42, (opened as FileReadResult.Opened).stream.use { it.read() })
+            val firstTrace = runBlocking { inquiry.traces.get(first.id)!! }
+            assertEquals(listOf(WaitReason.HostUi), firstTrace.spans.mapNotNull { it.waitReason })
             await { queued.state.value.result != null }
             assertEquals(TaskResult.LimitReached, queued.state.value.result)
             assertNull(queued.state.value.pendingHostUi)
@@ -77,6 +93,11 @@ class BackgroundReviewTest {
             inquiry.tools.hostUi.attach(screen.get())
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(1, callbacks.size)
+            val slow = inquiry.submit(request.copy(instruction = "Slow"))
+            await { slow.state.value.result != null }
+            assertEquals("Tool timed out", (slow.state.value.result as TaskResult.Completed).text)
+            val slowTrace = runBlocking { inquiry.traces.get(slow.id)!! }
+            assertEquals(SpanError.ToolTimeout, slowTrace.spans.single { it.operation == SpanOperation.Tool }.error)
             inquiry.tools.hostUi.detach(screen.get())
         }
     }

@@ -19,6 +19,7 @@ import kotlinx.serialization.json.Json
 internal class TaskRecords(private val directory: File?) {
     val authorizations = Authorizations(directory)
     val traces = Traces(directory?.resolve("traces"))
+    val files = ConversationFileStore(directory)
 
     class WriteFailure(cause: IOException) : IOException(cause)
 
@@ -26,16 +27,31 @@ internal class TaskRecords(private val directory: File?) {
     private val deletedSuccessors = mutableSetOf<String>()
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun unfinished(): List<TaskRecord> {
-        val saved = if (directory == null) {
-            memory.values.filter { it.result == null }
+    private suspend fun all(): List<TaskRecord> =
+        if (directory == null) {
+            memory.values.toList()
         } else withContext(Dispatchers.IO) {
             directory.listFiles().orEmpty().mapNotNull { file ->
                 if (file.extension != "json") return@mapNotNull null
-                read(file.nameWithoutExtension)?.takeIf { it.result == null }
+                read(file.nameWithoutExtension)
             }
         }
-        return saved.sortedBy { it.queueOrder }
+
+    suspend fun unfinished(): List<TaskRecord> = all().filter { it.result == null }.sortedBy { it.queueOrder }
+
+    suspend fun hasConversation(id: String): Boolean =
+        isFileId(id) && read(id)?.let { it.conversationId == id && it.previousTaskId == null } == true
+
+    // Call under the Conversation lock after checking that no retained Task needs these records.
+    suspend fun deleteHistory(conversationId: String) = withContext(NonCancellable) {
+        files.close(conversationId)
+        // Remove the root last so a failed deletion can be retried with the same ID.
+        val ids = all().filter { it.conversationId == conversationId }.map { it.id }
+        for (id in ids.filter { it != conversationId } + conversationId) {
+            if (!traces.deleteForTask(id)) throw IOException("Could not delete Task Trace")
+            removeRecord(id)
+        }
+        files.forget(conversationId)
     }
 
     // The child record itself is the commit point. A deterministic successor ID avoids
@@ -47,20 +63,26 @@ internal class TaskRecords(private val directory: File?) {
         request: TaskRequest,
         order: Long?,
         start: suspend (TaskRecord) -> TaskHandle,
-    ): FollowUpResult =
-        withContext(Dispatchers.IO) {
-            if (read(id) == null) return@withContext FollowUpResult.Unavailable
-            withConversationLock {
-                val parent = read(id) ?: return@withConversationLock FollowUpResult.Unavailable
-                if (parent.result == null) return@withConversationLock FollowUpResult.Unfinished
-                appendLocked(parent, request, order, start)
+    ): FollowUpResult {
+        if (read(id) == null) return FollowUpResult.Unavailable
+        return withConversationLock {
+            val parent = read(id) ?: return@withConversationLock FollowUpResult.Unavailable
+            if (!isFileId(parent.conversationId) || files.isClosed(parent.conversationId)) {
+                return@withConversationLock FollowUpResult.Unavailable
             }
+            if (parent.result == null) return@withConversationLock FollowUpResult.Unfinished
+            appendLocked(parent, request, order, start)
         }
+    }
 
-    private suspend fun <T> withConversationLock(action: suspend () -> T): T = appendLock.withLock {
-        if (directory == null) return@withLock action()
-        RandomAccessFile(directory.resolve("conversation.lock"), "rw").use { file ->
-            file.channel.lock().use { action() }
+    // File locks coordinate processes. The mutex prevents overlapping locks in one JVM.
+    suspend fun <T> withConversationLock(action: suspend () -> T): T = withContext(Dispatchers.IO) {
+        appendLock.withLock {
+            if (directory == null) return@withLock action()
+            Files.createDirectories(directory.toPath())
+            RandomAccessFile(directory.resolve("conversation.lock"), "rw").use { file ->
+                file.channel.lock().use { action() }
+            }
         }
     }
 
@@ -141,20 +163,27 @@ internal class TaskRecords(private val directory: File?) {
             }
             if (record.result == null || hasSuccessor) return@withConversationLock false
             withContext(NonCancellable) erase@{
+                if (record.previousTaskId == null) {
+                    deleteHistory(record.conversationId)
+                    return@erase true
+                }
                 if (!traces.deleteForTask(id)) return@erase false
                 // Preserve the occupied successor ID while erasing all Task data.
                 // The same file remains the append commit point across process restarts.
                 if (directory == null) {
-                    if (record.previousTaskId != null) deletedSuccessors.add(id)
+                    deletedSuccessors.add(id)
                     memory.remove(id) != null
-                } else if (record.previousTaskId != null) {
+                } else {
                     replace(id, DELETED_SUCCESSOR)
                     true
-                } else {
-                    synchronized(fileAccess) { directory.resolve("$id.json").delete() }
                 }
             }
         }
+
+    private fun removeRecord(id: String) {
+        if (directory == null) memory.remove(id)
+        else synchronized(fileAccess) { Files.deleteIfExists(directory.resolve("$id.json").toPath()) }
+    }
 
     suspend fun save(record: TaskRecord) {
         if (directory == null) {

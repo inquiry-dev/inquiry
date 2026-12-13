@@ -140,11 +140,32 @@ Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A ru
 
 Call `inquiry.followUp(previousTaskId, TaskRequest(question, modelClientId))` from a coroutine. Supply the exact Task displayed on the screen. A `FollowUpResult.Started` contains a new `task` with its own ID, request, steps and usage. Its `conversationId` matches the original Task. Use the new request to set the tool scope and model. The successor joins the same queue as a submission. It starts with its own limits and tool scope. Task-scoped approvals end with the previous Task. An unrevoked Always choice can still apply.
 
-`NotLatest.latestTaskId` lets the screen show which Task came next. Review the latest result before asking another question. `Unfinished` means the selected Task has no saved terminal result. `Unavailable` means the record could not be found or the append could not be saved.
+`NotLatest.latestTaskId` lets the screen show which Task came next. Review the latest result before asking another question. `Unfinished` means the selected Task has no saved terminal result. `Unavailable` means the Conversation is closed, the record is missing, or the append could not be saved.
 
 Use a `ToolModelClient` for follow-ups. Keep `ModelRequest.systemInstruction`, the current `instruction`, earlier `conversation` turns and this Task's tool `history` separate when sending input to a model. Earlier steps contain model text and untrusted tool exchanges. Both built-in clients send direct User answers separately from tool results, including when the Harness summarizes older results. An excerpt has the same source as the original. Historical calls are never dispatched again.
 
 Set `contextWindowTokens` to the model's window size. Near 80% of that window, the Harness extracts short summaries of earlier steps using reported usage or an estimate of four UTF-8 bytes per token. Long tool results can also be truncated. Check `ToolResult.format` before decoding a structured result. For a screen observation registered with `tools.registerScreen`, the request keeps the latest screen and marks older ones as omitted. These changes affect model input only.
+
+## Use files in a Conversation
+
+From a registered Host Tool handler, use `inquiry.tools.files()` to access the calling Task's Conversation. Host App code can use `inquiry.conversations.files(task.conversationId)` once the Task has a record.
+
+```kotlin
+@Serializable
+data class ExportNotes(val text: String)
+
+inquiry.tools.register<ExportNotes, FileRef>("export_notes", "Save notes as text") { args ->
+    inquiry.tools.files().create("notes.txt", "text/plain") { output ->
+        output.write(args.text.encodeToByteArray())
+    }
+}
+```
+
+`create` streams to SDK storage and returns a FileRef after the write completes. A FileRef contains an opaque `id`, a display `name`, `mimeType`, and `sizeBytes` when known. A completed Task reports its generated IDs in `fileIds`. A later Task in the same Conversation can pass an ID to `openRead`. Close the stream from `FileReadResult.Opened` after reading it.
+
+`register(file, mimeType)` keeps a reference to a Host App file. For Android documents, construct Inquiry with the application context and use `register(uri, name, mimeType)` with a readable `content:` URI. Pass `persistReadPermission = true` when the picker grants persistable read access. Persisted URI grants belong to the Host App. The SDK checks actual access on each open, including after a follow-up or reopening the record directory. If access is lost and `openRead` returns `NeedsReselection`, register the selected document again to get a new ID. Keep paths and URIs out of tool arguments and results.
+
+Task completion keeps File IDs available. `files.release(id)` discards one ID and deletes SDK-created content. External originals stay with their owner. `inquiry.conversations.close(conversationId)` releases all IDs and blocks future follow-ups. It returns `Unfinished` while a Task is queued, running, waiting, or saved without a terminal result. Closed Conversation records are readable until `inquiry.conversations.deleteHistory(conversationId)` removes them.
 
 ## Keep records across launches
 
@@ -160,3 +181,5 @@ val inquiry = Inquiry(
 ```
 
 The SDK writes the instruction, Model Client ID, disabled Host Tool names, Conversation links, step text, tool call IDs, questions, answers, pending approval messages, remembered Always choices, completed tool exchanges and terminal result to this directory as plain JSON. Keep credentials and sensitive data out of instructions, tool arguments, results and generated text. The records exclude factories, callbacks, Activities and exception details. A failed save stops execution with `RecordUnavailable`. The last successful record, if any, remains on disk.
+
+The same private directory holds SDK-created files and the mappings for registered files. Without a record directory, SDK-created files use temporary storage and their File IDs belong to the current Inquiry instance.
