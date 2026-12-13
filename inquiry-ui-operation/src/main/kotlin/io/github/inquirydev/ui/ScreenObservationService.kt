@@ -12,20 +12,34 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import io.github.inquirydev.TargetAppReadConsent
 import io.github.inquirydev.UiOperationCapability
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** Android service entry point for the optional NON_PLAY module. */
 class ScreenObservationService : AccessibilityService() {
     private var pending: PendingRead? = null
+    private var overlayRead: OverlayRead? = null
 
     override fun onServiceConnected() {
         if (UiOperationCapability.query(this) == UiOperationCapability.Available) connected = this
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        overlayRead?.let {
+            handleOverlayEvent(it, event)
+            return
+        }
         val request = pending ?: return
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val source = event.packageName?.toString()
@@ -39,7 +53,10 @@ class ScreenObservationService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() { pending?.signal?.close() }
+    override fun onInterrupt() {
+        pending?.signal?.close()
+        overlayRead?.stop("overlay_unavailable")
+    }
 
     override fun onUnbind(intent: Intent): Boolean {
         disconnect()
@@ -52,7 +69,7 @@ class ScreenObservationService : AccessibilityService() {
     }
 
     private fun disconnect() {
-        pending?.signal?.close()
+        onInterrupt()
         if (connected === this) connected = null
     }
 
@@ -60,7 +77,7 @@ class ScreenObservationService : AccessibilityService() {
     // framework authentication only. Release the subscription before inspecting any nodes.
     internal suspend fun awaitRead(target: ComponentName): (() -> Observation)? =
         withContext(Dispatchers.Main.immediate) {
-            if (connected !== this@ScreenObservationService || pending != null) return@withContext null
+            if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) return@withContext null
             val request = PendingRead(target)
             pending = request
             val transition = try {
@@ -82,6 +99,151 @@ class ScreenObservationService : AccessibilityService() {
             }
         }
 
+    internal suspend fun readWithOverlay(
+        target: ComponentName,
+        consent: TargetAppReadConsent,
+        accent: Int,
+        guardedRead: suspend (() -> JsonObject) -> JsonObject,
+    ): JsonObject = withContext(Dispatchers.Main.immediate) {
+        val request = OverlayRead(target)
+        fun paused(reason: String) = Observation("waiting_for_user", reason, target.packageName).json()
+        if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
+            return@withContext paused("overlay_unavailable")
+        }
+        overlayRead = request
+        try {
+            val info = serviceInfo ?: return@withContext paused("overlay_unavailable")
+            // Watch transitions across apps, without inspecting event sources or text.
+            serviceInfo = info.apply {
+                eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                packageNames = null
+            }
+            if (deviceLocked()) return@withContext paused("system_authentication")
+            if (withTimeoutOrNull(30_000) { request.arrived.await() } != true) {
+                return@withContext paused(request.reason ?: "unexpected_window")
+            }
+            val bounds = targetBounds(request) ?: return@withContext paused(request.reason ?: "unexpected_window")
+            request.bounds = bounds
+            val preflight = guardedRead {
+                request.reason?.let(::paused) ?: observe(target, request.windowId).copy(tree = null).json()
+            }
+            when (preflight["status"]?.jsonPrimitive?.content) {
+                "observed", "unreadable" -> Unit
+                "unexpected_screen" -> return@withContext paused("unexpected_window")
+                else -> return@withContext preflight
+            }
+            if (!sameWindow(request)) return@withContext paused(request.reason ?: "unexpected_window")
+            val manager = getSystemService(WindowManager::class.java)
+                ?: return@withContext paused("overlay_unavailable")
+            val overlay = ConsentOverlay(this@ScreenObservationService, manager, bounds, consent, accent) { approved ->
+                if (!approved) request.stop("ui_operation_paused")
+                else if (!sameWindow(request)) request.stop(request.reason ?: "unexpected_window")
+                else if (!panelVisible(request)) request.stop("overlay_unavailable")
+                else request.answer.complete(true)
+            }
+            request.overlay = overlay
+            if (!overlay.show()) return@withContext paused("overlay_unavailable")
+            if (withTimeoutOrNull(1_500) {
+                    while (request.reason == null && !panelVisible(request)) delay(50)
+                    request.reason == null
+                } != true
+            ) return@withContext paused(request.reason ?: "overlay_unavailable")
+
+            if (!request.answer.await()) return@withContext paused(checkNotNull(request.reason))
+            guardedRead {
+                when {
+                    !sameWindow(request) -> paused(request.reason ?: "unexpected_window")
+                    !panelVisible(request) -> paused("overlay_unavailable")
+                    else -> observe(target, request.windowId, overlay).let {
+                        if (it.status == "unexpected_screen") paused("unexpected_window") else it.json()
+                    }
+                }
+            }
+        } finally {
+            overlayRead = null
+            try {
+                request.overlay?.close()
+            } finally {
+                if (connected === this@ScreenObservationService) setTransitionEvents(0, target.packageName)
+            }
+        }
+    }
+
+    private fun handleOverlayEvent(request: OverlayRead, event: AccessibilityEvent) {
+        if (request.reason != null) return
+        val source = event.packageName?.toString()
+        val name = event.className?.toString()
+        if (deviceLocked() || (source in systemPackages && name?.let(systemAuthentication::containsMatchIn) == true)) {
+            request.stop("system_authentication")
+            return
+        }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> when {
+                source == request.target.packageName && name == request.target.className && event.windowId >= 0 -> {
+                    if (request.windowId == -1) {
+                        request.windowId = event.windowId
+                        request.arrived.complete(true)
+                    } else if (request.windowId != event.windowId) request.stop("unexpected_window")
+                }
+                request.windowId == -1 && source == packageName -> Unit // Host is still in front.
+                source == packageName && isOverlayWindow(request, event.windowId) -> Unit
+                else -> request.stop("unexpected_window")
+            }
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                if (request.windowId >= 0 && targetBounds(request) == null) request.stop("unexpected_window")
+                if (request.bounds != null && !sameWindow(request)) request.stop("unexpected_window")
+                if (request.sawPanel && !panelVisible(request)) request.stop("overlay_unavailable")
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                if (request.overlay != null && event.windowId == request.windowId) request.stop("unexpected_window")
+            }
+        }
+    }
+
+    private fun sameWindow(request: OverlayRead): Boolean =
+        request.reason == null && request.bounds != null && targetBounds(request) == request.bounds
+
+    private fun targetBounds(request: OverlayRead): Rect? = try {
+        withTargetWindow(request.windowId, request.overlay) { window -> Rect().also(window::getBoundsInScreen) }
+    } catch (protected: ProtectedWindow) {
+        request.stop(protected.reason)
+        null
+    } catch (_: RuntimeException) {
+        request.stop("overlay_unavailable")
+        null
+    }
+
+    private fun panelVisible(request: OverlayRead): Boolean =
+        (request.overlay?.isShowing == true && overlayWindowMatches(request) { overlay, window ->
+            overlay.isPanel(window)
+        }).also {
+            if (it) request.sawPanel = true
+        }
+
+    private fun isOverlayWindow(request: OverlayRead, id: Int): Boolean =
+        overlayWindowMatches(request) { overlay, window -> window.id == id && overlay.owns(window) }
+
+    @Suppress("DEPRECATION")
+    private fun overlayWindowMatches(
+        request: OverlayRead,
+        matches: (ConsentOverlay, AccessibilityWindowInfo) -> Boolean,
+    ): Boolean {
+        val overlay = request.overlay ?: return false
+        return try {
+            val displays = windowsOnAllDisplays
+            try {
+                displays[Display.DEFAULT_DISPLAY].orEmpty().any { matches(overlay, it) }
+            } finally {
+                for (index in 0 until displays.size()) displays.valueAt(index).forEach { it.recycle() }
+            }
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    private fun Observation.json() = Json.encodeToJsonElement(this).jsonObject
+
     private fun setTransitionEvents(types: Int, targetPackage: String): Boolean {
         val info = serviceInfo ?: return false
         serviceInfo = info.apply {
@@ -93,10 +255,10 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun deviceLocked(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
 
-    private fun observe(component: ComponentName, windowId: Int): Observation {
+    private fun observe(component: ComponentName, windowId: Int, overlay: ConsentOverlay? = null): Observation {
         val targetPackage = component.packageName
         return try {
-            val result = withTargetWindow(windowId) { window ->
+            val result = withTargetWindow(windowId, overlay) { window ->
                 val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
                 if (root == null) {
                     Observation("waiting_for_user", "protected_window", targetPackage)
@@ -106,7 +268,7 @@ class ScreenObservationService : AccessibilityService() {
                 }
             } ?: Observation("unexpected_screen")
             if (result.status != "observed") return result
-            if (withTargetWindow(windowId) { true } == true) result else Observation("unexpected_screen")
+            if (withTargetWindow(windowId, overlay) { true } == true) result else Observation("unexpected_screen")
         } catch (protected: ProtectedWindow) {
             Observation("waiting_for_user", protected.reason, targetPackage)
         } catch (_: RuntimeException) {
@@ -117,7 +279,7 @@ class ScreenObservationService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun <T> withTargetWindow(id: Int, block: (AccessibilityWindowInfo) -> T): T? {
+    private fun <T> withTargetWindow(id: Int, overlay: ConsentOverlay? = null, block: (AccessibilityWindowInfo) -> T): T? {
         if (connected !== this || UiOperationCapability.query(this) != UiOperationCapability.Available) return null
         if (deviceLocked()) throw ProtectedWindow("system_authentication")
         val displays = windowsOnAllDisplays
@@ -127,7 +289,7 @@ class ScreenObservationService : AccessibilityService() {
             val targetBounds = target?.let { Rect().also(it::getBoundsInScreen) }
             var obscured = false
             for (other in windows) {
-                if (other.id == id || (target != null && other.layer < target.layer)) continue
+                if (other.id == id || overlay?.owns(other) == true || (target != null && other.layer < target.layer)) continue
                 val bounds = Rect().also(other::getBoundsInScreen)
                 val overlaps = targetBounds?.let { Rect.intersects(bounds, it) } ?: other.isActive
                 if (!overlaps) continue
@@ -138,7 +300,7 @@ class ScreenObservationService : AccessibilityService() {
                 obscured = true
             }
             if (obscured || target == null || targetBounds?.isEmpty != false ||
-                !target.isActive || !target.isFocused
+                (!target.isActive && windows.none { it.isActive && overlay?.isPanel(it) == true }) || !target.isFocused
             ) return null
             return block(target)
         } finally {
@@ -160,6 +322,25 @@ class ScreenObservationService : AccessibilityService() {
 
     private class PendingRead(val target: ComponentName) {
         val signal = Channel<Transition>(1)
+    }
+
+    private class OverlayRead(val target: ComponentName) {
+        val arrived = CompletableDeferred<Boolean>()
+        val answer = CompletableDeferred<Boolean>()
+        var windowId = -1
+        var bounds: Rect? = null
+        var overlay: ConsentOverlay? = null
+        var sawPanel = false
+        var reason: String? = null
+            private set
+
+        fun stop(reason: String) {
+            if (this.reason != null) return
+            this.reason = reason
+            overlay?.close()
+            arrived.complete(false)
+            answer.complete(false)
+        }
     }
 
     private sealed interface Transition {

@@ -135,7 +135,8 @@ private const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
 private fun demoModel() = object : ToolModelClient {
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
-            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN, "{}")))
+            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
+                """{"explanation":"I need the visible delivery details to answer your request."}""")))
         } else {
             val result = request.history.lastOrNull()?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull

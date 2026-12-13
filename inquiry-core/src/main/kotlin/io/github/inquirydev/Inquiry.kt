@@ -158,6 +158,19 @@ class Inquiry private constructor(
             .register(tools, description)
     }
 
+    /** SDK module bridge for a foreground read that needs its own on-screen consent. */
+    fun registerConsentedTargetAppReader(
+        name: String,
+        description: String,
+        component: ComponentName,
+        available: () -> Boolean,
+        run: suspend (TargetAppReadConsent, suspend (() -> JsonObject) -> JsonObject) -> JsonObject,
+    ) {
+        val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
+        TargetAppReader(app, authorizations, name, component, available, { null }, run)
+            .register(tools, description)
+    }
+
     private fun TaskRequest.snapshot() = copy(
         disabledHostTools = disabledHostTools.toSet(),
         allowedApps = allowedApps?.let { Collections.unmodifiableSet(it.toSet()) },

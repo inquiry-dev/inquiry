@@ -77,8 +77,15 @@ internal fun targetCandidate(manager: PackageManager, activity: ActivityInfo, in
 
 private val untrustedLabelCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
 
-internal fun notifyTargetForeground(context: Context, taskId: String, message: String): () -> Unit {
-    val returnIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return {}
+internal fun notifyTargetForeground(
+    context: Context,
+    taskId: String,
+    message: String,
+    returnTo: ComponentName? = null,
+): () -> Unit {
+    val returnIntent = returnTo?.let {
+        Intent().setComponent(it).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    } ?: context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return {}
     val manager = context.getSystemService(NotificationManager::class.java) ?: return {}
     if (!manager.areNotificationsEnabled()) return {}
     val channel = "inquiry-target-app"

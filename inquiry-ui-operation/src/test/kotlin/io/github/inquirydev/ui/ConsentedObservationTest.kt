@@ -4,6 +4,7 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.app.Dialog
 import android.content.ComponentName
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
@@ -11,27 +12,40 @@ import android.content.pm.PackageInfo
 import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.content.pm.Signature
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.os.Bundle
 import android.os.Looper
 import android.util.SparseArray
+import android.view.Display
+import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.TaskHandle
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.UiOperationCapability
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -44,6 +58,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAccessibilityService
@@ -54,6 +69,255 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [30], manifest = Config.NONE, shadows = [ConsentedObservationTest.ServiceConnection::class])
 @Suppress("DEPRECATION")
 class ConsentedObservationTest {
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun logisticsReadRequiresAnUnobscuredTouchInTheSdkOverlay() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val toolOutput = AtomicInteger()
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        if (previous == null) emit(ModelOutput.Call(ToolCall("read", "read_fixture",
+                            """{"explanation":"I need the delivery status to answer your request."}""")))
+                        else {
+                            toolOutput.incrementAndGet()
+                            emit(ModelOutput.Text(previous.result.value.toString()))
+                        }
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target) { true }
+                inquiry.tools.hostUi.attach(host)
+                val request = TaskRequest("Check synthetic order A17", "fixture",
+                    integrations = setOf("read_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("read_fixture" to target.packageName))
+                val task = inquiry.submit(request)
+                val fixture = logisticsPage(host)
+                val deliveryStatus = labels(fixture).single { it.text == "Held at depot" }.text.toString()
+                fun openTarget() {
+                    click("Read visible screen", "Prepare read")
+                    await { service.serviceInfo.eventTypes != 0 }
+                    inquiry.tools.hostUi.detach(host)
+                }
+                fun showConsent(expose: Boolean = true, handle: TaskHandle = task): List<TextView> {
+                    showWindow(service, target, deliveryStatus)
+                    fun overlay() = overlayWindows().flatMap(::labels)
+                    await { overlay().any { it.text == "Approve one read" } ||
+                        handle.state.value.pendingHostUi?.kind in setOf(HostUiKind.UiOperationPaused, HostUiKind.SensitiveScreen) ||
+                        handle.state.value.result != null }
+                    assertTrue("${handle.state.value}: ${overlay().map { it.text }}",
+                        overlay().any { it.text == "Approve one read" })
+                    if (expose) exposeOverlayWindows(service)
+                    val views = overlay()
+                    await { views.single { it.text == "Approve one read" }.width > 0 }
+                    assertTrue(views.any { it.text == "SDK-verified facts" })
+                    assertTrue(views.any { it.text == "Check synthetic order A17" })
+                    assertTrue(views.any { it.text == "Agent explanation" })
+                    assertTrue(views.any { it.text == "I need the delivery status to answer your request." })
+                    return views
+                }
+                fun expectPaused(kind: HostUiKind, title: String, reason: String, frame: String? = null) {
+                    await { task.state.value.pendingHostUi?.kind == kind || task.state.value.result != null }
+                    assertNull(task.state.value.result)
+                    assertEquals(kind, task.state.value.pendingHostUi?.kind)
+                    assertEquals(0, service.serviceInfo.eventTypes)
+                    assertTrue(overlayWindows().isEmpty())
+                    assertEquals(0, toolOutput.get())
+                    inquiry.tools.hostUi.attach(host)
+                    val dialog = dialog(title)
+                    assertTrue(labels(dialog.window!!.decorView).any { it.text == reason })
+                    if (frame != null) captureDialog(frame, dialog)
+                    click(title, "Continue")
+                }
+                captureDialog("01-grant", dialog("Target App Grant"))
+                click("Target App Grant", "Grant access")
+                openTarget()
+                val first = showConsent()
+                captureTarget("02-consent", fixture)
+                val approve = first.single { it.text == "Approve one read" }
+                approve.performClick()
+                touch(approve, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)
+                touch(approve, MotionEvent.FLAG_WINDOW_IS_OBSCURED)
+                touch(approve, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED, obscuredMove = true)
+                assertNull(task.state.value.result)
+                assertTrue(approve.isAttachedToWindow)
+                touch(first.single { it.text == "Stop & pause" })
+                expectPaused(HostUiKind.UiOperationPaused, "Screen reading paused", "You paused screen reading.", "03-paused")
+
+                openTarget()
+                sendTransition(service, ComponentName("com.android.systemui", "android.hardware.biometrics.BiometricPrompt"), 4)
+                expectPaused(HostUiKind.SensitiveScreen, "Sensitive screen", "Android requires you to authenticate.")
+
+                openTarget()
+                val outOfScope = showConsent().single { it.text == "Approve one read" }
+                sendTransition(service, ComponentName("test.synthetic.other", "test.synthetic.other.Window"), 9)
+                touch(outOfScope)
+                expectPaused(HostUiKind.UiOperationPaused, "Screen reading paused",
+                    "The expected Logistics window changed or is covered.", "04-window-change")
+
+                openTarget()
+                showConsent(expose = false)
+                expectPaused(HostUiKind.UiOperationPaused, "Screen reading paused",
+                    "Inquiry could not safely show the approval over Logistics.", "05-overlay-unavailable")
+
+                openTarget()
+                val current = showConsent().single { it.text == "Approve one read" }
+                captureTarget("06-fresh-consent", fixture)
+                touch(current)
+                touch(current)
+                await { task.state.value.result != null || task.state.value.pendingHostUi?.kind in
+                    setOf(HostUiKind.UiOperationPaused, HostUiKind.SensitiveScreen) }
+                if (task.state.value.result == null) {
+                    inquiry.tools.hostUi.attach(host)
+                    val fallback = dialog(if (task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen)
+                        "Sensitive screen" else "Screen reading paused")
+                    error(labels(fallback.window!!.decorView).map { it.text }.toString())
+                }
+                assertTrue((task.state.value.result as TaskResult.Completed).text.contains("Held at depot"))
+                assertFalse((task.state.value.result as TaskResult.Completed).text.contains("Approve one read"))
+                assertFalse(current.isAttachedToWindow)
+                assertEquals(1, toolOutput.get())
+                assertTrue(overlayWindows().isEmpty())
+                captureTarget("07-overlay-closed", fixture)
+
+                inquiry.tools.hostUi.attach(host)
+                val expiring = inquiry.submit(request.copy(approvalTimeoutMillis = 4_000L))
+                click("Target App Grant", "Grant access")
+                openTarget()
+                val expired = showConsent(handle = expiring).single { it.text == "Approve one read" }
+                await { expiring.state.value.result != null }
+                assertFalse(expired.isAttachedToWindow)
+                touch(expired)
+                assertEquals(0, service.serviceInfo.eventTypes)
+                val expiredText = (expiring.state.value.result as TaskResult.Completed).text
+                assertTrue(expiredText.contains("rejected"))
+                assertFalse(expiredText.contains(deliveryStatus))
+                assertEquals(2, toolOutput.get())
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    private fun windowViews(): List<View> {
+        val global = Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null)
+        return ReflectionHelpers.getField(global, "mViews")
+    }
+
+    private fun overlayWindows() = windowViews().filter { view ->
+        (view.layoutParams as? WindowManager.LayoutParams)?.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+    }
+
+    private fun logisticsPage(host: Activity) = LinearLayout(host).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(24, 46, 24, 24)
+        setBackgroundColor(Color.rgb(238, 246, 241))
+        fun line(copy: String, size: Float, bold: Boolean = false) {
+            addView(TextView(host).apply {
+                text = copy
+                textSize = size
+                setPadding(0, 0, 0, 16)
+                setTextColor(Color.rgb(20, 45, 38))
+                if (bold) setTypeface(typeface, Typeface.BOLD)
+            })
+        }
+        line("Inquiry Logistics", 31f, true)
+        line("Order A17", 23f, true)
+        line("Delivery status", 16f)
+        line("Held at depot", 21f, true)
+    }
+
+    private fun captureTarget(name: String, fixture: View) = captureFrame(name) { canvas ->
+        drawView(canvas, fixture, 0, 0, 400, 800)
+        overlayWindows().forEach { view ->
+            val window = view.layoutParams as WindowManager.LayoutParams
+            drawView(canvas, view, window.x, window.y, window.width, window.height)
+        }
+    }
+
+    private fun captureDialog(name: String, dialog: Dialog) = captureFrame(name) { canvas ->
+        val view = dialog.findViewById<View>(android.R.id.content)
+        val width = 364
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.AT_MOST))
+        val height = view.measuredHeight
+        drawView(canvas, view, 18, (800 - height) / 2, width, height)
+    }
+
+    private fun captureFrame(name: String, draw: (Canvas) -> Unit) {
+        val directory = System.getenv("INQUIRY_LOGISTICS_OVERLAY_FRAMES")?.let(::File) ?: return
+        directory.mkdirs()
+        val frame = Bitmap.createBitmap(400, 800, Bitmap.Config.ARGB_8888)
+        try {
+            frame.eraseColor(Color.rgb(217, 232, 235))
+            draw(Canvas(frame))
+            File(directory, "$name.png").outputStream().use {
+                check(frame.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    private fun drawView(canvas: Canvas, view: View, x: Int, y: Int, width: Int, height: Int) {
+        val exact = View.MeasureSpec.EXACTLY
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, exact), View.MeasureSpec.makeMeasureSpec(height, exact))
+        view.layout(0, 0, width, height)
+        canvas.save()
+        canvas.translate(x.toFloat(), y.toFloat())
+        view.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun exposeOverlayWindows(service: AccessibilityService) {
+        val accessibility = shadowOf(service)
+        val panels = overlayWindows().map { it.layoutParams as WindowManager.LayoutParams }
+        val target = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY].single()
+        check(target.type == AccessibilityWindowInfo.TYPE_APPLICATION && target.isFocused)
+        accessibility.setWindows(listOf(target) + panels.mapIndexed { index, params ->
+            AccessibilityWindowInfo.obtain().also { window ->
+                shadowOf(window).apply {
+                    setId(20 + index)
+                    setType(AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
+                    setLayer(20 + index)
+                    setTitle(params.title)
+                    setBoundsInScreen(Rect(params.x, params.y, params.x + params.width, params.y + params.height))
+                }
+            }
+        })
+    }
+
+    private fun touch(view: View, flags: Int = 0, obscuredMove: Boolean = false) {
+        val now = SystemClock.uptimeMillis()
+        val pointer = MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        }
+        val coords = MotionEvent.PointerCoords().apply {
+            x = view.width / 2f
+            y = view.height / 2f
+            pressure = 1f
+            size = 1f
+        }
+        val actions = listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)
+        for (action in actions) {
+            val eventFlags = if (!obscuredMove || action == MotionEvent.ACTION_MOVE) flags else 0
+            val event = MotionEvent.obtain(now, now, action, 1, arrayOf(pointer), arrayOf(coords),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, eventFlags)
+            try {
+                view.dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+    }
+
     @Test fun readsCurrentContentAndHandsOffNeutralIdSensitiveScreensThroughThePublicSdk() {
         Robolectric.buildActivity(Activity::class.java).setup().use { activityController ->
             val activity = activityController.get()
@@ -122,13 +386,17 @@ class ConsentedObservationTest {
         }
     }
 
-    private fun installSyntheticTarget(activity: Activity): ComponentName {
+    private fun installSyntheticTarget(
+        activity: Activity,
+        packageId: String = "test.synthetic.logistics",
+        activityName: String = "FixtureActivity",
+    ): ComponentName {
         activity.applicationInfo.nonLocalizedLabel = "Inquiry"
         shadowOf(activity.application).grantPermissions(
             "android.permission.HIDE_OVERLAY_WINDOWS", "android.permission.POST_NOTIFICATIONS")
-        val packageId = "test.synthetic.logistics"
-        val target = ComponentName(packageId, "$packageId.FixtureActivity")
+        val target = ComponentName(packageId, "$packageId.$activityName")
         val packages = shadowOf(activity.packageManager)
+        packages.getInternalMutablePackageInfo(activity.packageName).signatures = arrayOf(Signature(byteArrayOf(1)))
         val app = ApplicationInfo().apply {
             packageName = packageId
             uid = 12345
@@ -212,22 +480,28 @@ class ConsentedObservationTest {
         })
     }
 
+    private fun labels(view: View): List<TextView> = when (view) {
+        is TextView -> listOf(view)
+        is ViewGroup -> (0 until view.childCount).flatMap { labels(view.getChildAt(it)) }
+        else -> emptyList()
+    }
+
     private fun click(title: String, button: String) {
-        fun labels(view: View): List<TextView> = when (view) {
-            is TextView -> listOf(view)
-            is ViewGroup -> (0 until view.childCount).flatMap { labels(view.getChildAt(it)) }
-            else -> emptyList()
-        }
+        val dialog = dialog(title)
+        assertTrue(labels(dialog.window!!.decorView).single { it.text == button }.performClick())
+    }
+
+    private fun dialog(title: String): Dialog {
         fun current() = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
             ?.window?.decorView?.let(::labels).orEmpty()
         await { current().any { it.text == title } }
-        assertTrue(current().single { it.text == button }.performClick())
+        return ShadowDialog.getLatestDialog()
     }
 
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + 7_000_000_000L
         while (!condition() && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(10)
         }
         assertTrue("Timed out waiting for the consented observation", condition())

@@ -1039,6 +1039,8 @@ class TaskHandle internal constructor(
                     HostUiKind.DataTransferApproval -> WaitReason.Approval
                     HostUiKind.FileSelection -> WaitReason.FileSelection
                     HostUiKind.SensitiveScreen -> WaitReason.SensitiveScreen
+                    HostUiKind.UiOperationConsent -> WaitReason.Approval
+                    HostUiKind.UiOperationPaused -> WaitReason.HostUi
                 },
                 change.toolCallId,
             )
