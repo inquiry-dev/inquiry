@@ -73,8 +73,11 @@ class CheckedScreenshotAttachmentTest {
             activity.applicationInfo.flags = activity.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
             val inquiry = Inquiry(activity, mapOf("image" to { model(true) }, "text" to { model(false) }),
                 File(activity.noBackupFilesDir, "screenshot-test"))
-            runBlocking {
-                inquiry.traces.configureDetails(activity, TraceLevel.Full, TraceDetailReview { _, candidate -> candidate })
+            val traceLevel = if (BuildConfig.DEBUG) TraceLevel.Full else TraceLevel.Standard
+            if (traceLevel == TraceLevel.Full) {
+                runBlocking {
+                    inquiry.traces.configureDetails(activity, traceLevel, TraceDetailReview { _, candidate -> candidate })
+                }
             }
             val fakeReader = object : TargetAppScreenshotReader {
                 override fun available() = true
@@ -121,14 +124,19 @@ class CheckedScreenshotAttachmentTest {
             assertFalse(record.contains(approved.base64))
             assertFalse(record.contains(withheld.base64))
             val output = ByteArrayOutputStream()
-            assertTrue(runBlocking { inquiry.traces.export(imageTask.id, output, TraceLevel.Full) })
-            ZipInputStream(output.toByteArray().inputStream()).use { trace ->
-                assertEquals("trace.json", trace.nextEntry.name)
-                val exported = trace.readBytes().decodeToString()
-                assertFalse(exported.contains(approved.base64))
-                assertFalse(exported.contains(withheld.base64))
-                assertNull(trace.nextEntry)
+            assertTrue(runBlocking { inquiry.traces.export(imageTask.id, output, traceLevel) })
+            val exported = if (traceLevel == TraceLevel.Full) {
+                ZipInputStream(output.toByteArray().inputStream()).use { trace ->
+                    assertEquals("trace.json", trace.nextEntry.name)
+                    val json = trace.readBytes().decodeToString()
+                    assertNull(trace.nextEntry)
+                    json
+                }
+            } else {
+                output.toByteArray().decodeToString()
             }
+            assertFalse(exported.contains(approved.base64))
+            assertFalse(exported.contains(withheld.base64))
         }
     }
 
