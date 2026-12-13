@@ -48,6 +48,8 @@ class HostApplication : Application() {
     internal lateinit var recovery: RecoveryDemo
         private set
     lateinit var inquiry: Inquiry
+        internal set
+    internal lateinit var modelClientIds: Set<String>
         private set
 
     override fun onCreate() {
@@ -61,6 +63,7 @@ class HostApplication : Application() {
             RECOVERY to recovery::model,
             NETWORK_REVIEW to ::networkReviewModel,
         ) + PdfDemo.models(this) + OrderTrackingDemo.models() + ShareDemo.models()
+        modelClientIds = models.keys
         val records = noBackupFilesDir.resolve("tasks")
         inquiry = Inquiry(this, models, records, connectivity = reviewOnline)
         OrderTrackingDemo.install(this, inquiry)

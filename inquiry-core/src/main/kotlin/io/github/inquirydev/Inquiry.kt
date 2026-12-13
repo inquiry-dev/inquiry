@@ -132,7 +132,7 @@ class Inquiry private constructor(
     suspend fun awaitingResume(): List<TaskRecord> = queue.parked()
 
     /** Resume saved work after user confirmation. Repeated calls return the same live handle. */
-    suspend fun resume(id: String): TaskHandle? = queue.resume(id, ::entry)
+    suspend fun resume(id: String): TaskHandle? = queue.resume(id, factories::containsKey, ::entry)
 
     /** True if this call won cancellation. Use awaitResult() to wait for live work to stop. */
     suspend fun cancel(id: String): Boolean = queue.cancel(id)
@@ -196,10 +196,7 @@ class Inquiry private constructor(
         val initial = saved.record
         val task = existing ?: TaskHandle(initial, queue.records, saved.checkpoint ?: TaskCheckpoint(), recovering)
         tasks[task.id] = task
-        return TaskQueue.Entry(queue, task, initial, {
-            if (saved.hasUnidentifiedCall()) TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
-            else runTask(initial.request, task)
-        }) { tasks.remove(task.id, task) }
+        return TaskQueue.Entry(queue, task, initial, { runTask(initial.request, task) }) { tasks.remove(task.id, task) }
     }
 
     private suspend fun runTask(
