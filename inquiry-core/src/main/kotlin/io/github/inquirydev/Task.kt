@@ -747,6 +747,7 @@ class TaskHandle internal constructor(
     // The loop dispatches serially. JSON object equality ignores key order and whitespace.
     internal val rejectedCalls = mutableSetOf<Pair<String, JsonObject>>()
     internal val declinedUrls = mutableMapOf<String, UrlStatus>()
+    internal val rejectedDocumentGrants = mutableSetOf<String>()
 
     private class WaitingApproval(
         val owner: Job,
@@ -1005,6 +1006,7 @@ class TaskHandle internal constructor(
                     HostUiKind.AppSelection -> WaitReason.AppSelection
                     HostUiKind.TargetAppGrant -> WaitReason.TargetAppGrant
                     HostUiKind.ScreenTakeover -> WaitReason.ScreenTakeover
+                    HostUiKind.FileSelection -> WaitReason.FileSelection
                 },
                 change.toolCallId,
             )
@@ -1093,6 +1095,14 @@ class TaskHandle internal constructor(
     internal suspend fun lockUrlTarget(target: UrlTarget) = mutate {
         check(checkpoint.urlTarget == null || checkpoint.urlTarget == target)
         if (checkpoint.urlTarget == null) save(current, checkpoint.copy(urlTarget = target))
+    }
+
+    internal suspend fun lockDocumentTarget(action: String, target: UrlTarget) = mutate {
+        val previous = checkpoint.documentTargets[action]
+        check(previous == null || previous == target)
+        if (previous == null) {
+            save(current, checkpoint.copy(documentTargets = checkpoint.documentTargets + (action to target)))
+        }
     }
 
     internal suspend fun urlLaunched() = mutate {

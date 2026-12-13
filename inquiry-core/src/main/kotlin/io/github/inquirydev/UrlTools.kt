@@ -1,20 +1,12 @@
 package io.github.inquirydev
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.net.Uri
 import java.net.URI
 import java.net.URISyntaxException
-import java.security.MessageDigest
-import java.util.Base64
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -35,6 +27,7 @@ internal val unconfirmedUrlHandoff = ToolResult(buildJsonObject {
 
 @Serializable
 internal enum class UrlStatus {
+    @SerialName("completed") Completed,
     @SerialName("available") Available,
     @SerialName("unconfirmed") Unconfirmed,
     @SerialName("cancelled") Cancelled,
@@ -70,7 +63,7 @@ internal class UrlTools(
     private data class Open(val url: String, val suggestedApp: String? = null)
 
     @Serializable
-    private data class Find(val action: String, val url: String)
+    private data class Find(val action: String, val url: String? = null, val mimeType: String? = null)
 
     @Serializable
     private data class App(val packageName: String, val label: String)
@@ -78,11 +71,12 @@ internal class UrlTools(
     @Serializable
     private data class Result(val status: UrlStatus, val candidates: List<App>? = null)
 
-    fun install(tools: HostTools) {
+    fun install(tools: HostTools, documents: DocumentTools?) {
         tools.register<Find, Result>(
             "find_apps_for_action",
-            "Find eligible Target Apps for action open_url and this exact URL. App labels come from those apps.",
-        ) { find(it) }
+            "Find eligible Target Apps for open_url (url) or a document picker action (mimeType). " +
+                "App labels come from those apps.",
+        ) { find(it, documents) }
         tools.register<Open, Result>(
             OPEN_URL,
             "Open an exact User-provided URL or a fixed page. suggestedApp can only preselect an eligible app. " +
@@ -90,12 +84,15 @@ internal class UrlTools(
         ) { Result(open(it)) }
     }
 
-    private suspend fun find(input: Find): Result {
-        if (input.action != OPEN_URL) return Result(UrlStatus.Unavailable)
+    private suspend fun find(input: Find, documents: DocumentTools?): Result {
+        if (input.action != OPEN_URL) {
+            val found = documents?.find(input.action, input.mimeType) ?: return Result(UrlStatus.Unavailable)
+            return Result(found.first, found.second?.map { App(it.packageName, it.label) })
+        }
         val task = checkNotNull(coroutineContext[HostUiCall]).task
         val request = task.initial.request
         if (outsideScope(request)) return Result(UrlStatus.Rejected)
-        val url = verifiedUrl(request, input.url) ?: return Result(UrlStatus.Rejected)
+        val url = input.url?.let { verifiedUrl(request, it) } ?: return Result(UrlStatus.Rejected)
         val candidates = candidates(request, url, task.checkpoint.urlTarget)
             .distinctBy { it.packageName }.map { App(it.packageName, it.label) }
         return if (candidates.isEmpty()) Result(UrlStatus.Unavailable)
@@ -120,7 +117,7 @@ internal class UrlTools(
             0 -> return UrlStatus.Unavailable
             1 -> eligible.single()
             else -> call.targetPrompt<UrlCandidate>(HostUiKind.AppSelection, notify) { activity, reply ->
-                chooseUrlApp(activity, hostLabel(), input.url, eligible, input.suggestedApp, reply)
+                chooseTargetApp(activity, hostLabel(), input.url, eligible, input.suggestedApp, reply)
             }.value ?: return declined(UrlStatus.Cancelled)
         }
         val identity = target.identity
@@ -129,7 +126,7 @@ internal class UrlTools(
         if (!authorizations.allowsTargetApp(target, task.id)) {
             val choice = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, notify) { activity, reply ->
-                    grantUrlApp(activity, hostLabel(), input.url, target, reply)
+                    grantTargetApp(activity, hostLabel(), input.url, target, reply)
                 }
             }?.value ?: return declined(UrlStatus.Rejected)
             if (candidates(request, url, identity).isEmpty()) return UrlStatus.Unavailable
@@ -138,7 +135,7 @@ internal class UrlTools(
 
         while (true) {
             val takeover = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, notify) { activity, reply ->
-                confirmUrlTakeover(activity, hostLabel(), input.url, target, reply)
+                confirmTargetTakeover(activity, hostLabel(), input.url, target, reply)
             }
             if (takeover.value == null) return declined(UrlStatus.Cancelled)
             val status = authorizations.withTargetGrant(target, task.id) {
@@ -184,46 +181,8 @@ internal class UrlTools(
 
     private fun intent(url: Uri) = Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE)
 
-    @Suppress("DEPRECATION")
-    private fun candidates(request: TaskRequest, url: Uri, locked: UrlTarget?): List<UrlCandidate> {
-        val selected = locked?.packageName ?: request.targetApps[OPEN_URL]
-        val manager = context.packageManager
-        val lockedInfo = if (locked == null) null else packageInfo(manager, locked.packageName) ?: return emptyList()
-        val scoped = intent(url).setPackage(selected)
-        return manager.queryIntentActivities(scoped, PackageManager.MATCH_DEFAULT_ONLY).mapNotNull { result ->
-            val activity = result.activityInfo ?: return@mapNotNull null
-            val app = activity.applicationInfo ?: return@mapNotNull null
-            if (activity.packageName == context.packageName ||
-                (selected != null && selected != activity.packageName) ||
-                request.allowedApps?.contains(activity.packageName) == false ||
-                !activity.exported || !activity.enabled || !app.enabled ||
-                app.flags and ApplicationInfo.FLAG_SUSPENDED != 0 ||
-                (activity.permission != null &&
-                    context.checkSelfPermission(activity.permission) != PackageManager.PERMISSION_GRANTED)
-            ) return@mapNotNull null
-
-            val info = lockedInfo ?: packageInfo(manager, activity.packageName) ?: return@mapNotNull null
-            val signatures = info.signatures?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val digest = MessageDigest.getInstance("SHA-256")
-            val signer = signatures.map { Base64.getEncoder().encodeToString(digest.digest(it.toByteArray())) }
-                .sorted().joinToString(",")
-            val candidate = UrlCandidate(
-                ComponentName(activity.packageName, activity.name),
-                app.loadLabel(manager).toString().replace(untrustedLabelCharacters, " ").trim().take(100),
-                "${app.uid}:${info.firstInstallTime}:$signer",
-                info.lastUpdateTime,
-            )
-            candidate.takeIf { locked == null || locked == it.identity }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun packageInfo(manager: PackageManager, packageName: String) = try {
-        // Android returns the original signing identity after a verified key rotation.
-        manager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
-    } catch (_: PackageManager.NameNotFoundException) {
-        null
-    }
+    private fun candidates(request: TaskRequest, url: Uri, locked: UrlTarget?) =
+        targetCandidates(context, intent(url), request.allowedApps, request.targetApps[OPEN_URL], locked)
 
     private fun launch(activity: Context, url: Uri, target: UrlCandidate): UrlStatus = try {
         activity.startActivity(intent(url).setComponent(target.component))
@@ -236,30 +195,6 @@ internal class UrlTools(
 
     private fun hostLabel() = context.applicationInfo.loadLabel(context.packageManager).toString()
 
-    private fun notifyForeground(call: HostUiCall): () -> Unit {
-        val returnIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return {}
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return {}
-        if (!manager.areNotificationsEnabled()) return {}
-        val channel = "inquiry-target-app"
-        val tag = "inquiry-target-app/${call.task.id}"
-        manager.createNotificationChannel(NotificationChannel(channel, "Return to Inquiry", NotificationManager.IMPORTANCE_DEFAULT))
-        val pending = PendingIntent.getActivity(context, 0, returnIntent, PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(context, channel)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Return to ${hostLabel()}")
-            .setContentText("Review your pending request to open a link.")
-            .setContentIntent(pending)
-            .setAutoCancel(true)
-            .build()
-        try {
-            manager.notify(tag, 1, notification)
-        } catch (_: SecurityException) {
-            // The Host App may lose notification permission while the Task is running.
-        }
-        return { manager.cancel(tag, 1) }
-    }
-
-    private companion object {
-        val untrustedLabelCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
-    }
+    private fun notifyForeground(call: HostUiCall): () -> Unit =
+        notifyTargetForeground(context, call.task.id, "Review your pending request to open a link.")
 }

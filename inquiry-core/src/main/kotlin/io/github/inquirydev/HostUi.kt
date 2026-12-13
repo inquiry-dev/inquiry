@@ -31,7 +31,7 @@ data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostU
     fun copy(id: String = this.id, toolCallId: String = this.toolCallId) = HostUiRequest(id, toolCallId, kind)
 }
 
-enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover }
+enum class HostUiKind { Foreground, AppSelection, TargetAppGrant, ScreenTakeover, FileSelection }
 
 /** Attach an eligible Activity in onResume and detach it before leaving onPause. */
 class HostUi internal constructor() {
@@ -98,14 +98,14 @@ private suspend fun HostUiCall.awaitForeground(notify: (() -> (() -> Unit))? = n
     return attached
 }
 
-private suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend () -> T): T {
+internal suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend (HostUiRequest) -> T): T {
     val step = task.state.value.step
     val clock = checkNotNull(currentCoroutineContext()[ToolClock])
     val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind)
     clock.pause()
     try {
         task.publish(TaskEvent.HostUiRequested(request, step))
-        val reply = block()
+        val reply = block(request)
         task.publish(TaskEvent.HostUiReturned(request, step))
         return reply
     } finally {

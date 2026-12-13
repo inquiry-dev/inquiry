@@ -18,6 +18,7 @@ internal data class TaskCheckpoint(
     val urlTarget: UrlTarget? = null,
     val urlHandoffs: Int = 0,
     val urlHandlerLaunched: Boolean = false,
+    val documentTargets: Map<String, UrlTarget> = emptyMap(),
 )
 
 internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckpoint?) {
@@ -34,7 +35,8 @@ internal data class SavedTask(val record: TaskRecord, val checkpoint: TaskCheckp
         }
         return SavedTask(
             record.copy(steps = record.steps.dropLast(1) + step.copy(
-                exchanges = step.exchanges + ToolExchange(call, result), pendingHostUi = null,
+                exchanges = step.exchanges + ToolExchange(call, result),
+                pendingHostUi = step.pendingHostUi?.takeIf { it.kind == HostUiKind.FileSelection },
             )),
             progress.copy(
                 calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, urlHandlerLaunched = false,

@@ -19,15 +19,16 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 
-internal fun chooseUrlApp(
+internal fun chooseTargetApp(
     activity: Activity,
     host: String,
     url: String,
     candidates: List<UrlCandidate>,
     suggestedApp: String?,
     reply: (UrlCandidate?) -> Unit,
+    prompt: String = "Choose which app receives this link.",
 ): Dialog = UrlDialog(activity, host, "Choose an app", reply).apply {
-    label("Choose which app receives this link.")
+    label(prompt)
     detail(url)
     val selectedApp = candidates.firstOrNull { it.packageName == suggestedApp }
     if (selectedApp != null) label("The model suggested ${selectedApp.packageName}. Confirm or choose another app.")
@@ -48,7 +49,7 @@ internal fun chooseUrlApp(
     choices.setOnCheckedChangeListener { _, id -> confirm.isEnabled = id in byId }
 }
 
-internal fun grantUrlApp(
+internal fun grantTargetApp(
     activity: Activity,
     host: String,
     url: String,
@@ -73,14 +74,15 @@ internal fun grantUrlApp(
     actions("Reject", "Grant access") { scopes[choices.checkedRadioButtonId]?.first }
 }
 
-internal fun confirmUrlTakeover(
+internal fun confirmTargetTakeover(
     activity: Activity,
     host: String,
     url: String,
     target: UrlCandidate,
     reply: (Unit?) -> Unit,
+    prompt: String = "Switch to this app and open the link?",
 ): Dialog = UrlDialog(activity, host, "Screen Takeover", reply).apply {
-    label("Switch to this app and open the link?")
+    label(prompt)
     target(target, url)
     label("Return to $host when you’re ready.")
     actions("Cancel", "Switch apps") { Unit }
