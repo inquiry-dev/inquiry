@@ -36,6 +36,10 @@ class HostTools internal constructor(private val conversations: Conversations?, 
         return scope.files
     }
 
+    /** Attach files created by [handle] only if it returns successfully. */
+    suspend fun <T> withFileImports(handle: suspend (ConversationFiles) -> T): T =
+        files().withImports(handle)
+
     private class ToolFiles(val registry: HostTools, val files: ConversationFiles) :
         AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<ToolFiles>

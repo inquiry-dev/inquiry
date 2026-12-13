@@ -93,6 +93,12 @@ class MainActivity : Activity() {
             text = SUMMARIZE_MEETINGS
             form.addView(this)
         }
+        val export = if (PdfDemo.enabled) Button(this).apply {
+            id = R.id.create_weekly_pdf
+            text = CREATE_WEEKLY_PDF
+            visibility = View.GONE
+            form.addView(this)
+        } else null
         val instruction = EditText(this).apply {
             id = R.id.instruction
             hint = "Enter an instruction"
@@ -275,6 +281,7 @@ class MainActivity : Activity() {
             enableSubmission(false)
             follow.visibility = View.GONE
             follow.isEnabled = false
+            export?.visibility = View.GONE
             previous.visibility = View.GONE
             reply.text = ""
             result.text = ""
@@ -380,10 +387,14 @@ class MainActivity : Activity() {
                             ) {
                                 follow.visibility = View.VISIBLE
                                 follow.isEnabled = true
+                                export?.visibility = View.VISIBLE
                             }
                             refreshNotes()
                             refreshApproval()
-                            result.text = summary(event.result)
+                            val files = (event.result as? TaskResult.Completed)?.fileIds.orEmpty()
+                            result.text = if (task.instruction == CREATE_WEEKLY_PDF && files.isNotEmpty()) {
+                                summary(event.result) + "\nFile ID: " + files.single()
+                            } else summary(event.result)
                         }
                     }
                 }
@@ -421,7 +432,7 @@ class MainActivity : Activity() {
             is Review.Paused -> reviewState.id
             else -> null
         }
-        (active ?: savedInstanceState?.getString("taskId"))?.let(::showTask)
+        (active ?: savedInstanceState?.getString("taskId") ?: host.lastPdfTaskId)?.let(::showTask)
         fun selectSavedTask() {
             screen.launch {
                 val saved = inquiry.awaitingResume()
@@ -493,13 +504,17 @@ class MainActivity : Activity() {
                 restoreNetwork.visibility =
                     if (reviewState is Review.Running && reviewState.controlledNetwork) View.VISIBLE else View.GONE
                 resumeReview.visibility = if (reviewState is Review.Paused) View.VISIBLE else View.GONE
+                export?.isEnabled = !busy
                 when (reviewState) {
                     Review.Starting -> progress.text = "Starting review…"
                     is Review.Running -> {
+                        reviewTitle.text = if (reviewState.pdf) CREATE_WEEKLY_PDF else "Meeting summary"
+                        cancel.text = if (reviewState.pdf) "Cancel PDF" else "Cancel review"
                         showTask(reviewState.id)
                         cancel.setOnClickListener { screen.launch { inquiry.cancel(reviewState.id) } }
                     }
                     is Review.Paused -> {
+                        cancel.text = "Cancel review"
                         showTask(reviewState.id)
                         cancel.setOnClickListener {
                             screen.launch {
@@ -512,6 +527,7 @@ class MainActivity : Activity() {
                         }
                     }
                     Review.Blocked -> progress.text = "Android blocked the review. Try again while Inquiry is open."
+                    Review.SummaryUnavailable -> progress.text = "This summary was already continued or is unavailable."
                     Review.Idle -> restorePausedReview()
                 }
             }
@@ -524,7 +540,8 @@ class MainActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
-                progress.text = "Allow notifications, then tap Start background review again."
+                val action = if (!serviceIntent.hasExtra(PDF_SUMMARY_TASK)) "Start background review" else CREATE_WEEKLY_PDF
+                progress.text = "Allow notifications, then tap $action again."
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
                 return
             }
@@ -552,6 +569,11 @@ class MainActivity : Activity() {
             val paused = host.review.value as? Review.Paused ?: return@setOnClickListener
             host.reviewOnline.value = true
             startReview(Intent(this, ReviewService::class.java).putExtra(REVIEW_TASK_ID, paused.id))
+        }
+        export?.setOnClickListener {
+            taskId?.let { parent ->
+                startReview(Intent(this, ReviewService::class.java).putExtra(PDF_SUMMARY_TASK, parent))
+            }
         }
         find.setOnClickListener {
             instruction.setText(FIND_MEETINGS)

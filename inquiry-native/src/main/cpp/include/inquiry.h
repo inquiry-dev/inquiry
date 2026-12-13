@@ -65,12 +65,83 @@ INQUIRY_API int inquiry_tool_fail(inquiry_call call, const char *public_reason);
 /* Returns 1 when the call can no longer accept work, including after cancellation or completion. */
 INQUIRY_API int inquiry_call_is_cancelled(inquiry_call call);
 
+#define INQUIRY_FILE_ID_CAPACITY 37
+
+/* File operations use the active call's Conversation and can block. Use a worker
+ * thread. Import copies from the fd's current position to EOF. The caller owns
+ * the source fd and must keep it open and avoid concurrent reads until return.
+ * On success (1), out_id receives the NUL-terminated ID. On failure (0), it is
+ * empty. Report a successful tool result to retain the import. */
+INQUIRY_API int inquiry_file_import_fd(inquiry_call call, int source_fd, const char *name,
+                                      const char *mime_type, char out_id[INQUIRY_FILE_ID_CAPACITY]);
+
+/* Returns a fresh read-only fd positioned at the start, or -1 on failure.
+ * The caller closes it. Only sequential reads are guaranteed. */
+INQUIRY_API int inquiry_file_open_read(inquiry_call call, const char *id);
+
+/* Returns 1 on release. Subsequent opens of this ID fail. */
+INQUIRY_API int inquiry_file_release(inquiry_call call, const char *id);
+
 /* Queues a main-thread callback. In the background the Task waits for a resumed Host Activity.
  * Both JNI arguments are callback-scoped. Return promptly and make no blocking calls.
  * If accepted (1), release runs exactly once after the callback or if the request is discarded.
  * release is optional and may run on any thread. If rejected (0), the caller owns cleanup. */
 INQUIRY_API int inquiry_call_with_host_ui(inquiry_call call, inquiry_host_ui_callback callback,
                                           void *user_data, inquiry_release_callback release);
+
+/* Task control handles are process-local, copyable values. Zero is invalid. */
+typedef int64_t inquiry_tasks;
+typedef int64_t inquiry_task_operation;
+
+/* json is NUL-terminated UTF-8 borrowed only until the callback returns.
+ * Callbacks run off the calling thread, may begin before the initiating call
+ * returns, and must return promptly. Calls can be made from a callback.
+ * Each operation has its own callback sequence. Different sequences may overlap. */
+typedef void (*inquiry_task_callback)(inquiry_task_operation operation, const char *json, void *user_data);
+
+typedef struct inquiry_task_listener {
+    inquiry_task_callback receive;
+    void *user_data;
+    inquiry_release_callback release;
+} inquiry_task_listener;
+
+/* Bind the NativeTasks adapter supplied by Kotlin. The returned handle may be
+ * used from any thread without JNIEnv. Close it when no longer needed. */
+INQUIRY_API inquiry_tasks inquiry_tasks_open(JNIEnv *env, jobject adapter);
+/* Stops all observations on this handle. Accepted commands and Tasks continue.
+ * Idempotent. Pending observation releases may run after this call returns. */
+INQUIRY_API void inquiry_tasks_close(inquiry_tasks tasks);
+
+/* The following functions copy their UTF-8 inputs and listener descriptor.
+ * A nonzero operation ID transfers cleanup to the bridge. Optional release
+ * runs exactly once after the last callback, on any thread. On zero the
+ * caller still owns its data. Commands send one structured reply. */
+INQUIRY_API inquiry_task_operation inquiry_task_submit(inquiry_tasks tasks, const char *request_json,
+                                                       const inquiry_task_listener *listener);
+INQUIRY_API inquiry_task_operation inquiry_task_follow_up(inquiry_tasks tasks, const char *previous_task_id,
+                                                          const char *request_json, const inquiry_task_listener *listener);
+/* Delivers a snapshot and subsequent events, ending after a terminal event,
+ * when no live stream exists, on an error, or when stopped. */
+INQUIRY_API inquiry_task_operation inquiry_task_observe(inquiry_tasks tasks, const char *task_id,
+                                                        const inquiry_task_listener *listener);
+/* Returns 1 if this call stopped the observation. A callback already in
+ * flight may finish. Use release as the lifetime fence. The Task continues. */
+INQUIRY_API int inquiry_task_unsubscribe(inquiry_task_operation observation);
+INQUIRY_API inquiry_task_operation inquiry_task_record(inquiry_tasks tasks, const char *task_id,
+                                                       const inquiry_task_listener *listener);
+/* Waits asynchronously for a live Task's terminal result. */
+INQUIRY_API inquiry_task_operation inquiry_task_result(inquiry_tasks tasks, const char *task_id,
+                                                       const inquiry_task_listener *listener);
+INQUIRY_API inquiry_task_operation inquiry_task_cancel(inquiry_tasks tasks, const char *task_id,
+                                                       const inquiry_task_listener *listener);
+INQUIRY_API inquiry_task_operation inquiry_task_answer(inquiry_tasks tasks, const char *task_id,
+                                                       const char *question_id, const char *answer,
+                                                       const inquiry_task_listener *listener);
+/* For Host Tool Approval only. decision_json is {"kind":"reject"} or
+ * {"kind":"allow","scope":"Once"} (scope can also be Task or Always). */
+INQUIRY_API inquiry_task_operation inquiry_task_respond_to_approval(inquiry_tasks tasks, const char *task_id,
+                                                                    const char *request_id, const char *decision_json,
+                                                                    const inquiry_task_listener *listener);
 
 #ifdef __cplusplus
 }

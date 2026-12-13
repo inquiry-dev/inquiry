@@ -19,6 +19,10 @@ android {
     flavorDimensions += "capabilities"
     productFlavors {
         create("core") { dimension = "capabilities" }
+        create("native") {
+            dimension = "capabilities"
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        }
         create("automation") {
             dimension = "capabilities"
             applicationIdSuffix = ".automation"
@@ -27,12 +31,27 @@ android {
             ndk.abiFilters += setOf("arm64-v8a", "x86_64")
         }
     }
+
+    sourceSets.named("automation") { kotlin.srcDir("src/native/kotlin") }
+
+    testOptions.unitTests.all {
+        providers.gradleProperty("fixtureNativeLibraryPath").orNull?.let { path ->
+            it.systemProperty("java.library.path", path)
+            it.systemProperty("weeklyPdfNativeFixture", "true")
+        }
+        providers.gradleProperty("weeklyPdfOutput").orNull?.let { path ->
+            it.systemProperty("weeklyPdfOutput", path)
+        }
+    }
 }
 
 dependencies {
     implementation(project(":inquiry-core"))
-    add("automationImplementation", project(":inquiry-ui-operation"))
-    add("automationImplementation", project(":inquiry"))
+    "nativeImplementation"(project(":inquiry"))
+    "nativeImplementation"(project(":host-app:native-pdf"))
+    "automationImplementation"(project(":inquiry"))
+    "automationImplementation"(project(":host-app:native-pdf"))
+    "automationImplementation"(project(":inquiry-ui-operation"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")
