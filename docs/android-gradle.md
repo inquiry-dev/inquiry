@@ -2,13 +2,20 @@
 
 ## Publish to a local repository
 
-Use the SDK checkout's Gradle wrapper with JDK 21 and the Android SDK listed in the [build instructions](../README.md#build). The build publishes the core AAR, BOM, plugin JAR, and plugin marker to a local Maven directory.
+Use the SDK checkout's Gradle wrapper with JDK 21 and the Android SDK listed in the [build instructions](../README.md#build). The full build publishes the AARs, BOM, plugin JAR, and plugin marker to a local Maven directory. Building the optional `inquiry-native` AAR requires NDK 25.2.9519653 and CMake 3.22.1.
 
 ```sh
 ./gradlew publish -PinquiryMavenRepository=/absolute/path/to/inquiry-maven
 ```
 
 On Windows use `gradlew.bat` and an absolute Windows path. The default repository is `build/repository`. Set `-PinquiryVersion=<version>` to publish a version other than `0.1.0-local`. Use that same version in the Host App's plugin and dependencies.
+
+To publish the Kotlin-only core, BOM and plugin with the base Android SDK, select their tasks explicitly.
+
+```sh
+./gradlew :inquiry-core:publish :inquiry-bom:publish :inquiry-gradle-plugin:publish \
+  -PinquiryMavenRepository=/absolute/path/to/inquiry-maven
+```
 
 ## Add Inquiry to a Host App
 
@@ -93,7 +100,7 @@ dependencies {
 
 Use the same flavor-specific dependency scope for `inquiry-ui-screenshot`. The build checks each Android application variant's resolved compile and runtime dependencies, including transitive components. Its errors identify conflicting modules and the version, distribution, minimum SDK, or ABI requirement that failed.
 
-The core works at API 26. UI Operation and screenshots require API 30. If you add `inquiry-native`, target `arm64-v8a` or `x86_64`. Kotlin-only apps can use the core by itself.
+The core works at API 26. UI Operation and screenshots require API 30. If you add the [native bridge](native-host-tools.md), target `arm64-v8a` or `x86_64`. Kotlin-only apps can use the core by itself.
 
 ## Verify the local integration
 
