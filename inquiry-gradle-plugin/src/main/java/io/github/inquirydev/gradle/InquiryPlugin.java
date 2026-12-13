@@ -37,7 +37,8 @@ public final class InquiryPlugin implements Plugin<Project> {
                             task.getPluginVersion().set(version);
                             task.getCompileGraph().set(variant.getCompileConfiguration().getIncoming().getResolutionResult());
                             task.getRuntimeGraph().set(variant.getRuntimeConfiguration().getIncoming().getResolutionResult());
-                            task.getRequestedAbis().addAll(ndkAbis(android, variant));
+                            task.getPackagingAbis().set(ndkAbis(android, variant));
+                            task.getRequestedAbis().addAll(task.getPackagingAbis());
                             for (var output : variant.getOutputs()) {
                                 var splitAbis = output.getFilters().stream()
                                         .filter(filter -> filter.getFilterType() == FilterType.ABI)

@@ -104,7 +104,7 @@ The core works at API 26. Both UI libraries can be installed at API 30. Window-s
 
 The screenshot dependency adds an accessibility screenshot capability, bundled native OCR libraries and model assets, and ML Kit's manifest contributions. Recognition runs on the device. ML Kit documents usage and performance metrics separately from recognition. The synthetic demo removes the Internet permission and uses a local scripted model. [ML Kit terms](https://developers.google.com/ml-kit/terms)
 
-If you add the [native bridge](native-host-tools.md), target `arm64-v8a` or `x86_64`. Kotlin-only apps can use the core by itself.
+If you add the native bridge, target `arm64-v8a` or `x86_64`. When a variant includes both the native bridge and screenshots, set `ndk.abiFilters` on that variant's flavor or build type to one or both supported ABIs. Bundled OCR supplies additional 32-bit libraries, so an unfiltered package can advertise an ABI that lacks the bridge. The packaging filter applies to both APK and app bundle builds. [Native Host Tools](native-host-tools.md)
 
 ## Verify the local integration
 
@@ -113,3 +113,29 @@ python tests/verify-maven-consumer.py /absolute/path/to/new-test-directory
 ```
 
 Set `ANDROID_HOME` to the SDK directory. The test publishes into the output directory, then builds a separate Android project against that Maven repository. It executes an offline Task using both dependency styles, inspects the APK and exercises validation failures with synthetic AARs. Add `--offline` when the third-party dependencies are cached.
+
+Run the full packaging matrix with JDK 21, Android Platform 37, Build Tools 36.0.0, NDK 25.2.9519653, CMake 3.22.1, and Python 3.11 or newer.
+
+```sh
+python -B tests/verify-maven-consumer.py /absolute/path/to/new-test-directory --real-aars --rerun-tasks
+```
+
+The matrix publishes all six SDK AARs, the BOM, the Gradle plugin and its marker. It builds four flavors from a standalone consumer that resolves Inquiry from the local Maven directory. The core flavor includes both Model Clients and completes an offline Task at API 26. The native flavor adds the bridge at API 26. The automation flavor adds tree observation at API 30. The full flavor combines the native bridge and screenshot module at API 30. A separate full build with explicit coordinates exercises plugin module mapping. A screenshots-only build also verifies the two 32-bit OCR ABIs without the bridge.
+
+The output directory retains compile and runtime graphs, resolved Maven version diagnostics, APKs and manifests, publication hashes, and every packaged library's ELF load segments and ZIP offsets. The APK checks run `zipalign` for both 4 and 16 KB and check ELF alignment for every packaged library. The 32-bit OCR binaries have 4 KB ELF alignment. The two supported 64-bit bridge ABIs and their bundled OCR binaries must satisfy both page sizes. [Android page-size verification](https://developer.android.com/guide/practices/page-sizes)
+
+### Device pass
+
+Use the consumer APK and matching Android test APK saved together for each flavor. The local matrix records device installation and runtime as unrun. Complete and record these checks on device:
+
+1. On API 26, install the core and native consumer APKs and their test APKs. On API 30, install the automation and full consumer APKs and their test APKs. Confirm the package manager accepts every pair at the declared minimum. Use `arm64-v8a` and `x86_64` devices or system images for the native and full checks.
+2. Repeat the native and full checks on each 64-bit ABI with 4 KB and 16 KB kernels. On the 16 KB image, disable page-size compatibility mode. Record each image's SDK level, ABI and `getconf PAGE_SIZE` result. Check the installed package's primary ABI on multi-ABI devices.
+3. Run the instrumentation below with the measured page size and corresponding flavor suffix. The test checks class loading and loads the bridge and/or bundled OCR in the target process. For the 32-bit screenshots-only APK, use a compatible 4 KB image and add `-e bridge false`.
+
+```sh
+adb shell am instrument -w -e pageSize 16384 \
+  -e class io.github.inquirydev.consumer.PackagingDeviceTest \
+  io.github.inquirydev.consumer.full.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+For recognition beyond native library loading, run the [offline OCR device test](../logistics/README.md#evaluate-offline-ocr-on-android-11-and-newer) on the same page-size environments. Retain install output, instrumentation results and linker errors for each ABI and page size. [Android device test setup](https://developer.android.com/guide/practices/page-sizes#test)
