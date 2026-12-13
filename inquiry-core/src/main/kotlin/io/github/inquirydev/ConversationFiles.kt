@@ -14,6 +14,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,14 +69,49 @@ class Conversations internal constructor(private val queue: TaskQueue, private v
 }
 
 /** File IDs address one Conversation in this Inquiry's record store. */
-class ConversationFiles internal constructor(
+class ConversationFiles private constructor(
     private val records: TaskRecords,
     private val conversationId: String,
     private val resolver: ContentResolver?,
-    private val owner: Job? = null,
-    private val onCreated: ((String) -> Unit)? = null,
+    private val owner: Job?,
+    private val onCreated: ((String) -> Unit)?,
+    private val onReleased: ((String) -> Unit)?,
 ) {
+    internal constructor(
+        records: TaskRecords,
+        conversationId: String,
+        resolver: ContentResolver?,
+        owner: Job? = null,
+        onCreated: ((String) -> Unit)? = null,
+    ) : this(records, conversationId, resolver, owner, onCreated, null)
+
     private val store get() = records.files
+
+    internal suspend fun <T> withImports(handle: suspend (ConversationFiles) -> T): T {
+        val created = ConcurrentHashMap.newKeySet<String>()
+        val imports = ConversationFiles(
+            records, conversationId, resolver, owner,
+            onCreated = { created.add(it) }, onReleased = { created.remove(it) },
+        )
+        try {
+            val result = handle(imports)
+            ensureActive()
+            created.forEach { onCreated?.invoke(it) }
+            return result
+        } catch (error: Exception) {
+            val cleanup = ConversationFiles(records, conversationId, resolver)
+            withContext(NonCancellable) {
+                created.forEach { id ->
+                    try {
+                        cleanup.release(id)
+                    } catch (_: IOException) {
+                        // Closing the Conversation can retry deletion.
+                    }
+                }
+            }
+            throw error
+        }
+    }
 
     /** Stream a new file into SDK storage. The output stream is owned and closed by the SDK. */
     suspend fun create(
@@ -243,6 +279,7 @@ class ConversationFiles internal constructor(
                 val entry = store.entry(conversationId, id)
                 if (store.read(entry, id) == null) return@withConversationLock false
                 store.removeEntry(entry)
+                onReleased?.invoke(id)
                 true
             }
         } catch (_: IOException) {

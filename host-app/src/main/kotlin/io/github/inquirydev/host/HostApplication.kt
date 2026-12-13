@@ -23,16 +23,21 @@ internal const val SCRIPTED_QUESTION = "scripted-question"
 internal const val QUESTION_DEMO_INSTRUCTION = "Prepare notes for a week"
 internal const val SUMMARIZE_MEETINGS = "Summarize this week's meeting notes"
 internal const val LAST_MEETING = "What was the last meeting about?"
+internal const val CREATE_WEEKLY_PDF = "Create weekly PDF"
+internal const val WEEKLY_PDF_MODEL = "scripted-weekly-pdf"
 
 internal sealed interface Review {
     data object Idle : Review
     data object Starting : Review
-    data class Running(val id: String) : Review
+    data class Running(val id: String, val pdf: Boolean = false) : Review
     data object Blocked : Review
+    data object SummaryUnavailable : Review
 }
 
 class HostApplication : Application() {
     internal val review = MutableStateFlow<Review>(Review.Idle)
+    internal var lastPdfTaskId: String? = null
+    internal val pdfReady by lazy { PdfDemo.install(this) }
     val notes = Notes()
     lateinit var inquiry: Inquiry
         private set
@@ -45,7 +50,7 @@ class HostApplication : Application() {
                 SCRIPTED_QUESTION to ::scriptedQuestionModel,
                 EDIT_DEMO to { editModel(notes) },
                 REVIEW to ::reviewModel,
-            ),
+            ) + PdfDemo.models,
             noBackupFilesDir.resolve("tasks"),
         )
         notes.register(inquiry)

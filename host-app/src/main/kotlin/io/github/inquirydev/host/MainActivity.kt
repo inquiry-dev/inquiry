@@ -78,6 +78,12 @@ class MainActivity : Activity() {
             text = SUMMARIZE_MEETINGS
             form.addView(this)
         }
+        val export = if (PdfDemo.enabled) Button(this).apply {
+            id = R.id.create_weekly_pdf
+            text = CREATE_WEEKLY_PDF
+            visibility = View.GONE
+            form.addView(this)
+        } else null
         val instruction = EditText(this).apply {
             id = R.id.instruction
             hint = "Enter an instruction"
@@ -221,6 +227,7 @@ class MainActivity : Activity() {
             enableSubmission(false)
             follow.visibility = View.GONE
             follow.isEnabled = false
+            export?.visibility = View.GONE
             previous.visibility = View.GONE
             reply.text = ""
             result.text = ""
@@ -306,10 +313,14 @@ class MainActivity : Activity() {
                             ) {
                                 follow.visibility = View.VISIBLE
                                 follow.isEnabled = true
+                                export?.visibility = View.VISIBLE
                             }
                             refreshNotes()
                             refreshApproval()
-                            result.text = summary(event.result)
+                            val files = (event.result as? TaskResult.Completed)?.fileIds.orEmpty()
+                            result.text = if (task.instruction == CREATE_WEEKLY_PDF && files.isNotEmpty()) {
+                                summary(event.result) + "\nFile ID: " + files.single()
+                            } else summary(event.result)
                         }
                     }
                 }
@@ -320,7 +331,7 @@ class MainActivity : Activity() {
         }
 
         val active = (host.review.value as? Review.Running)?.id
-        (active ?: savedInstanceState?.getString("taskId"))?.let(::showTask)
+        (active ?: savedInstanceState?.getString("taskId") ?: host.lastPdfTaskId)?.let(::showTask)
         summarize.setOnClickListener {
             instruction.setText(SUMMARIZE_MEETINGS)
             submit.performClick()
@@ -351,44 +362,53 @@ class MainActivity : Activity() {
                 cancel.visibility = if (reviewState is Review.Running) View.VISIBLE else View.GONE
                 cancel.setOnClickListener(null)
                 launchers.forEach { it.visibility = if (busy) View.GONE else View.VISIBLE }
+                export?.isEnabled = !busy
                 when (reviewState) {
                     Review.Starting -> progress.text = "Starting review…"
                     is Review.Running -> {
+                        reviewTitle.text = if (reviewState.pdf) CREATE_WEEKLY_PDF else "Meeting summary"
+                        cancel.text = if (reviewState.pdf) "Cancel PDF" else "Cancel review"
                         showTask(reviewState.id)
                         cancel.setOnClickListener { screen.launch { inquiry.cancel(reviewState.id) } }
                     }
                     Review.Blocked -> progress.text = "Android blocked the review. Try again while Inquiry is open."
+                    Review.SummaryUnavailable -> progress.text = "This summary was already continued or is unavailable."
                     Review.Idle -> Unit
                 }
             }
         }
-        review.setOnClickListener {
+        fun startReview(parent: String? = null) {
             if (!resumed || isFinishing || host.review.value is Review.Running || host.review.value == Review.Starting) {
-                return@setOnClickListener
+                return
             }
             val notifications = getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
-                progress.text = "Allow notifications, then tap Start background review again."
+                val action = if (parent == null) "Start background review" else CREATE_WEEKLY_PDF
+                progress.text = "Allow notifications, then tap $action again."
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
-                return@setOnClickListener
+                return
             }
             if (!notifications.areNotificationsEnabled() ||
                 notifications.getNotificationChannel(REVIEW_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
             ) {
                 progress.text = "Turn on Note reviews in Inquiry’s notification settings and try again."
-                return@setOnClickListener
+                return
             }
             host.review.value = Review.Starting
             try {
-                if (startForegroundService(Intent(this, ReviewService::class.java)) == null) {
+                val service = Intent(this, ReviewService::class.java)
+                if (parent != null) service.putExtra(PDF_SUMMARY_TASK, parent)
+                if (startForegroundService(service) == null) {
                     host.review.value = Review.Blocked
                 }
             } catch (_: RuntimeException) {
                 host.review.value = Review.Blocked
             }
         }
+        review.setOnClickListener { startReview() }
+        export?.setOnClickListener { taskId?.let { startReview(it) } }
         find.setOnClickListener {
             instruction.setText(FIND_MEETINGS)
             submit.performClick()

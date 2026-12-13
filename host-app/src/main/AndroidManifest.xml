@@ -13,7 +13,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Continue a user-started, cancellable on-device note review while switching apps. Keep the current review available for a reply and an in-app preview." />
+                android:value="Continue user-started, cancellable on-device note work while switching apps. Keep the Task available for replies and previews or complete an explicitly requested weekly PDF." />
         </service>
         <activity
             android:name=".MainActivity"
