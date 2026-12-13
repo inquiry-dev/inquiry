@@ -91,12 +91,12 @@ def verify_published_artifacts(repository):
                 raise AssertionError(f"Missing published artifact {artifact}")
 
 
-def run_gradle(work, project, name, tasks, *options, offline=False, rerun=False):
+def run_gradle(work, project, name, tasks, *options, offline=False, rerun=False, version=VERSION):
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
     repository = work / "repository"
     command = [str(wrapper), "--console=plain", "--max-workers=2", "--no-build-cache",
                "--project-cache-dir", str(work / ("publisher-cache" if project == ROOT else "consumer-cache")),
-               f"-PinquiryMavenRepository={repository}", f"-PinquiryVersion={VERSION}",
+               f"-PinquiryMavenRepository={repository}", f"-PinquiryVersion={version}",
                "-Pkotlin.compiler.execution.strategy=in-process",
                f"-Pkotlin.project.persistent.dir={work / 'kotlin' / project.name}"]
     if offline:
@@ -158,20 +158,176 @@ def verify_offline_task(project):
         raise AssertionError("Expected one successful offline Task test against the published AAR")
 
 
+def verify_real_aars(work, gradle_options):
+    from aar_packaging import (
+        ABI_32, ABI_64, BASE_MODULES, BRIDGE, LIBRARIES, OPERATION, SCREENSHOT,
+        check, digest, inspect_apk, inspect_graph, inspect_publications, save_json,
+    )
+
+    older = "0.0.1-local"
+    project = work / "consumer"
+    shutil.copytree(ROOT / "tests/maven-consumer", project)
+    shutil.copytree(ROOT / "tests/aar-packaging", project, dirs_exist_ok=True)
+
+    def publications(modules):
+        return [f":{module}:publishAllPublicationsToInquiryLocalRepository" for module in modules]
+
+    require_success(run_gradle(work, ROOT, "publish-older", publications(
+        ["inquiry-core", "inquiry-model-openai"]), version=older, **gradle_options))
+    publishers = [module if module != BRIDGE else "inquiry" for module in LIBRARIES]
+    require_success(run_gradle(work, ROOT, "publish", publications(
+        publishers + ["inquiry-bom", "inquiry-gradle-plugin"]), **gradle_options))
+    inspect_publications(work, VERSION, older)
+
+    def consumer(case, tasks, *options):
+        return run_gradle(work, project, case, tasks, f"-Pscenario={case}",
+                          f"-PolderInquiryVersion={older}", "--no-configuration-cache",
+                          *options, **gradle_options)
+
+    variants = {
+        "core": (26, set(), set()),
+        "native": (26, {BRIDGE}, ABI_64),
+        "automation": (30, {OPERATION}, set()),
+        "full": (30, {BRIDGE, OPERATION, SCREENSHOT}, ABI_64),
+    }
+    inspected = {}
+    for case, requested in [
+        ("bom", variants),
+        ("explicit", {"full": variants["full"]}),
+        ("screenshots-32bit", {"full": (30, {OPERATION, SCREENSHOT}, ABI_32)}),
+    ]:
+        tasks = []
+        for flavor in requested:
+            cap = flavor.capitalize()
+            tasks.extend((f"report{cap}DebugGraph", f"assemble{cap}Debug", f"assemble{cap}DebugAndroidTest"))
+        options = []
+        if case == "bom":
+            tasks.append("testCoreDebugUnitTest")
+        elif case == "explicit":
+            options.append("-PuseInquiryPluginModule=true")
+        require_success(consumer(case, tasks, *options))
+        evidence = work / case
+        evidence.mkdir()
+        for flavor, (min_sdk, modules, abis) in requested.items():
+            build = project / "build"
+            variant = f"{flavor}Debug"
+            graph = evidence / f"{variant}-graph.json"
+            shutil.copyfile(build / f"reports/packaging/{variant}.json", graph)
+            merged_manifest = build / (
+                f"intermediates/merged_manifest/{variant}/process{flavor.capitalize()}DebugMainManifest/"
+                "AndroidManifest.xml"
+            )
+            shutil.copyfile(merged_manifest, evidence / f"{variant}-merged-manifest.xml")
+            expected = BASE_MODULES | modules
+            inspect_graph(graph, variant, VERSION, older, case, expected)
+            apk, = (build / f"outputs/apk/{flavor}/debug").glob("*.apk")
+            test_apk, = (build / f"outputs/apk/androidTest/{flavor}/debug").glob("*.apk")
+            published_app = evidence / apk.name
+            shutil.copyfile(apk, published_app)
+            published_test = evidence / test_apk.name
+            shutil.copyfile(test_apk, published_test)
+            inspect_apk(published_app, evidence / flavor, min_sdk, expected, abis)
+            inspected[f"{case}/{variant}"] = {
+                "apk": str(published_app), "android_test_apk": str(published_test),
+                "android_test_sha256": digest(published_test),
+            }
+        if case == "bom":
+            report, = (project / "build/test-results/testCoreDebugUnitTest").glob("TEST-*MavenConsumerTest.xml")
+            shutil.copyfile(report, evidence / report.name)
+            suite = ET.parse(report).getroot()
+            check(suite.get("tests") == "1" and all(suite.get(key) == "0"
+                  for key in ("errors", "failures", "skipped")),
+                  "The published Kotlin-only consumer must complete its offline Task")
+        print(f"Passed real-AAR case {case}", flush=True)
+
+    def coordinate(module, version=VERSION):
+        return f"{GROUP}:{module}:{version}"
+
+    operation = coordinate(OPERATION)
+    screenshot = coordinate(SCREENSHOT)
+    negatives = {
+        "play-direct": ("CoreDebug", [f"{operation} requires explicit NON_PLAY"]),
+        "play-transitive": ("CoreRelease", [f"{operation} requires explicit NON_PLAY",
+                                            f"{screenshot} requires explicit NON_PLAY"]),
+        "play-compile-only": ("CoreDebug", [f"{operation} requires explicit NON_PLAY"]),
+        "undeclared": ("FullDebug", [f"{operation} requires explicit NON_PLAY",
+                                    f"{screenshot} requires explicit NON_PLAY"]),
+        "low-core-sdk": ("CoreDebug", [f"{coordinate(module)} requires minSdk 26 but the variant has minSdk 25"
+                                      for module in sorted(BASE_MODULES)]),
+        "low-native-sdk": ("NativeDebug", [f"{coordinate(BRIDGE)} requires minSdk 26 but the variant has minSdk 25"]),
+        "low-automation-sdk": ("AutomationDebug", [f"{operation} requires minSdk 30 but the variant has minSdk 29"]),
+        "low-screenshot-sdk": ("FullDebug", [f"{screenshot} requires minSdk 30 but the variant has minSdk 29"]),
+        "unsupported-abi": ("NativeDebug", [f"{coordinate(BRIDGE)} does not support ABI [x86]",
+                                           "supported ABIs are [arm64-v8a, x86_64]"]),
+        "unfiltered-full": ("FullDebug", ["requires explicit ndk.abiFilters", "bundled OCR libraries"]),
+        "split-full": ("FullDebug", ["requires explicit ndk.abiFilters", "bundled OCR libraries"]),
+        "mixed": ("CoreDebug", [coordinate("inquiry-core"),
+                               f"{coordinate('inquiry-model-openai', older)} resolves to a different version"]),
+        "plugin-version": ("CoreDebug", [f"{coordinate('inquiry-core', older)} resolves to a different version",
+                                        coordinate("inquiry-gradle-plugin")]),
+    }
+    diagnostics = {}
+    for case, (cap, expected) in negatives.items():
+        variant = cap[0].lower() + cap[1:]
+        graph = project / f"build/reports/packaging/{variant}.json"
+        graph.unlink(missing_ok=True)
+        code, output, log = consumer(case, [f"report{cap}Graph", f"assemble{cap}"])
+        expected = [f"Inquiry dependency check for {variant} failed", *expected]
+        check(code != 0 and all(fragment in output for fragment in expected),
+              f"{case}: expected diagnostics {expected}. See {log}\n{output[-5000:]}")
+        shutil.copyfile(graph, work / f"{case}-graph.json")
+        resolved = json.loads(graph.read_text(encoding="utf-8"))
+        compile_graph = resolved[f"{variant}CompileClasspath"]
+        runtime_graph = resolved[f"{variant}RuntimeClasspath"]
+        if case == "play-transitive":
+            operation_edges = [edge for edge in runtime_graph["edges"]
+                               if edge["selected"] == operation and not edge["constraint"]]
+            check(operation_edges and all(edge["from"] == screenshot for edge in operation_edges)
+                  and {operation, screenshot}.isdisjoint(compile_graph["components"]),
+                  "The Play variant must receive UI Operation only through the screenshot runtime dependency")
+        if case == "play-compile-only":
+            check(operation in compile_graph["components"] and operation not in runtime_graph["components"],
+                  "The Play variant must receive UI Operation on its compile classpath only")
+        if case == "mixed":
+            incompatible = {coordinate("inquiry-core"), coordinate("inquiry-model-openai", older)}
+            check(all(incompatible <= set(graph["components"]) for graph in (compile_graph, runtime_graph)),
+                  "Both classpaths must resolve actual incompatible SDK versions")
+        diagnostics[case] = expected
+        print(f"Passed real-AAR negative {case}", flush=True)
+
+    code, output, log = consumer("manifest-only", ["processFullDebugMainManifest"])
+    expected = ["Manifest merger failed", "requires a placeholder substitution",
+                "<inquiryDistribution>"]
+    check(code != 0 and all(fragment in output for fragment in expected),
+          f"Manifest without the plugin or an explicit placeholder must fail. See {log}\n{output[-5000:]}")
+    diagnostics["manifest-only"] = expected
+    save_json(work / "matrix-summary.json", {
+        "inspected_apks": inspected, "expected_failures": diagnostics,
+        "offline_task_tests_passed": 1, "device_install": "unrun", "device_runtime": "unrun",
+    })
+    print("Passed real-AAR negative manifest-only", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path, help="New output directory outside the source tree")
     parser.add_argument("--offline", action="store_true", help="Use a warmed third-party Gradle cache")
     parser.add_argument("--rerun-tasks", action="store_true")
     parser.add_argument("--case", choices=["bom", "explicit", *NEGATIVE_CASES])
+    parser.add_argument("--real-aars", action="store_true", help="Publish and verify all six actual SDK AARs")
     args = parser.parse_args()
+    if args.real_aars and args.case:
+        parser.error("--case applies to the synthetic policy fixtures")
     work = args.work.resolve()
     if work.is_relative_to(ROOT):
         parser.error("choose an output directory outside the source tree")
     work.mkdir(parents=True)
+    gradle_options = {"offline": args.offline, "rerun": args.rerun_tasks}
+    if args.real_aars:
+        verify_real_aars(work, gradle_options)
+        return
     project = work / "consumer"
     shutil.copytree(ROOT / "tests/maven-consumer", project)
-    gradle_options = {"offline": args.offline, "rerun": args.rerun_tasks}
 
     require_success(run_gradle(work, ROOT, "publish", [
         f":{module}:publishAllPublicationsToInquiryLocalRepository"
