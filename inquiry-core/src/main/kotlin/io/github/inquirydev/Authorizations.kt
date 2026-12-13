@@ -4,7 +4,10 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,7 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
-/** A remembered Host Tool approval. A null Task ID means Always. */
+/** A remembered Host Tool Approval or Target App Grant. A null Task ID means Always. */
 @Serializable
 @ConsistentCopyVisibility
 data class Authorization internal constructor(
@@ -20,29 +23,51 @@ data class Authorization internal constructor(
     val toolName: String,
     val taskId: String?,
     internal val approvalKey: String,
+    val targetPackage: String? = null,
 ) {
     val scope: ApprovalScope get() = if (taskId == null) ApprovalScope.Always else ApprovalScope.Task
 }
 
-class Authorizations internal constructor(directory: File?) {
-    private val file = directory?.resolve("host-approvals.json")
-    private val live = mutableMapOf<String, Authorization>()
-    private var memory = emptyList<Authorization>()
+class Authorizations private constructor(
+    private val file: File?,
+    private val targetFile: File?,
+    private val live: MutableMap<String, Authorization>,
+    private val memory: Memory,
+) {
+    internal constructor(directory: File?) :
+        this(directory?.resolve("host-approvals.json"), null, mutableMapOf(), Memory())
 
-    suspend fun list(): List<Authorization> = access { read() + live.values }
+    private class Memory(var approvals: List<Authorization> = emptyList())
+
+    internal fun forTargetApps(directory: File?) =
+        if (directory == null) this
+        else Authorizations(file, directory.resolve("inquiry-target-app-grants.json"), live, memory)
+
+    suspend fun list(): List<Authorization> = access {
+        read(file) + savedTargets() + live.values.filter { it.targetPackage == null || targetFile != null }
+    }
 
     suspend fun revoke(id: String): Boolean = access {
-        if (live.remove(id) != null) return@access true
-        val saved = read()
-        if (saved.none { it.id == id }) return@access false
-        write(saved.filterNot { it.id == id })
+        if (live[id]?.let { it.targetPackage == null || targetFile != null } == true) {
+            live.remove(id)
+            return@access true
+        }
+        val saved = read(file)
+        if (saved.any { it.id == id }) {
+            write(file, saved.filterNot { it.id == id })
+            return@access true
+        }
+        val targets = savedTargets()
+        if (targets.none { it.id == id }) return@access false
+        write(checkNotNull(targetFile), targets.filterNot { it.id == id })
         true
     }
 
     internal suspend fun allows(entry: HostTools.Entry, taskId: String): Boolean =
         entry.approval.maximum != ApprovalScope.Once && access {
-            live.values.any { it.taskId == taskId && it.approvalKey == entry.approvalKey } ||
-                (entry.approval.maximum == ApprovalScope.Always && read().any { it.approvalKey == entry.approvalKey })
+            live.values.any {
+                it.targetPackage == null && it.taskId == taskId && it.approvalKey == entry.approvalKey
+            } || (entry.approval.maximum == ApprovalScope.Always && read(file).any { it.approvalKey == entry.approvalKey })
         }
 
     internal suspend fun endTask(taskId: String) {
@@ -62,17 +87,53 @@ class Authorizations internal constructor(directory: File?) {
                 return@access
             }
             val grant = Authorization(request.id, request.toolName, null, entry.approvalKey)
-            val saved = read().filterNot { it.toolName == grant.toolName }
-            write(saved + grant)
+            val saved = read(file).filterNot { it.toolName == grant.toolName }
+            write(file, saved + grant)
         }
     }
+
+    internal suspend fun allowsTargetApp(target: UrlCandidate, taskId: String) =
+        access { hasTargetGrant(target, taskId) }
+
+    internal suspend fun rememberTargetApp(target: UrlCandidate, scope: ApprovalScope, taskId: String) = access {
+        check(scope == ApprovalScope.Task || scope == ApprovalScope.Always)
+        val id = UUID.randomUUID().toString()
+        val grant = Authorization(id, OPEN_URL, taskId.takeIf { scope == ApprovalScope.Task },
+            target.installationKey, target.packageName)
+        if (scope == ApprovalScope.Task) {
+            live[id] = grant
+        } else {
+            val saved = savedTargets().filterNot { it.targetPackage == target.packageName }
+            write(checkNotNull(targetFile), saved + grant)
+        }
+    }
+
+    /** Serialize the final authorization check and dispatch against revocation. */
+    internal suspend fun <T : Any> withTargetGrant(target: UrlCandidate, taskId: String, launch: suspend () -> T): T? =
+        withContext(Dispatchers.IO) {
+            lock.withLock {
+                if (!hasTargetGrant(target, taskId)) return@withLock null
+                withContext(Dispatchers.Main.immediate) {
+                    currentCoroutineContext().ensureActive()
+                    launch()
+                }
+            }
+        }
+
+    private fun hasTargetGrant(target: UrlCandidate, taskId: String): Boolean {
+        fun matches(grant: Authorization) =
+            grant.targetPackage == target.packageName && grant.approvalKey == target.installationKey
+        return live.values.any { it.taskId == taskId && matches(it) } || savedTargets().any(::matches)
+    }
+
+    private fun savedTargets() = targetFile?.let(::read).orEmpty()
 
     // Complete the critical section on IO even if the calling screen has paused.
     private suspend fun <T> access(block: () -> T): T =
         withContext(Dispatchers.IO) { lock.withLock { block() } }
 
-    private fun read(): List<Authorization> {
-        val source = file ?: return memory
+    private fun read(source: File?): List<Authorization> {
+        if (source == null) return memory.approvals
         return try {
             if (source.exists()) Json.decodeFromString<List<Authorization>>(source.readText()) else emptyList()
         } catch (error: SerializationException) {
@@ -80,13 +141,12 @@ class Authorizations internal constructor(directory: File?) {
         }
     }
 
-    private fun write(grants: List<Authorization>) {
-        val target = file
+    private fun write(target: File?, grants: List<Authorization>) {
         if (target == null) {
-            memory = grants
+            memory.approvals = grants
             return
         }
-        val pending = target.resolveSibling("host-approvals.tmp")
+        val pending = target.resolveSibling("${target.nameWithoutExtension}.tmp")
         try {
             pending.writeText(Json.encodeToString(grants))
             Files.move(pending.toPath(), target.toPath(), ATOMIC_MOVE)

@@ -24,8 +24,8 @@ class ToolFailure(val publicReason: String) : Exception(publicReason)
 /** A user refused the requested action. No private reason is sent to the model. */
 class ToolRejection : Exception("User refused")
 
-class HostTools internal constructor(private val conversations: Conversations?) {
-    constructor() : this(null)
+class HostTools internal constructor(private val conversations: Conversations?, urlTools: UrlTools?) {
+    constructor() : this(null, null)
 
     val hostUi = HostUi()
 
@@ -50,8 +50,9 @@ class HostTools internal constructor(private val conversations: Conversations?) 
         handler: suspend (JsonObject) -> JsonElement?,
     ) = add(name, description, schema, ApprovalPolicy(approval), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler)
 
+    /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
-    fun remove(name: String): Boolean = entries.remove(name) != null
+    fun remove(name: String): Boolean = name !in builtIns && entries.remove(name) != null
 
     internal class Entry(
         val definition: ToolDefinition,
@@ -70,6 +71,7 @@ class HostTools internal constructor(private val conversations: Conversations?) 
     }
 
     private val entries = mutableMapOf<String, Entry>()
+    private val builtIns = urlTools?.let { it.install(this); entries.toMap() }.orEmpty()
 
     inline fun <reified A : Any, reified R> register(
         name: String,
@@ -211,7 +213,8 @@ class HostTools internal constructor(private val conversations: Conversations?) 
     }
 
     @Synchronized
-    internal fun snapshot(disabled: Set<String>) = entries.filterKeys { it !in disabled }
+    internal fun snapshot(disabled: Set<String>, structured: Boolean) =
+        entries.filter { (name, entry) -> name !in disabled && (structured || entry !== builtIns[name]) }
 
     internal suspend fun dispatch(
         task: TaskHandle,

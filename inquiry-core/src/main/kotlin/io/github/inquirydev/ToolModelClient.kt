@@ -161,6 +161,7 @@ internal suspend fun runModelLoop(
     val history = savedSteps.flatMap { it.exchanges }.toMutableList()
     val conversation = task.conversation()
     val limits = request.limits
+    val structured = client is ToolModelClient
     var lastFailure: Pair<String, JsonObject>? = null
     var failures = 0
     fun countFailure(exchange: ToolExchange) {
@@ -212,7 +213,7 @@ internal suspend fun runModelLoop(
     if (task.checkpoint.calls.isNotEmpty()) {
         val step = task.checkpoint.modelStep
         task.trace.continueStep(step)
-        if (!dispatchBatch(step, tools.snapshot(request.disabledHostTools))) return TaskResult.LimitReached
+        if (!dispatchBatch(step, tools.snapshot(request.disabledHostTools, structured))) return TaskResult.LimitReached
     }
     val lastStep = savedSteps.lastOrNull()
     val retryStep = lastStep?.takeIf { it.stepId > task.checkpoint.modelStep && it.exchanges.isEmpty() }
@@ -240,7 +241,7 @@ internal suspend fun runModelLoop(
         waitForNetwork()
         if (step == retryStep?.stepId) task.discardPartialText() else task.publish(TaskEvent.Step(step))
         task.trace.model(step, request.modelClientId, retries + 1)
-        val offered = tools.snapshot(request.disabledHostTools)
+        val offered = tools.snapshot(request.disabledHostTools, structured)
         val calls = mutableListOf<ToolCall>()
         task.trace.modelDetail(TraceDetailKind.ModelInput, request.instruction)
         suspend fun generate(): TokenUsage =

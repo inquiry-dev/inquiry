@@ -1,9 +1,9 @@
 package io.github.inquirydev
 
-import android.content.ContentResolver
 import android.content.Context
 import java.io.File
 import java.io.IOException
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.TimeSource
@@ -25,34 +25,41 @@ sealed interface FollowUpResult {
 }
 
 class Inquiry private constructor(
+    context: Context?,
     modelClients: Map<String, () -> ModelClient>,
     recordDirectory: File?,
-    resolver: ContentResolver?,
+    fixedUrls: Set<String>,
     private val connectivity: Flow<Boolean>,
 ) {
     constructor(modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
-        this(modelClients, recordDirectory, null, flowOf(true))
+        this(null, modelClients, recordDirectory, emptySet(), flowOf(true))
 
     /** Supply a connectivity signal whose first value is the current availability. */
     constructor(
         modelClients: Map<String, () -> ModelClient>,
         recordDirectory: File? = null,
         connectivity: Flow<Boolean>,
-    ) : this(modelClients, recordDirectory, null, connectivity)
+    ) : this(null, modelClients, recordDirectory, emptySet(), connectivity)
 
-    /** Enable Android content documents using the Host App's application resolver. */
+    /** Enable Android content documents and URL tools for the Host App. */
     constructor(context: Context, modelClients: Map<String, () -> ModelClient>, recordDirectory: File? = null) :
-        this(
-            modelClients, recordDirectory, context.applicationContext.contentResolver,
-            androidConnectivity(context.applicationContext),
-        )
+        this(context, modelClients, emptySet(), recordDirectory)
 
-    val authorizations get() = queue.records.authorizations
+    /** Enable opening these exact, developer-configured pages in addition to direct User URLs. */
+    constructor(
+        context: Context,
+        modelClients: Map<String, () -> ModelClient>,
+        fixedUrls: Set<String>,
+        recordDirectory: File? = null,
+    ) : this(context.applicationContext, modelClients, recordDirectory, fixedUrls.toSet(),
+        androidConnectivity(context.applicationContext))
+
     private val factories = modelClients.toMap()
     private val queue = TaskQueue.open(recordDirectory)
+    val authorizations = queue.records.authorizations.forTargetApps(context?.noBackupFilesDir)
     val traces: Traces = queue.records.traces
-    val conversations = Conversations(queue, resolver)
-    val tools = HostTools(conversations)
+    val conversations = Conversations(queue, context?.contentResolver)
+    val tools = HostTools(conversations, context?.let { UrlTools(it, fixedUrls, authorizations) })
     private val tasks = ConcurrentHashMap<String, TaskHandle>()
 
     init {
@@ -108,7 +115,12 @@ class Inquiry private constructor(
     fun submit(request: TaskRequest): TaskHandle =
         queue.enqueue(entry(TaskRecord(UUID.randomUUID().toString(), request.snapshot())))
 
-    private fun TaskRequest.snapshot() = copy(disabledHostTools = disabledHostTools.toSet())
+    private fun TaskRequest.snapshot() = copy(
+        disabledHostTools = disabledHostTools.toSet(),
+        allowedApps = allowedApps?.let { Collections.unmodifiableSet(it.toSet()) },
+        targetApps = Collections.unmodifiableMap(targetApps.toMap()),
+        directUrls = Collections.unmodifiableSet(directUrls.toSet()),
+    )
 
     private fun entry(initial: TaskRecord) = entry(SavedTask(initial, TaskCheckpoint()), false)
 
