@@ -36,6 +36,8 @@ adb shell am start -a android.intent.action.VIEW -c android.intent.category.BROW
 
 The expected undelivered orders are **B24** and **D42**. The sign-in and verification screens use Android's secure-window flag. Opening **Browse orders** again in the same demo session goes directly to the list.
 
+On the orders screen, the **Search orders** field filters the list when you tap **Search** (for example, search `B24` or `Not delivered`). Tap or long-press an order row to open its detail page. Back returns to the previous screen.
+
 ## Read the image fixture
 
 On the home screen, tap **Delivery status image**. The card for **B24** displays **Out for delivery** in an image. The screen tree identifies the order and the screen but omits the status shown in the image.
@@ -54,6 +56,10 @@ Build `:host-app:assembleAutomationDebug` from the repository root and install t
 4. Touch **Stop & pause** to hand the screen back to you. Return to the reader and tap **Continue** for a fresh check and approval, or **Cancel** to end the read. The reader also waits there when the overlay is unavailable or the foreground changes unexpectedly. When Host notifications are enabled, Inquiry posts a notification that takes you back to the pending Task. Handle system permissions and sensitive screens yourself.
 
 The result shows the labels, roles and states exposed by the current visible accessibility tree. If the Task reaches a sensitive screen, it pauses observation and waits for the User to complete the step. Return to the reader, tap **Continue**, and confirm a fresh read when ready. The image fixture reports that the screen is unreadable. An unexpected foreground window stops the observation. Use **Forget logistics grant** to revoke access in the demo.
+
+## Operate the orders list with Inquiry (T5)
+
+In the Automation build's **Inquiry Logistics Reader**, tap **Operate orders demo (T5)** after enabling the service. Confirm **Prepare action** in the reader, then switch to Logistics (or let the open-app step open it) within 30 seconds. The scripted model opens the app, reads the numbered tree, searches for the not delivered orders (one combined type-and-submit approval states both effects), and opens the first matching order from the refreshed tree. Every action is previewed in the SDK overlay with its target and effects; text input and consequential actions are approved once and never remembered, a stale screen number is rejected and must be re-read, and a sensitive screen stops the operation until you finish it yourself and tap **Continue** in the reader. Cancelling completes the current single action and then stops. After the task completes you remain in Logistics; return to the reader yourself to review the result.
 
 ## Try the checked screenshot demo
 

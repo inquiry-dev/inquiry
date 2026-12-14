@@ -99,6 +99,19 @@ internal fun confirmTargetAppRead(
     }) { Unit }
 }
 
+internal fun confirmLogisticsAction(
+    activity: Activity,
+    host: String,
+    target: UrlCandidate,
+    kind: UiActionKind,
+    reply: (Unit?) -> Unit,
+): Dialog = UrlDialog(activity, host, "Operate Logistics screen", reply).apply {
+    label("Perform one approved ${kind.name} operation in the synthetic Logistics app?")
+    recipient(target)
+    label("After confirming, switch to the target app yourself within 30 seconds, or let Inquiry open it when you choose open_app. In Logistics, review the Grant and the action preview in the Inquiry SDK overlay.")
+    actions("Cancel", "Prepare action") { Unit }
+}
+
 internal fun resumePausedRead(
     activity: Activity,
     host: String,

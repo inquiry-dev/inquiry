@@ -58,6 +58,21 @@ object UiOperation {
         target: ComponentName,
         overlayAccent: Int,
         isTrustedTarget: () -> Boolean,
+    ) = install(context, inquiry, name, target, overlayAccent, null, emptySet(), isTrustedTarget)
+
+    /**
+     * Install the fixed Logistics reader and, when [actName] is given, its tree-only actor.
+     * [extraConsequentialKeywords] can only tighten the SDK's consequential-action detection.
+     */
+    fun install(
+        context: Context,
+        inquiry: Inquiry,
+        name: String,
+        target: ComponentName,
+        overlayAccent: Int,
+        actName: String?,
+        extraConsequentialKeywords: Set<String>,
+        isTrustedTarget: () -> Boolean,
     ) {
         val app = context.applicationContext
         require(target.packageName != app.packageName) { "The Target App must be separate from the Host App" }
@@ -65,7 +80,8 @@ object UiOperation {
             it.packageName == app.packageName && UiOperationCapability.query(app) == UiOperationCapability.Available
         }
         if (target == screenshotFixture) {
-            inquiry.registerLogisticsTargetAppReader(name, overlayAccent or Color.BLACK, isTrustedTarget)
+            inquiry.registerLogisticsTargetAppReader(name, overlayAccent or Color.BLACK, isTrustedTarget,
+                actName, extraConsequentialKeywords)
             return
         }
         val description = "Read one visible screen of the configured synthetic Target App after user consent. " +

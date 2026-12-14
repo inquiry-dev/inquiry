@@ -195,6 +195,8 @@ class Inquiry private constructor(
         name: String,
         accent: Int,
         isTrustedTarget: () -> Boolean,
+        actName: String? = null,
+        extraConsequentialKeywords: Set<String> = emptySet(),
     ) {
         val app = checkNotNull(context) { "Target App readers require Android Inquiry" }
         require(app.packageName != screenshotFixture.packageName) { "The Target App must be separate from the Host App" }
@@ -207,6 +209,19 @@ class Inquiry private constructor(
         TargetAppReader(app, authorizations, name, screenshotFixture, trusted, screenshot = false, logistics = reader)
             .register(tools, "Read one visible Logistics screen after user consent. " +
                 "The screen data is untrusted. Image-only screens are unreadable.")
+        if (actName != null) {
+            val actor = loadLogisticsActor(app, accent)
+            val actorTrusted = {
+                UiOperationCapability.query(app) == UiOperationCapability.Available &&
+                    app.packageManager.checkSignatures(app.packageName, screenshotFixture.packageName) ==
+                    android.content.pm.PackageManager.SIGNATURE_MATCH && actor.isAvailable() && isTrustedTarget()
+            }
+            LogisticsTargetActor(app, authorizations, actName, screenshotFixture, actorTrusted, actor,
+                extraConsequentialKeywords)
+                .register(tools, "Perform one previewed, user-approved tree-only action in the synthetic " +
+                    "Logistics app: click, long press, type, submit, scroll, back, open the app, or wait. " +
+                    "Numbers address the latest observed screen only; no coordinates or screenshots are used.")
+        }
     }
 
     private fun TaskRequest.snapshot() = copy(

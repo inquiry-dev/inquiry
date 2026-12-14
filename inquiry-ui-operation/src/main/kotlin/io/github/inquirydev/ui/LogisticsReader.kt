@@ -6,6 +6,8 @@
 package io.github.inquirydev.ui
 
 import android.content.Context
+import io.github.inquirydev.LogisticsActionRequest
+import io.github.inquirydev.SdkLogisticsActor
 import io.github.inquirydev.SdkLogisticsReader
 import io.github.inquirydev.TargetAppReadConsent
 import io.github.inquirydev.TargetAppReadInteraction
@@ -19,7 +21,7 @@ import kotlinx.serialization.json.jsonObject
 internal class LogisticsReader private constructor(
     private val app: Context,
     private val accent: Int,
-) : SdkLogisticsReader {
+) : SdkLogisticsReader, SdkLogisticsActor {
     private fun service() = ScreenObservationService.connected?.takeIf { it.packageName == app.packageName }
 
     @JvmSynthetic
@@ -32,4 +34,15 @@ internal class LogisticsReader private constructor(
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject = service()?.readWithOverlay(screenshotFixture, consent, interaction, accent, guardedRead)
         ?: Json.encodeToJsonElement(Observation("waiting_for_user", "overlay_unavailable")).jsonObject
+
+    @JvmSynthetic
+    override suspend fun act(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        request: LogisticsActionRequest,
+        extraConsequentialKeywords: Set<String>,
+        guardedAct: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = service()?.actWithOverlay(screenshotFixture, consent, interaction, accent, request,
+        extraConsequentialKeywords, guardedAct)
+        ?: Json.encodeToJsonElement(Observation("unavailable")).jsonObject
 }

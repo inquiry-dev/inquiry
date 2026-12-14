@@ -9,6 +9,8 @@
     <item type="id" name="fixture_verification_code" />
     <item type="id" name="fixture_manual_continue" />
     <item type="id" name="fixture_orders" />
+    <item type="id" name="fixture_search" />
+    <item type="id" name="fixture_search_button" />
     <item type="id" name="fixture_lookup_missing" />
     <item type="id" name="fixture_try_again" />
     <item type="id" name="fixture_order_a17" />

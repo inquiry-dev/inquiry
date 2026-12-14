@@ -95,6 +95,20 @@ internal class ConsentOverlay(
         actionRow(button("Approve one read", true) { reply(true) })
     }
 
+    fun actionApproval(preview: ActionPreview, reply: (Boolean) -> Unit) {
+        content("UI Operation action")
+        body.label("Agent explanation", 13, bold = true)
+        body.label(consent.explanation?.let(::plain) ?: "No explanation supplied.")
+        body.label("External data", 13, bold = true)
+        body.label(plain(preview.targetLabel))
+        body.label("Effects", 13, bold = true)
+        preview.effects.forEach { effect -> body.label(plain(effect)) }
+        if (preview.requiresOnce) {
+            body.label("Approve once — this approval is never remembered.", 13, bold = true)
+        }
+        actionRow(button(if (preview.requiresOnce) "Approve once" else "Approve action", true) { reply(true) })
+    }
+
     private fun content(title: String, prompt: String? = null) {
         body.removeAllViews()
         actions.removeAllViews()

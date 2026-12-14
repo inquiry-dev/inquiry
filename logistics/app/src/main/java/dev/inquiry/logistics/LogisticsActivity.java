@@ -155,12 +155,44 @@ public final class LogisticsActivity extends Activity {
     }
 
     private void showOrders() {
+        showOrders("");
+    }
+
+    private void showOrders(String filter) {
         LinearLayout content = page("Orders", R.id.fixture_orders);
+        EditText search = new EditText(this);
+        search.setSingleLine();
+        search.setId(R.id.fixture_search);
+        search.setHint("Search orders");
+        content.addView(search);
+        addButton(content, "Search", () -> showOrders(search.getText().toString()))
+                .setId(R.id.fixture_search_button);
+        String query = filter.trim().toLowerCase(java.util.Locale.ROOT);
         for (Order order : Order.values()) {
+            if (!query.isEmpty()
+                    && !order.name().toLowerCase(java.util.Locale.ROOT).contains(query)
+                    && !order.status.toLowerCase(java.util.Locale.ROOT).contains(query)) {
+                continue;
+            }
             TextView orderId = addText(content, "Order " + order.name(), 20, INK);
             orderId.setId(order.labelId);
             orderId.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            addText(content, order.status, 16, DETAIL).setId(order.statusId);
+            TextView status = addText(content, order.status, 16, DETAIL);
+            status.setId(order.statusId);
+            View.OnClickListener open = view -> {
+                lookupOrder = order;
+                show(Screen.LOOKUP);
+            };
+            orderId.setOnClickListener(open);
+            status.setOnClickListener(open);
+            orderId.setOnLongClickListener(view -> {
+                open.onClick(view);
+                return true;
+            });
+            status.setOnLongClickListener(view -> {
+                open.onClick(view);
+                return true;
+            });
         }
     }
 

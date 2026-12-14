@@ -81,6 +81,14 @@ class HostTools internal constructor(
         ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler, available = available, targetReader = true,
         imageTargetPackage = imageTargetPackage)
 
+    @JvmSynthetic
+    internal fun registerScreenOperation(
+        name: String,
+        description: String,
+        schema: String,
+        handler: suspend (JsonObject) -> JsonElement?,
+    ) = add(name, description, schema, ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler)
+
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
     fun remove(name: String): Boolean = name !in builtIns && entries.remove(name) != null

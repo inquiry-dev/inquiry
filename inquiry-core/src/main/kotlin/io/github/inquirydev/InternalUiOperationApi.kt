@@ -59,6 +59,10 @@ class TargetAppReadInteraction internal constructor(
     suspend fun approveRead(present: suspend (HostUiRequest) -> Boolean?): Boolean =
         awaitApproval(HostUiKind.UiOperationConsent, present) == true
 
+    @JvmSynthetic
+    suspend fun approveAction(present: suspend (HostUiRequest) -> Boolean?): Boolean =
+        awaitApproval(HostUiKind.UiOperationConsent, present) == true
+
     private suspend fun <T : Any> awaitApproval(kind: HostUiKind, present: suspend (HostUiRequest) -> T?): T? =
         call.waitForUser(kind) { request ->
             withTimeoutOrNull(call.task.initial.request.approvalTimeoutMillis) { present(request) }
@@ -69,6 +73,20 @@ class TargetAppReadInteraction internal constructor(
 enum class LogisticsScreenChoice(val label: String) {
     OrderDetails("Order details"), OrderList("Order list"), StatusImage("Status image"), Other("Other screen")
 }
+
+/** Tree-only actions the fixed synthetic Logistics actor may perform. No coordinates or screenshots. */
+enum class UiActionKind { Click, LongClick, Type, ScrollForward, ScrollBackward, Back, OpenApp, Wait }
+
+/** One requested Logistics action. [number] addresses the latest observed tree only. */
+@InternalUiOperationApi
+data class LogisticsActionRequest(
+    val kind: UiActionKind,
+    val number: Int? = null,
+    val submitNumber: Int? = null,
+    val text: String? = null,
+    val waitMillis: Long? = null,
+    val declaredConsequential: Boolean = false,
+)
 
 @InternalUiOperationApi
 interface SdkLogisticsReader {
@@ -83,11 +101,34 @@ interface SdkLogisticsReader {
     ): JsonObject
 }
 
+@InternalUiOperationApi
+interface SdkLogisticsActor {
+    @JvmSynthetic
+    fun isAvailable(): Boolean
+
+    @JvmSynthetic
+    suspend fun act(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        request: LogisticsActionRequest,
+        extraConsequentialKeywords: Set<String>,
+        guardedAct: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject
+}
+
 // Only the fixed, packaged SDK implementation is eligible to present these waits.
 @JvmSynthetic
 internal fun loadLogisticsReader(context: Context, accent: Int): SdkLogisticsReader =
     Class.forName("io.github.inquirydev.ui.LogisticsReader", false, SdkLogisticsReader::class.java.classLoader)
         .asSubclass(SdkLogisticsReader::class.java)
+        .getDeclaredConstructor(Context::class.java, Int::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+        .newInstance(context, accent)
+
+@JvmSynthetic
+internal fun loadLogisticsActor(context: Context, accent: Int): SdkLogisticsActor =
+    Class.forName("io.github.inquirydev.ui.LogisticsReader", false, SdkLogisticsActor::class.java.classLoader)
+        .asSubclass(SdkLogisticsActor::class.java)
         .getDeclaredConstructor(Context::class.java, Int::class.javaPrimitiveType)
         .apply { isAccessible = true }
         .newInstance(context, accent)

@@ -25,7 +25,9 @@ import io.github.inquirydev.TargetAppReadConsent
 import io.github.inquirydev.TargetAppReadInteraction
 import io.github.inquirydev.UiOperationCapability
 import io.github.inquirydev.CheckedTargetAppScreen
+import io.github.inquirydev.LogisticsActionRequest
 import io.github.inquirydev.ModelImage
+import io.github.inquirydev.UiActionKind
 import io.github.inquirydev.screenshotFixture
 import java.util.concurrent.Executor
 import kotlin.coroutines.EmptyCoroutineContext
@@ -40,8 +42,12 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.NonCancellable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -50,6 +56,8 @@ import kotlinx.serialization.json.jsonPrimitive
 class ScreenObservationService : AccessibilityService() {
     private var pending: PendingRead? = null
     private var overlayRead: OverlayRead? = null
+
+    @Volatile private var lastEntries: List<ScreenEntry> = emptyList()
 
     override fun onServiceConnected() {
         if (UiOperationCapability.query(this) == UiOperationCapability.Available) connected = this
@@ -264,6 +272,187 @@ class ScreenObservationService : AccessibilityService() {
         }
     }
 
+    @JvmSynthetic
+    internal suspend fun actWithOverlay(
+        target: ComponentName,
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        accent: Int,
+        action: LogisticsActionRequest,
+        extraConsequentialKeywords: Set<String>,
+        guardedAct: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = withContext(Dispatchers.Main.immediate) {
+        val request = OverlayRead(target)
+        fun paused(reason: String) = Observation("waiting_for_user", reason, target.packageName).json()
+        fun noReply() = request.reason?.let(::paused) ?: Observation("rejected").json()
+        fun result(
+            status: String,
+            accepted: Boolean? = null,
+            changed: Boolean? = null,
+            stable: Boolean? = null,
+            tree: String? = null,
+            reason: String? = null,
+            executed: Boolean = false,
+            preview: ActionPreview? = null,
+        ): JsonObject = buildJsonObject {
+            put("status", status)
+            accepted?.let { put("accepted", it) }
+            put("executed", executed)
+            changed?.let { put("changed", it) }
+            stable?.let { put("stable", it) }
+            put("foreground", foregroundPackage() ?: target.packageName)
+            put("action", action.kind.name)
+            action.number?.let { put("number", it) }
+            reason?.let { put("reason", it) }
+            preview?.let { put("effects", buildJsonArray { it.effects.forEach { e -> add(kotlinx.serialization.json.JsonPrimitive(e)) } }) }
+            tree?.let { put("tree", it) }
+        }
+        if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
+            return@withContext paused("overlay_unavailable")
+        }
+        overlayRead = request
+        try {
+            val info = serviceInfo ?: return@withContext paused("overlay_unavailable")
+            serviceInfo = info.apply {
+                eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                packageNames = null
+            }
+            var launched = false
+            val ready = interaction.awaitTarget {
+                if (action.kind == UiActionKind.OpenApp) launched = launchTarget(target)
+                prepareOverlay(request, consent, accent)
+            }
+            if (!ready) return@withContext noReply()
+            val overlay = checkNotNull(request.overlay)
+            if (action.kind == UiActionKind.OpenApp && !launched) {
+                return@withContext result("action_failed", accepted = false, executed = true)
+            }
+            val granted = interaction.requireGrant({ canReply(request) }) {
+                prompt<ApprovalScope>(request, overlay::grant)
+            }
+            if (!granted) return@withContext noReply()
+            if (!sameWindow(request)) return@withContext paused(request.reason ?: "unexpected_window")
+            if (!panelVisible(request)) return@withContext paused("overlay_unavailable")
+            val actionNumber = action.number
+            val submitNumber = action.submitNumber
+            val addressed = actionNumber?.let { n -> lastEntries.firstOrNull { it.number == n } }
+            val before = observe(target, request.windowId, overlay)
+            if (before.status != "observed") return@withContext before.json()
+            val preview = ScreenActions.preview(before.entries, action, extraConsequentialKeywords)
+                ?: return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
+            if (addressed != null && actionNumber != null && ScreenActions.isStale(addressed, before.entries, actionNumber)) {
+                return@withContext result("stale_number", changed = true, reason = "screen_changed_reread")
+            }
+            val approved = interaction.approveAction {
+                prompt<Boolean>(request) { reply -> overlay.actionApproval(preview, reply) }
+            }
+            if (!approved) return@withContext noReply()
+            guardedAct {
+                withContext(NonCancellable) {
+                    when {
+                        !sameWindow(request) -> paused(request.reason ?: "unexpected_window")
+                        !panelVisible(request) -> paused("overlay_unavailable")
+                        else -> {
+                            val pre = observe(target, request.windowId, overlay)
+                            when {
+                                pre.status != "observed" -> pre.json()
+                                preview.entry != null && actionNumber != null &&
+                                    ScreenActions.isStale(preview.entry, pre.entries, actionNumber) ->
+                                    result("stale_number", changed = pre.tree != before.tree, reason = "screen_changed_reread", preview = preview)
+                                preview.submitEntry != null && submitNumber != null &&
+                                    ScreenActions.isStale(preview.submitEntry, pre.entries, submitNumber) ->
+                                    result("stale_number", changed = pre.tree != before.tree, reason = "screen_changed_reread", preview = preview)
+                                else -> {
+                                    request.executing = true
+                                    try {
+                                        val accepted = when (action.kind) {
+                                            UiActionKind.Back -> performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                                            UiActionKind.OpenApp -> launched
+                                            UiActionKind.Wait -> { delay(action.waitMillis ?: 1_000L); true }
+                                            UiActionKind.Type -> {
+                                                val typed = performOnTarget(target, request, actionNumber ?: -1, UiActionKind.Type, action.text)
+                                                val submitted = submitNumber?.let { submit ->
+                                                    performOnTarget(target, request, submit, UiActionKind.Click, null)
+                                                } ?: true
+                                                typed && submitted
+                                            }
+                                            else -> performOnTarget(target, request, actionNumber ?: -1, action.kind, null)
+                                        }
+                                        var latest = observe(target, request.windowId, overlay)
+                                        var stable = false
+                                        val deadline = SystemClock.uptimeMillis() + 3_000L
+                                        var previousTree = latest.tree
+                                        while (latest.status == "observed" && SystemClock.uptimeMillis() < deadline) {
+                                            delay(200)
+                                            val next = observe(target, request.windowId, overlay)
+                                            latest = next
+                                            if (next.tree != null && next.tree == previousTree) { stable = true; break }
+                                            previousTree = next.tree
+                                        }
+                                        when {
+                                            latest.status == "waiting_for_user" ->
+                                                result("waiting_for_user", accepted = accepted, executed = true,
+                                                    reason = latest.reason, preview = preview)
+                                            latest.status != "observed" ->
+                                                result("action_failed", accepted = accepted, changed = null,
+                                                    stable = stable, reason = latest.status, executed = true, preview = preview)
+                                            else -> result(if (accepted) "acted" else "action_failed",
+                                                accepted = accepted, changed = latest.tree != before.tree,
+                                                stable = stable, tree = latest.tree, executed = true, preview = preview)
+                                        }
+                                    } finally {
+                                        request.executing = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            overlayRead = null
+            try {
+                request.overlay?.close()
+            } finally {
+                if (connected === this@ScreenObservationService) setTransitionEvents(0, target.packageName)
+            }
+        }
+    }
+
+    private fun launchTarget(target: ComponentName): Boolean = try {
+        startActivity(Intent().setComponent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun performOnTarget(
+        target: ComponentName,
+        request: OverlayRead,
+        number: Int,
+        kind: UiActionKind,
+        text: String?,
+    ): Boolean = try {
+        withTargetWindow(request.windowId, request.overlay) { window ->
+            val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
+            if (root == null) false else AndroidNode(root, target.packageName, request.windowId).use { node ->
+                VisibleScreen.perform(node, target.packageName,
+                    packageManager.getApplicationInfo(target.packageName, 0).loadLabel(packageManager).toString(),
+                    number, kind, text)
+            }
+        } ?: false
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun foregroundPackage(): String? = try {
+        rootInActiveWindow?.packageName?.toString()
+    } catch (_: RuntimeException) {
+        null
+    }
+
     private suspend fun prepareOverlay(request: OverlayRead, consent: TargetAppReadConsent, accent: Int): Boolean {
         if (deviceLocked()) request.stop("system_authentication")
         if (withTimeoutOrNull(30_000) { request.arrived.await() } != true) {
@@ -337,7 +526,9 @@ class ScreenObservationService : AccessibilityService() {
                 if (request.sawPanel && !panelVisible(request)) request.stop("overlay_unavailable")
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (request.overlay != null && event.windowId == request.windowId) request.stop("unexpected_window")
+                if (!request.executing && request.overlay != null && event.windowId == request.windowId) {
+                    request.stop("unexpected_window")
+                }
             }
         }
     }
@@ -414,7 +605,10 @@ class ScreenObservationService : AccessibilityService() {
                 }
             } ?: Observation("unexpected_screen")
             if (result.status != "observed") return result
-            if (withTargetWindow(windowId, overlay) { true } == true) result else Observation("unexpected_screen")
+            if (withTargetWindow(windowId, overlay) { true } == true) {
+                lastEntries = result.entries
+                result
+            } else Observation("unexpected_screen")
         } catch (protected: ProtectedWindow) {
             Observation("waiting_for_user", protected.reason, targetPackage)
         } catch (_: RuntimeException) {
@@ -476,6 +670,7 @@ class ScreenObservationService : AccessibilityService() {
         var windowId = -1
         var bounds: Rect? = null
         var overlay: ConsentOverlay? = null
+        var executing = false
         var sawPanel = false
         var reason: String? = null
             private set
@@ -562,8 +757,29 @@ private class AndroidNode(
         else -> null
     }
     override val visible get() = node.isVisibleToUser
-    override val sensitive get() = node.isPassword || node.isEditable ||
+    // The bundled fixture's search field is the one editable node the actor may operate; its
+    // contents are model-supplied and user-approved. Every other editable/password node stays protected.
+    override val sensitive get() = node.isPassword ||
+        (node.isEditable && node.viewIdResourceName != "$targetPackage:id/fixture_search") ||
         (Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive)
+    override val clickable get() = node.isClickable
+    override val longClickable get() = node.isLongClickable
+    override val editable get() = node.isEditable
+    override val scrollable get() = node.isScrollable
+
+    override fun perform(kind: UiActionKind, text: String?): Boolean = try {
+        when (kind) {
+            UiActionKind.Click -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            UiActionKind.LongClick -> node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            UiActionKind.Type -> node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+                android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) })
+            UiActionKind.ScrollForward -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            UiActionKind.ScrollBackward -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+            else -> false
+        }
+    } catch (_: RuntimeException) {
+        false
+    }
     override val protectedWindow get() = node.extras.getBoolean(UiOperation.PROTECTED_WINDOW_EXTRA)
     override val unreadableScreen get() = node.extras.getBoolean(UiOperation.UNREADABLE_SCREEN_EXTRA)
     override val inTargetWindow get() = node.windowId == window && node.packageName?.toString() == targetPackage

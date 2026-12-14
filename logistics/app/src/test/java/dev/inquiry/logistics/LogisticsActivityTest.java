@@ -171,8 +171,30 @@ public class LogisticsActivityTest {
         }
     }
 
+    @Test
+    public void ordersCanBeSearchedAndOpenedFromTheList() {
+        try (ActivityController<LogisticsActivity> controller = launch()) {
+            LogisticsActivity activity = controller.get();
+            signIn(activity);
+            EditText search = activity.findViewById(R.id.fixture_search);
+            org.junit.Assert.assertNotNull(search);
+            assertEquals("Search orders", search.getHint().toString());
+            search.setText("B24");
+            tap(activity, "Search");
+            assertEquals(List.of("Orders", "", "Search", "Order B24", "Not delivered"), visibleText(activity));
+            TextView row = null;
+            for (Object candidate : new Object[]{activity.findViewById(R.id.fixture_order_b24), activity.findViewById(R.id.fixture_not_delivered_b24)}) {
+                if (candidate instanceof TextView text) row = text;
+            }
+            org.junit.Assert.assertNotNull(row);
+            assertTrue(row.performClick());
+            assertTrue(visibleText(activity).contains("Order B24"));
+            assertTrue(visibleText(activity).contains("Not delivered"));
+        }
+    }
+
     private static List<String> orderRows() {
-        return List.of("Orders", "Order A17", "Delivered", "Order B24", "Not delivered",
+        return List.of("Orders", "", "Search", "Order A17", "Delivered", "Order B24", "Not delivered",
                 "Order C31", "Delivered", "Order D42", "Not delivered");
     }
 

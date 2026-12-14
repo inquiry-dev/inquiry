@@ -3,6 +3,7 @@ package io.github.inquirydev.host
 import android.app.Activity
 import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
@@ -36,6 +37,7 @@ class LogisticsObservationActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var settings: Button
     private lateinit var read: Button
+    private lateinit var operate: Button
     private lateinit var textOnly: Button
     private lateinit var cancelRead: Button
     private lateinit var screenshot: TextView
@@ -53,7 +55,8 @@ class LogisticsObservationActivity : Activity() {
             val app = applicationContext
             app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
         }
-        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, trustTarget)
+        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, Color.rgb(20, 102, 125),
+            OPERATE_LOGISTICS_SCREEN, emptySet(), trustTarget)
         queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry)
         val gap = (20 * resources.displayMetrics.density).toInt()
         val panel = LinearLayout(this).apply {
@@ -73,6 +76,10 @@ class LogisticsObservationActivity : Activity() {
         read = Button(this).apply {
             text = "Read logistics screen"
             setOnClickListener { readScreen(false) }
+        }.also(panel::addView)
+        operate = Button(this).apply {
+            text = "Operate orders demo (T5)"
+            setOnClickListener { operateOrders() }
         }.also(panel::addView)
         textOnly = Button(this).apply {
             text = "Read with text-only model"
@@ -129,6 +136,7 @@ class LogisticsObservationActivity : Activity() {
         }
         settings.isEnabled = state == UiOperationCapability.Disabled
         read.isEnabled = state == UiOperationCapability.Available && task == null
+        operate.isEnabled = read.isEnabled
         textOnly.isEnabled = read.isEnabled
         cancelRead.isEnabled = task != null
         screenshot.text = when (val capture = queryScreenshot()) {
@@ -137,6 +145,33 @@ class LogisticsObservationActivity : Activity() {
             ScreenshotCapability.Initializing -> "Preparing on-device screenshot checks."
             ScreenshotCapability.Ready -> "Checked screenshots are available on request."
             is ScreenshotCapability.Unavailable -> capture.reason
+        }
+    }
+
+    private fun operateOrders() {
+        if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
+        val tools = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)
+        val request = TaskRequest(
+            "Find the synthetic orders that are not delivered. Open the orders list, " +
+                "search for the not delivered ones, and open the first one.",
+            "logistics",
+            integrations = tools,
+            allowedApps = setOf(LOGISTICS_FIXTURE),
+            targetApps = tools.associateWith { LOGISTICS_FIXTURE },
+        )
+        val handle = inquiry.submit(request)
+        task = handle
+        status.text = "Waiting for the operation to finish. Approve each action in the overlay over Logistics."
+        updateCapability()
+        scope.launch {
+            val result = handle.awaitResult()
+            status.text = when (result) {
+                is TaskResult.Completed -> result.text
+                TaskResult.Cancelled -> "The operation was cancelled after the current single action."
+                else -> "The operation ended."
+            }
+            task = null
+            updateCapability()
         }
     }
 
@@ -167,14 +202,76 @@ class LogisticsObservationActivity : Activity() {
     }
 }
 
+/** Scripted T5 sequence driven only by numbered tree lines from approved observations. */
+private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutput) -> Unit) {
+    fun call(actionArgs: String, id: String) = ModelOutput.Call(
+        ToolCall(id, OPERATE_LOGISTICS_SCREEN, actionArgs),
+    )
+    fun readCall() = ModelOutput.Call(
+        ToolCall("read", READ_LOGISTICS_SCREEN, """{"explanation":"I need the latest numbered Logistics screen to continue the approved operation."}"""),
+    )
+    fun treeOf(exchange: io.github.inquirydev.ToolExchange?): String? =
+        (exchange?.result?.value as? JsonObject)?.get("tree")?.jsonPrimitive?.contentOrNull
+    fun statusOf(exchange: io.github.inquirydev.ToolExchange?): String? =
+        (exchange?.result?.value as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
+    fun numberFor(tree: String, needle: String): Int? = tree.lineSequence().firstNotNullOfOrNull { line ->
+        Regex("""^\s*(\d+)\s+""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+            ?.takeIf { line.contains(needle) }
+    }
+
+    val last = request.history.lastOrNull()
+    val tree = treeOf(last)
+    val text = when {
+        last == null -> call("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""", "open")
+        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
+            last.call.arguments.contains("open_app") -> readCall()
+        last.call.name == READ_LOGISTICS_SCREEN && tree != null && tree.contains("Search orders") &&
+            request.history.none { it.call.name == OPERATE_LOGISTICS_SCREEN && it.call.arguments.contains("\"type\"") } -> {
+            val searchField = numberFor(tree, "Search orders")
+            val searchButton = numberFor(tree, "Button: Search")
+            if (searchField != null && searchButton != null) {
+                call("""{"action":"type","number":$searchField,"submit_number":$searchButton,"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search."}""", "search")
+            } else ModelOutput.Text("The latest screen did not show a usable search field.")
+        }
+        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
+            last.call.arguments.contains("\"type\"") -> readCall()
+        last.call.name == READ_LOGISTICS_SCREEN && tree != null && numberFor(tree, "Text: Order ") != null &&
+            !tree.contains("Search orders") -> {
+            val row = numberFor(tree, "Text: Order ")!!
+            call("""{"action":"click","number":$row,"explanation":"I will open the first not delivered order from the latest list."}""", "open-order")
+        }
+        last.call.name == READ_LOGISTICS_SCREEN && tree != null && tree.contains("Search") &&
+            numberFor(tree, "Text: Order ") != null && tree.contains("Not delivered") -> {
+            val row = numberFor(tree, "Text: Order ")!!
+            call("""{"action":"click","number":$row,"explanation":"I will open the first not delivered order from the latest list."}""", "open-order")
+        }
+        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
+            last.call.arguments.contains("\"click\"") -> readCall()
+        last.call.name == READ_LOGISTICS_SCREEN && tree != null -> ModelOutput.Text(
+            "Opened order detail from the latest approved screen:\n$tree\n" +
+                "Inquiry stays in Logistics after the task. Return to the Host yourself to review the result; " +
+                "no automatic navigation back is performed.",
+        )
+        else -> ModelOutput.Text("The operation could not continue from the latest approved evidence (status=${statusOf(last)}).")
+    }
+    emit(text)
+}
+
 private const val LOGISTICS_FIXTURE = "dev.inquiry.logistics"
 private const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
+internal const val OPERATE_LOGISTICS_SCREEN = "operate_logistics_screen"
 internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
 
 internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
     override val supportsImages = supportsImages
 
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        if (request.tools.any { it.name == OPERATE_LOGISTICS_SCREEN } &&
+            request.instruction.contains("not delivered", ignoreCase = true)
+        ) {
+            operateDemo(request, emit)
+            return TokenUsage(0, 0)
+        }
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
             emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
                 """{"explanation":"I need the visible delivery details to answer your request."}""")))
