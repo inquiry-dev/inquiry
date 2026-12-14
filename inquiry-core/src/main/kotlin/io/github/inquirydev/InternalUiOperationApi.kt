@@ -30,6 +30,9 @@ class TargetAppReadInteraction internal constructor(
     private val name: String,
     private val targetIsCurrent: () -> Boolean,
 ) {
+    /** Current Task identity, so screen snapshots are addressable only within their owning Task. */
+    @get:JvmSynthetic
+    val taskId: String get() = call.task.id
     @JvmSynthetic
     suspend fun awaitTarget(wait: suspend () -> Boolean): Boolean =
         call.waitForUser(HostUiKind.UiOperationConsent) { wait() }

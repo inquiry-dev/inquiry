@@ -19,6 +19,7 @@ internal data class ScreenEntry(
     val editable: Boolean,
     val scrollable: Boolean,
     val subtreeTexts: List<String>,
+    val sensitive: Boolean = false,
 )
 
 /** SDK-computed preview shown to the User before any action runs. */
@@ -33,6 +34,7 @@ internal data class ActionPreview(
     val requiresOnce: Boolean,
     val entry: ScreenEntry?,
     val submitEntry: ScreenEntry?,
+    val inputText: String? = null,
 )
 
 internal object ScreenActions {
@@ -54,7 +56,7 @@ internal object ScreenActions {
         when (request.kind) {
             UiActionKind.Click -> effects += "Activate $targetText"
             UiActionKind.LongClick -> effects += "Long-press $targetText"
-            UiActionKind.Type -> effects += "Enter text into $targetText"
+            UiActionKind.Type -> effects += "Enter text \"${request.text.orEmpty()}\" into $targetText (${target?.id ?: "no id"})"
             UiActionKind.ScrollForward -> effects += "Scroll forward from $targetText"
             UiActionKind.ScrollBackward -> effects += "Scroll back from $targetText"
             UiActionKind.Back -> effects += "Go back from $targetText"
@@ -73,14 +75,44 @@ internal object ScreenActions {
             requiresOnce = input || consequential,
             entry = target,
             submitEntry = submit,
+            inputText = request.text.takeIf { input },
         )
     }
 
+    /**
+     * A numbered address is fresh only when every recorded trait still matches, including
+     * descendant/submit-control text and enabled/editable/clickable/sensitive state, so a
+     * coincidental renumbering after a screen change is never silently accepted.
+     */
     fun isStale(expected: ScreenEntry?, current: List<ScreenEntry>, number: Int): Boolean {
         if (expected == null) return current.none { it.number == number }
         val now = current.firstOrNull { it.number == number } ?: return true
-        return now.type != expected.type || now.label != expected.label || now.id != expected.id
+        return now != expected
     }
+
+    /** Numbers absent from the model-visible snapshot for the current Task. Missing is never fresh. */
+    fun missingNumbers(recorded: List<ScreenEntry>?, numbers: List<Int>): List<Int> =
+        numbers.filter { number -> recorded?.none { it.number == number } ?: true }
+
+    /**
+     * Identity of a typing target after text was entered. Label/subtree text legitimately change
+     * to the entered text, so identity compares type, id and capability/state traits only.
+     */
+    fun identityMatchesTypeTarget(expected: ScreenEntry, now: ScreenEntry): Boolean =
+        now.type == expected.type && now.id == expected.id && now.editable == expected.editable &&
+            now.enabled == expected.enabled && now.clickable == expected.clickable &&
+            now.longClickable == expected.longClickable && now.scrollable == expected.scrollable &&
+            now.sensitive == expected.sensitive && !now.sensitive && now.editable
+
+    /** A combined type+submit may submit only after a successful, uncancelled type on the fresh target. */
+    fun canSubmitAfterType(
+        typed: Boolean,
+        cancelled: Boolean,
+        targetFresh: Boolean,
+        enteredText: String?,
+        expectedText: String?,
+        submitFresh: Boolean,
+    ): Boolean = typed && !cancelled && targetFresh && enteredText == expectedText && submitFresh
 
     private fun ScreenEntry.fields() = subtreeTexts + listOf(id)
 
@@ -119,4 +151,23 @@ internal object ScreenActions {
         "送信", "支払", "削除", "注文する", "注文を確定", "購入",
         "전송", "결제", "삭제", "주문하다", "주문을 확정", "구매",
     )
+}
+
+/**
+ * Latest model-visible snapshot per current Task. Internal freshness observations are not
+ * recorded here; only trees actually returned to the model become addressable, and a screen
+ * change or sensitive/unexpected readback invalidates the owning Task's snapshot.
+ */
+internal class ModelSnapshotStore {
+    private val snapshots = mutableMapOf<String, List<ScreenEntry>>()
+
+    @Synchronized fun record(taskId: String, entries: List<ScreenEntry>) {
+        snapshots[taskId] = entries.toList()
+    }
+
+    @Synchronized fun recorded(taskId: String): List<ScreenEntry>? = snapshots[taskId]
+
+    @Synchronized fun invalidate(taskId: String) {
+        snapshots.remove(taskId)
+    }
 }

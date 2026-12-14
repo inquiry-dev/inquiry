@@ -100,7 +100,13 @@ internal class ConsentOverlay(
         body.label("Agent explanation", 13, bold = true)
         body.label(consent.explanation?.let(::plain) ?: "No explanation supplied.")
         body.label("External data", 13, bold = true)
+        body.label("Receiving app: ${plain(consent.target)} (${consent.packageName})")
         body.label(plain(preview.targetLabel))
+        if (preview.inputText != null) {
+            body.label("Actual field: ${plain(preview.targetLabel)} (${preview.targetId ?: "no id"})")
+            // The exact full input, verbatim: this approval covers only this text in this field.
+            body.label("Text to enter: ${preview.inputText}")
+        }
         body.label("Effects", 13, bold = true)
         preview.effects.forEach { effect -> body.label(plain(effect)) }
         if (preview.requiresOnce) {

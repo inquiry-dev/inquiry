@@ -66,30 +66,39 @@ internal class LogisticsTargetActor(
                 extraConsequentialKeywords,
             ) { act -> underGrant(act, status("unavailable")) ?: status("rejected") }
 
-            // An action that already ran is never repeated after a sensitive readback.
-            if ((observation["executed"] as? JsonPrimitive)?.content == "true") {
-                return buildJsonObject {
-                    observation.forEach { (key, value) -> put(key, value) }
-                    if ((observation["status"] as? JsonPrimitive)?.content == "waiting_for_user") {
-                        put("status", "acted")
-                        put("tree", JsonPrimitive(null as String?))
-                    }
+            suspend fun awaitHandoff(code: String?): Boolean {
+                call.userAnswer = null
+                val pause = UiOperationPause.entries.firstOrNull { it.code == code }
+                val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
+                val returnTo = confirm.screen.activity.componentName
+                val notify = {
+                    notifyTargetForeground(context, task.id, "Inquiry screen operation is paused. Return to review it.", returnTo)
                 }
+                val resume = call.screenHandoffPrompt(kind, notify) { activity, reply ->
+                    if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
+                    else resumePausedRead(activity, host, target, pause, reply)
+                }
+                return resume.value != null
             }
-            if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
-            call.userAnswer = null
+
+            val executed = (observation["executed"] as? JsonPrimitive)?.content == "true"
+            val launched = (observation["launched"] as? JsonPrimitive)?.content == "true" ||
+                (request.kind == UiActionKind.OpenApp && executed)
+            val effectHappened = executed || launched
+            val waiting = (observation["status"] as? JsonPrimitive)?.content == "waiting_for_user"
             val code = (observation["reason"] as? JsonPrimitive)?.content
-            val pause = UiOperationPause.entries.firstOrNull { it.code == code }
-            val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
-            val returnTo = confirm.screen.activity.componentName
-            val notify = {
-                notifyTargetForeground(context, task.id, "Inquiry screen operation is paused. Return to review it.", returnTo)
+            if (effectHappened) {
+                if (!waiting) return observation
+                // A sensitive readback after an action pauses all observation and model
+                // continuation until the explicit safe handoff above completes and the target
+                // is freshly verified. The action is then never replayed: the existed effect is
+                // reported honestly with no inferred tree or foreground.
+                if (!awaitHandoff(code)) return status("cancelled")
+                if (!targetIsCurrent()) return status("unavailable")
+                return afterHandoffEffectResult(observation, executed)
             }
-            val resume = call.screenHandoffPrompt(kind, notify) { activity, reply ->
-                if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
-                else resumePausedRead(activity, host, target, pause, reply)
-            }
-            if (resume.value == null) return status("cancelled")
+            if (!waiting) return observation
+            if (!awaitHandoff(code)) return status("cancelled")
         }
     }
 
@@ -145,3 +154,13 @@ internal class LogisticsTargetActor(
         const val SCHEMA = """{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["click","long_click","type","scroll_forward","scroll_back","back","open_app","wait"]},"number":{"type":"integer","description":"Latest observed tree number for click, long_click, type and scroll."},"submit_number":{"type":"integer","description":"For type only: latest tree number of the submit control to activate after entering text, as one combined approved action."},"text":{"type":"string","description":"For type only: text to enter into the numbered field."},"wait_millis":{"type":"integer","minimum":0,"maximum":10000,"description":"For wait only."},"consequential":{"type":"boolean","description":"Set when this action may have a consequence outside the screen."},"explanation":{"type":"string","description":"Optional explanation shown to the user as model text."}}}"""
     }
 }
+
+/** Result reported only after the safe handoff completed; no replay, tree, or guessed foreground. */
+internal fun afterHandoffEffectResult(observation: JsonObject, executed: Boolean): JsonObject =
+    buildJsonObject {
+        observation.forEach { (key, value) -> put(key, value) }
+        if (executed) put("status", "acted")
+        put("tree", JsonPrimitive(null as String?))
+        put("foreground", JsonPrimitive("unknown"))
+        put("handoff", JsonPrimitive("completed"))
+    }

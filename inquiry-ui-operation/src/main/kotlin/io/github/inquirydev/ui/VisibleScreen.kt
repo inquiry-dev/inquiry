@@ -174,6 +174,43 @@ internal object VisibleScreen {
         return result
     }
 
+    /**
+     * Raw text currently entered in the numbered node, using the same numbering as [observe].
+     * Returns null unless that exact node is still an editable, non-sensitive target, so a
+     * changed or sensitive field can never be mistaken for the approved input target.
+     */
+    fun numberedText(root: VisibleNode, number: Int): String? {
+        var visited = 0
+        var counter = 0
+        var found = false
+        var result: String? = null
+
+        fun visit(node: VisibleNode, depth: Int): Boolean {
+            if (found) return true
+            if (!node.inTargetWindow || node.protectedWindow || !node.visible) return false
+            if (++visited > 128 || depth > 24) return false
+            if (node.sensitive) return false
+            if (sensitiveRole(node.id?.substringAfterLast('/'), node.text, node.description, node.hint, node.state) != null) {
+                return false
+            }
+            val label = sequenceOf(node.text, node.description).mapNotNull(::displayText).firstOrNull()
+                ?: if (node.editable) displayText(node.hint) else null
+            if (label != null && ++counter == number) {
+                found = true
+                result = if (node.editable) node.text else null
+                return true
+            }
+            for (index in 0 until node.childCount) {
+                val child = node.child(index) ?: continue
+                val childFound = child.use { visit(it, depth + 1) }
+                if (childFound) break
+            }
+            return found
+        }
+        visit(root, 0)
+        return result
+    }
+
     private fun displayText(value: String?): String? =
         value?.replace(displaySeparators, " ")?.trim()?.take(80)?.takeIf(String::isNotEmpty)
 

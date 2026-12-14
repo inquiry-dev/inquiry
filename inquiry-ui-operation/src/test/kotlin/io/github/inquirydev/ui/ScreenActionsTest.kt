@@ -68,6 +68,39 @@ class ScreenActionsTest {
         assertTrue(combined.effects[1].contains("Search"))
     }
 
+    @Test fun typePreviewShowsExactFullInputActualFieldAndBothEffects() {
+        val entries = listOf(
+            entry(1, "Search orders", id = "fixture_search", editable = true, type = "EditText"),
+            entry(2, "Search", id = "fixture_search_button", clickable = true, type = "Button"),
+        )
+        val exact = "B24-ü order 42"
+        val combined = ScreenActions.preview(entries,
+            LogisticsActionRequest(UiActionKind.Type, 1, 2, exact, null, false))
+        assertNotNull(combined)
+        assertTrue(combined!!.requiresOnce)
+        assertEquals("exact full input must be shown in its own effect: ${combined.effects}", 2, combined.effects.size)
+        assertTrue("input effect must contain the exact text: ${combined.effects[0]}",
+            combined.effects[0].contains(exact))
+        assertTrue("input effect must name the actual field: ${combined.effects[0]}",
+            combined.effects[0].contains("fixture_search"))
+        assertTrue("input effect must name the field label: ${combined.effects[0]}",
+            combined.effects[0].contains("Search orders"))
+        assertTrue("submit effect must remain listed: ${combined.effects[1]}",
+            combined.effects[1].contains("Search"))
+    }
+
+    @Test fun staleNumberIsDetectedForDescendantStateAndSensitiveChanges() {
+        val base = entry(2, "Search", id = "fixture_search_button", clickable = true, type = "Button")
+        val descendantChanged = base.copy(subtreeTexts = listOf("Search", "Delete order"))
+        val disabledChanged = base.copy(enabled = false)
+        val editableChanged = base.copy(editable = true)
+        val clickableChanged = base.copy(clickable = false)
+        for (changed in listOf(descendantChanged, disabledChanged, editableChanged, clickableChanged)) {
+            assertTrue("expected stale for $changed", ScreenActions.isStale(base, listOf(changed), 2))
+        }
+        assertFalse(ScreenActions.isStale(base, listOf(base), 2))
+    }
+
     @Test fun declaredOrKeywordConsequentialClickIsFixedOnce() {
         val entries = listOf(
             entry(1, "Order B24", clickable = true),

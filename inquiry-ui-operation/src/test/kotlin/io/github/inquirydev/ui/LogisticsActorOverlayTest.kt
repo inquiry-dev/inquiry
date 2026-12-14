@@ -71,11 +71,13 @@ class LogisticsActorOverlayTest {
                 val inquiry = Inquiry(host, mapOf("fixture" to {
                     ToolModelClient { request, emit ->
                         val previous = request.history.lastOrNull()
-                        if (previous == null) {
-                            emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                """{"action":"click","number":2,"explanation":"I will activate the search button."}""")))
-                        } else {
-                            emit(ModelOutput.Text(previous.result.value.toString()))
+                        when {
+                            previous == null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture",
+                                """{"explanation":"I need the latest numbered screen before acting."}""")))
+                            previous.call.name == "read_fixture" ->
+                                emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
+                                    """{"action":"click","number":2,"explanation":"I will activate the search button."}""")))
+                            else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
                     }
@@ -84,10 +86,10 @@ class LogisticsActorOverlayTest {
                     emptySet()) { true }
                 inquiry.tools.hostUi.attach(host)
                 val task = inquiry.submit(TaskRequest("Operate the synthetic orders", "fixture",
-                    integrations = setOf("operate_fixture"), allowedApps = setOf(target.packageName),
-                    targetApps = mapOf("operate_fixture" to target.packageName)))
+                    integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("operate_fixture" to target.packageName, "read_fixture" to target.packageName)))
                 await { task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null }
-                click("Operate Logistics screen", "Prepare action")
+                click("Read visible screen", "Prepare read")
                 inquiry.tools.hostUi.detach(host)
                 await { service.serviceInfo.eventTypes != 0 }
                 showWindow(service, target)
@@ -106,6 +108,15 @@ class LogisticsActorOverlayTest {
                 }
                 assertEquals(HostUiKind.UiOperationConsent, task.state.value.pendingHostUi?.kind)
                 touch(overlayButton("Grant for this task"))
+                // The read question establishes the model-visible snapshot for this Task.
+                touch(overlayButton("Order list"))
+                touch(overlayButton("Approve one read"))
+                inquiry.tools.hostUi.attach(host)
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
                 val approve = overlayButton("Approve action")
                 val panelTexts = overlayWindows().flatMap(::labels).map { it.text }
                 assertTrue(panelTexts.any { it.toString().contains("Search") })
