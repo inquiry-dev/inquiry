@@ -127,7 +127,33 @@ internal class LogisticsTargetActor(
                 while (true) {
                     if (!awaitHandoff(currentCode)) return status("cancelled")
                     when (val continuation = verifyContinuation()) {
-                        HandoffContinuation.Safe -> return afterHandoffEffectResult(observation, executed)
+                        HandoffContinuation.Safe -> {
+                            if (!executed && launched) {
+                                // Launched-only effect: nothing executed, so a completed
+                                // handoff must not report waiting_for_user (a terminal
+                                // pause to consumers). Take one fresh safe read now --
+                                // only after this explicit successful handoff, under the
+                                // same Grant/scope/target checks -- and report its tree.
+                                // A still-sensitive read re-enters handoff; the launch is
+                                // never repeated.
+                                val fresh = actor.readSafeAfterHandoff(consent, interaction) { read ->
+                                    underGrant(read, status("unavailable")) ?: status("rejected")
+                                }
+                                val freshStatus = (fresh["status"] as? JsonPrimitive)?.content
+                                when {
+                                    !scopeIsCurrent() || !targetIsCurrent() ||
+                                        (fresh["status"] as? JsonPrimitive)?.content == "rejected" ->
+                                        return status("unavailable")
+                                    freshStatus == "observed" ->
+                                        return afterHandoffLaunchedResult(observation, fresh)
+                                    freshStatus == "waiting_for_user" ->
+                                        currentCode = (fresh["reason"] as? JsonPrimitive)?.content ?: currentCode
+                                    else -> return afterHandoffEffectResult(observation, executed)
+                                }
+                            } else {
+                                return afterHandoffEffectResult(observation, executed)
+                            }
+                        }
                         HandoffContinuation.NotCurrent -> return status("unavailable")
                         is HandoffContinuation.StillSensitive -> currentCode = continuation.reason ?: currentCode
                     }
@@ -222,7 +248,14 @@ internal fun handoffContinuation(
     else -> HandoffContinuation.StillSensitive(safeScreenReason)
 }
 
-/** Result reported only after the safe handoff completed; no replay, tree, or guessed foreground. */
+/**
+ * Result reported only after the safe handoff completed; no replay, tree, or guessed foreground.
+ * A launched-only effect (launched=true, executed=false) reports "observed", never the
+ * still-waiting "waiting_for_user" it arrived with: the User already continued, so claiming
+ * a refusal to continue would stop consumers at a screen that is verified safe. Its tree
+ * stays null and foreground unknown here -- the caller supplies the fresh safe read (see
+ * [afterHandoffLaunchedResult]); consumers treat observed with no tree as "read again".
+ */
 internal fun afterHandoffEffectResult(observation: JsonObject, executed: Boolean): JsonObject =
     buildJsonObject {
         observation.forEach { (key, value) -> put(key, value) }
@@ -230,9 +263,26 @@ internal fun afterHandoffEffectResult(observation: JsonObject, executed: Boolean
         // never be reported to the model as "acted". Missing accepted keeps the legacy acted
         // reading for executed results predating the field.
         val accepted = (observation["accepted"] as? JsonPrimitive)?.content
+        val launched = (observation["launched"] as? JsonPrimitive)?.content == "true"
         if (executed && accepted != "false") put("status", "acted")
         else if (executed) put("status", "action_failed")
+        else if (launched && accepted != "false") put("status", "observed")
+        else if (launched) put("status", "action_failed")
         put("tree", JsonPrimitive(null as String?))
         put("foreground", JsonPrimitive("unknown"))
+        put("handoff", JsonPrimitive("completed"))
+    }
+
+/**
+ * Launched-only handoff result merged with the one fresh safe read taken after the
+ * explicit Continue: the read's status/tree/foreground are reported honestly, with the
+ * launch preserved (executed stays false -- nothing was acted) and no duplicate launch.
+ */
+internal fun afterHandoffLaunchedResult(observation: JsonObject, fresh: JsonObject): JsonObject =
+    buildJsonObject {
+        fresh.forEach { (key, value) -> put(key, value) }
+        observation["action"]?.let { put("action", it) }
+        put("executed", JsonPrimitive(false))
+        put("launched", JsonPrimitive(true))
         put("handoff", JsonPrimitive("completed"))
     }

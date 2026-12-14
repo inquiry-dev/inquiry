@@ -168,6 +168,49 @@ class LogisticsDemoModelTest {
     }
 
     @Test
+    fun launchedHandoffCompletedTriggersFreshReadNotTerminalWaiting() {
+        // Actual SDK payload shape for a launched-only open_app whose handoff the
+        // User completed: handoff=completed must continue with a fresh safe read,
+        // never a second open_app launch and never a terminal waiting stop.
+        fun launchedResult(status: String, handoff: String?) = buildJsonObject {
+            put("status", status)
+            put("executed", false)
+            put("launched", true)
+            handoff?.let { put("handoff", it) }
+            put("foreground", "unknown")
+            put("action", "OPEN_APP")
+            put("tree", JsonPrimitive(null as String?))
+        }
+        val completed = nextOutput(listOf(
+            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
+                """{"action":"open_app","explanation":"open"}""",
+                launchedResult("waiting_for_user", "completed")),
+        ))
+        assertTrue("completed launched handoff must trigger a fresh read, was $completed",
+            completed is ModelOutput.Call)
+        val call = (completed as ModelOutput.Call).call
+        assertEquals(READ_LOGISTICS_SCREEN, call.name)
+        assertFalse(call.id == "t5-open-1")
+
+        val observed = nextOutput(listOf(
+            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
+                """{"action":"open_app","explanation":"open"}""",
+                launchedResult("observed", "completed")),
+        ))
+        assertTrue("observed launched handoff must trigger a fresh read, was $observed",
+            observed is ModelOutput.Call)
+        assertEquals(READ_LOGISTICS_SCREEN, (observed as ModelOutput.Call).call.name)
+
+        // A genuinely still-waiting payload (no completed handoff) stays terminal.
+        val waiting = nextOutput(listOf(
+            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
+                """{"action":"open_app","explanation":"open"}""",
+                launchedResult("waiting_for_user", null)),
+        ))
+        assertTrue("still-waiting must not automate, was $waiting", waiting is ModelOutput.Text)
+    }
+
+    @Test
     fun staleNumberTriggersFreshReadWithUniqueCallId() {
         val history = listOf(
             exchange("read", READ_LOGISTICS_SCREEN, """{"explanation":"read"}""",

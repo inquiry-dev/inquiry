@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -583,33 +584,75 @@ class ScreenObservationService : AccessibilityService() {
             return@withContext outcome("waiting_for_user", "overlay_unavailable", false)
         }
         guardedVerify {
-            val windowId = try {
-                @Suppress("DEPRECATION")
-                val windows = windowsOnAllDisplays[Display.DEFAULT_DISPLAY].orEmpty()
-                try {
-                    windows.firstOrNull { window ->
-                        if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
-                            false
-                        } else {
-                            // Windows expose no package name; the root node's package identifies the app.
-                            val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
-                            val pkg = root?.packageName?.toString()
-                            root?.recycle()
-                            pkg == target.packageName
-                        }
-                    }?.id ?: -1
-                } finally {
-                    windows.forEach { it.recycle() }
-                }
-            } catch (_: RuntimeException) {
-                -1
-            }
+            val windowId = currentTargetWindowId(target)
             val observation = if (windowId < 0) Observation("unexpected_screen") else observe(target, windowId)
             modelSnapshots.invalidate(interaction.taskId)
             if (observation.status == "observed") {
                 outcome("observed", null, true)
             } else {
                 outcome(observation.status, observation.reason, false)
+            }
+        }
+    }
+
+    /** Id of the current application window belonging to [target], or -1 when none is current. */
+    private fun currentTargetWindowId(target: ComponentName): Int = try {
+        @Suppress("DEPRECATION")
+        val windows = windowsOnAllDisplays[Display.DEFAULT_DISPLAY].orEmpty()
+        try {
+            windows.firstOrNull { window ->
+                if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    false
+                } else {
+                    // Windows expose no package name; the root node's package identifies the app.
+                    val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
+                    val pkg = root?.packageName?.toString()
+                    root?.recycle()
+                    pkg == target.packageName
+                }
+            }?.id ?: -1
+        } finally {
+            windows.forEach { it.recycle() }
+        }
+    } catch (_: RuntimeException) {
+        -1
+    }
+
+    /**
+     * One fresh safe read of the current target window after an explicit handoff
+     * Continue, for a launched-only effect. Uses the same guarded one-shot
+     * observation as [verifySafeAfterHandoff] but returns the tree on success and
+     * records it as the Task's addressable snapshot; a sensitive or unreadable
+     * screen yields no tree and no snapshot. Never polls and never launches.
+     */
+    @JvmSynthetic
+    internal suspend fun readSafeAfterHandoff(
+        target: ComponentName,
+        interaction: TargetAppReadInteraction,
+        guardedRead: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = withContext(Dispatchers.Main.immediate) {
+        fun outcome(status: String, reason: String?): JsonObject = buildJsonObject {
+            put("status", status)
+            reason?.let { put("reason", it) }
+            put("executed", false)
+            put("launched", false)
+            put("foreground", foregroundPackage() ?: "unknown")
+            put("tree", JsonPrimitive(null as String?))
+        }
+        if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
+            modelSnapshots.invalidate(interaction.taskId)
+            return@withContext outcome("waiting_for_user", "overlay_unavailable")
+        }
+        guardedRead {
+            val windowId = currentTargetWindowId(target)
+            val observation = if (windowId < 0) Observation("unexpected_screen") else observe(target, windowId)
+            if (observation.status == "observed") {
+                // Only a tree actually returned to the model becomes addressable.
+                modelSnapshots.record(interaction.taskId, observation.entries)
+                observation.json()
+            } else {
+                modelSnapshots.invalidate(interaction.taskId)
+                outcome(observation.status, observation.reason)
             }
         }
     }

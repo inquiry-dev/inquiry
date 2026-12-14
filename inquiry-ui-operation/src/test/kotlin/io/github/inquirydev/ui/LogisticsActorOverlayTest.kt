@@ -14,6 +14,9 @@ import android.content.pm.PackageInfo
 import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.content.pm.Signature
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Looper
@@ -37,8 +40,10 @@ import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -137,6 +142,141 @@ class LogisticsActorOverlayTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedTypeAndSubmitShowsFullTextAndBothEffectsOnce() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        when {
+                            previous == null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture",
+                                """{"explanation":"I need the latest numbered screen before acting."}""")))
+                            previous.call.name == "read_fixture" ->
+                                emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
+                                    """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"I will search the orders for the not delivered ones."}""")))
+                            else -> emit(ModelOutput.Text(previous.result.value.toString()))
+                        }
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture",
+                    emptySet()) { true }
+                inquiry.tools.hostUi.attach(host)
+                val task = inquiry.submit(TaskRequest("Operate the synthetic orders", "fixture",
+                    integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("operate_fixture" to target.packageName, "read_fixture" to target.packageName)))
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null }
+                click("Read visible screen", "Prepare read")
+                inquiry.tools.hostUi.detach(host)
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, searchField = true)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                fun overlayButton(text: String): TextView {
+                    await {
+                        overlayWindows().flatMap(::labels).any { it.text == text } || task.state.value.result != null
+                    }
+                    val view = overlayWindows().flatMap(::labels).singleOrNull { it.text == text }
+                        ?: error("Expected overlay button $text, got ${task.state.value}: " +
+                            overlayWindows().flatMap(::labels).map { it.text })
+                    exposeOverlayWindows(service)
+                    await { view.width > 0 }
+                    return view
+                }
+                touch(overlayButton("Grant for this task"))
+                touch(overlayButton("Order list"))
+                touch(overlayButton("Approve one read"))
+                inquiry.tools.hostUi.attach(host)
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, searchField = true)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                // Text input is a once-only approval, never remembered.
+                val approve = overlayButton("Approve once")
+                val panelTexts = overlayWindows().flatMap(::labels).map { it.text.toString() }
+                assertTrue("preview must show the full synthetic search text, was $panelTexts",
+                    panelTexts.any { it.contains("Not delivered") })
+                assertTrue("preview must state the type effect, was $panelTexts",
+                    panelTexts.any { it.contains("Enter text") })
+                assertTrue("preview must state the submit effect, was $panelTexts",
+                    panelTexts.any { it.contains("to submit") })
+                captureTarget("08-action-approval")
+                touch(approve)
+                await { task.state.value.result != null }
+                val completed = (task.state.value.result as TaskResult.Completed).text
+                // The shadow node does not retain ACTION_SET_TEXT, so the post-type
+                // re-read verification honestly reports action_failed (never a guessed
+                // success); both approved effects are still reported exactly once.
+                assertTrue("expected executed type attempt, was $completed", completed.contains("\"executed\":true"))
+                assertTrue("expected both effects, was $completed",
+                    completed.contains("Enter text") && completed.contains("to submit"))
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    private fun captureTarget(name: String) {
+        val directory = System.getenv("INQUIRY_LOGISTICS_OVERLAY_FRAMES")?.let(::File) ?: return
+        directory.mkdirs()
+        val frame = Bitmap.createBitmap(400, 800, Bitmap.Config.ARGB_8888)
+        try {
+            frame.eraseColor(Color.rgb(217, 232, 235))
+            val canvas = Canvas(frame)
+            overlayWindows().forEach { view ->
+                val window = view.layoutParams as WindowManager.LayoutParams
+                // The approval panel is a ScrollView: draw its full content (not just
+                // the scrolled viewport) so every preview line is visible in the frame.
+                val scroll = findScrollView(view)
+                if (scroll != null && scroll.childCount > 0) {
+                    val content = scroll.getChildAt(0)
+                    content.measure(
+                        View.MeasureSpec.makeMeasureSpec(368, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.AT_MOST),
+                    )
+                    content.layout(0, 0, content.measuredWidth, content.measuredHeight)
+                    val scale = minOf(1f, 800f / content.measuredHeight, 400f / content.measuredWidth)
+                    canvas.save()
+                    canvas.translate((400 - content.measuredWidth * scale) / 2f, (800 - content.measuredHeight * scale) / 2f)
+                    canvas.scale(scale, scale)
+                    content.draw(canvas)
+                    canvas.restore()
+                } else {
+                    drawView(canvas, view, window.x, window.y, window.width, window.height)
+                }
+            }
+            File(directory, "$name.png").outputStream().use {
+                check(frame.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    private fun findScrollView(view: View): android.widget.ScrollView? = when (view) {
+        is android.widget.ScrollView -> view
+        is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findScrollView(view.getChildAt(it)) }
+        else -> null
+    }
+
+    private fun drawView(canvas: Canvas, view: View, x: Int, y: Int, width: Int, height: Int) {
+        val exact = View.MeasureSpec.EXACTLY
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, exact), View.MeasureSpec.makeMeasureSpec(height, exact))
+        view.layout(0, 0, width, height)
+        canvas.save()
+        canvas.translate(x.toFloat(), y.toFloat())
+        view.draw(canvas)
+        canvas.restore()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun openAppLaunchesOnceStaysInHandoffWhileSensitiveAndRecoversWithoutReplay() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
@@ -208,6 +348,12 @@ class LogisticsActorOverlayTest {
                 assertTrue("expected launched preserved, was $completed", completed.contains("launched"))
                 assertTrue(completed.contains("true"))
                 assertTrue(completed.contains("handoff"))
+                // A completed handoff must not still report waiting_for_user, and the
+                // fresh safe read supplies the observed tree without any relaunch.
+                assertTrue("expected observed fresh read, was $completed", completed.contains("observed"))
+                assertFalse("completed handoff must not claim waiting_for_user, was $completed",
+                    completed.contains("waiting_for_user"))
+                assertTrue("expected a fresh tree after handoff, was $completed", completed.contains("tree"))
                 assertTrue("sensitive content must never reach the model, was $completed", !completed.contains("secret"))
                 assertEquals(1, launches())
             } finally {
@@ -377,7 +523,7 @@ class LogisticsActorOverlayTest {
         return target
     }
 
-    private fun showWindow(service: AccessibilityService, target: ComponentName, sensitive: Boolean = false, heading: String = "Orders") {
+    private fun showWindow(service: AccessibilityService, target: ComponentName, sensitive: Boolean = false, heading: String = "Orders", searchField: Boolean = false) {
         val window = AccessibilityWindowInfo.obtain()
         shadowOf(window).apply {
             setId(3)
@@ -399,6 +545,14 @@ class LogisticsActorOverlayTest {
             shadowOf(root).addChild(node("fixture_secret", "android.widget.EditText").apply {
                 text = "secret"
                 isPassword = true
+            })
+        }
+        if (searchField) {
+            shadowOf(root).addChild(node("fixture_search", "android.widget.EditText").apply {
+                text = ""
+                hintText = "Search orders"
+                isEditable = true
+                addAction(AccessibilityNodeInfo.ACTION_SET_TEXT)
             })
         }
         shadowOf(root).addChild(node("fixture_search_button", "android.widget.Button").apply {

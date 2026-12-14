@@ -37,12 +37,42 @@ class LogisticsActorHandoffTest {
             put("action", "OPEN_APP")
         }
         val result = afterHandoffEffectResult(observation, executed = false)
-        assertEquals("waiting_for_user", result["status"]!!.jsonPrimitive.content)
+        // The explicit handoff completed and the screen was verified safe, so the
+        // result must not still claim waiting_for_user: consumers treat that as a
+        // terminal pause. It is likewise never "acted" (nothing executed) and the
+        // foreground stays unknown with no guessed tree; a fresh read supplies both.
+        assertEquals("observed", result["status"]!!.jsonPrimitive.content)
         assertEquals("unknown", result["foreground"]!!.jsonPrimitive.content)
         assertEquals("completed", result["handoff"]!!.jsonPrimitive.content)
         assertEquals("true", result["launched"]!!.jsonPrimitive.content)
+        assertEquals("false", result["executed"]!!.jsonPrimitive.content)
         // JsonPrimitive(null as String?) encodes as JSON null, not a guessed tree.
         assertEquals(JsonPrimitive(null as String?), result["tree"])
+    }
+
+    @Test fun freshSafeReadAfterLaunchedHandoffCarriesTreeForegroundAndLaunchFlags() {
+        val observation = buildJsonObject {
+            put("status", "waiting_for_user")
+            put("executed", false)
+            put("launched", true)
+            put("foreground", "unknown")
+            put("action", "OPEN_APP")
+        }
+        val fresh = buildJsonObject {
+            put("status", "observed")
+            put("foreground", "dev.inquiry.logistics")
+            put("tree", "Inquiry Logistics (dev.inquiry.logistics)\n1 Heading: Inquiry Logistics [enabled]")
+            put("app", "dev.inquiry.logistics")
+        }
+        val result = afterHandoffLaunchedResult(observation, fresh)
+        assertEquals("observed", result["status"]!!.jsonPrimitive.content)
+        assertEquals("dev.inquiry.logistics", result["foreground"]!!.jsonPrimitive.content)
+        assertTrue(result["tree"]!!.jsonPrimitive.content.contains("Browse orders") ||
+            result["tree"]!!.jsonPrimitive.content.contains("Inquiry Logistics"))
+        assertEquals("true", result["launched"]!!.jsonPrimitive.content)
+        assertEquals("false", result["executed"]!!.jsonPrimitive.content)
+        assertEquals("completed", result["handoff"]!!.jsonPrimitive.content)
+        assertEquals("OPEN_APP", result["action"]!!.jsonPrimitive.content)
     }
 
     @Test fun executedButNotAcceptedAfterHandoffIsNeverReportedAsActed() {
