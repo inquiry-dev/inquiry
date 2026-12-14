@@ -5,6 +5,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LogisticsActorHandoffTest {
@@ -42,5 +43,36 @@ class LogisticsActorHandoffTest {
         assertEquals("true", result["launched"]!!.jsonPrimitive.content)
         // JsonPrimitive(null as String?) encodes as JSON null, not a guessed tree.
         assertEquals(JsonPrimitive(null as String?), result["tree"])
+    }
+
+    @Test fun executedButNotAcceptedAfterHandoffIsNeverReportedAsActed() {
+        val observation = buildJsonObject {
+            put("status", "waiting_for_user")
+            put("reason", "protected_input")
+            put("accepted", false)
+            put("executed", true)
+            put("launched", true)
+            put("foreground", "dev.inquiry.logistics")
+            put("action", "OPEN_APP")
+        }
+        val result = afterHandoffEffectResult(observation, executed = true)
+        assertEquals("action_failed", result["status"]!!.jsonPrimitive.content)
+        assertEquals("true", result["launched"]!!.jsonPrimitive.content)
+        assertEquals("unknown", result["foreground"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun continuationRequiresCurrentScopeGrantTargetAndFreshSafeScreen() {
+        fun gate(scope: Boolean = true, grant: Boolean = true, target: Boolean = true,
+            status: String? = "observed", reason: String? = null) =
+            handoffContinuation(scope, grant, target, status, reason)
+        assertTrue(gate() is HandoffContinuation.Safe)
+        assertTrue("revoked Grant must not continue", gate(grant = false) is HandoffContinuation.NotCurrent)
+        assertTrue("out-of-scope Task must not continue", gate(scope = false) is HandoffContinuation.NotCurrent)
+        assertTrue("replaced target must not continue", gate(target = false) is HandoffContinuation.NotCurrent)
+        val sensitive = gate(status = "waiting_for_user", reason = "protected_input")
+        assertTrue("still-sensitive screen stays in handoff", sensitive is HandoffContinuation.StillSensitive)
+        assertEquals("protected_input", (sensitive as HandoffContinuation.StillSensitive).reason)
+        assertTrue(gate(status = null) is HandoffContinuation.StillSensitive)
+        assertTrue(gate(status = "unexpected_screen") is HandoffContinuation.StillSensitive)
     }
 }

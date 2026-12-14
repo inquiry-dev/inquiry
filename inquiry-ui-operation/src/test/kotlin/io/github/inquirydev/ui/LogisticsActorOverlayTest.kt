@@ -134,6 +134,155 @@ class LogisticsActorOverlayTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun openAppLaunchesOnceStaysInHandoffWhileSensitiveAndRecoversWithoutReplay() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                var totalLaunches = 0
+                fun launches(): Int {
+                    val shadow = shadowOf(host.application)
+                    while (true) {
+                        val intent = shadow.nextStartedActivity ?: break
+                        if (intent.component?.packageName == target.packageName) totalLaunches++
+                    }
+                    return totalLaunches
+                }
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        when {
+                            previous == null -> emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
+                                """{"action":"open_app","explanation":"I will open the synthetic Logistics app."}""")))
+                            else -> emit(ModelOutput.Text(previous.result.value.toString()))
+                        }
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture",
+                    emptySet()) { true }
+                inquiry.tools.hostUi.attach(host)
+                val task = inquiry.submit(TaskRequest("Open the synthetic orders", "fixture",
+                    integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("operate_fixture" to target.packageName, "read_fixture" to target.packageName)))
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null }
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, sensitive = true)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                fun overlayButton(text: String): TextView {
+                    await {
+                        overlayWindows().flatMap(::labels).any { it.text == text } || task.state.value.result != null
+                    }
+                    val view = overlayWindows().flatMap(::labels).singleOrNull { it.text == text }
+                        ?: error("Expected overlay button $text, got ${task.state.value}: " +
+                            overlayWindows().flatMap(::labels).map { it.text })
+                    exposeOverlayWindows(service)
+                    await { view.width > 0 }
+                    return view
+                }
+                touch(overlayButton("Grant for this task"))
+                // The launch already happened once; the sensitive screen must pause in handoff,
+                // keeping launched=true so Continue can never launch a second time.
+                assertEquals(1, launches())
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
+                inquiry.tools.hostUi.attach(host)
+                showWindow(service, target, sensitive = true)
+                click("Sensitive screen", "Continue")
+                // Still sensitive: a fresh handoff prompt, no polling-driven continuation, no relaunch.
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen && task.state.value.result == null }
+                assertEquals(1, launches())
+                // Leaving the sensitive screen and continuing once more recovers safely, still
+                // without replaying the launch or leaking the sensitive content.
+                showWindow(service, target)
+                inquiry.tools.hostUi.attach(host)
+                click("Sensitive screen", "Continue")
+                await { task.state.value.result != null }
+                val completed = (task.state.value.result as TaskResult.Completed).text
+                assertTrue("expected launched preserved, was $completed", completed.contains("launched"))
+                assertTrue(completed.contains("true"))
+                assertTrue(completed.contains("handoff"))
+                assertTrue("sensitive content must never reach the model, was $completed", !completed.contains("secret"))
+                assertEquals(1, launches())
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun changedNonAddressedEntryMakesActStaleInsteadOfActing() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        when {
+                            previous == null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture",
+                                """{"explanation":"I need the latest numbered screen before acting."}""")))
+                            previous.call.name == "read_fixture" ->
+                                emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
+                                    """{"action":"click","number":2,"explanation":"I will activate the search button."}""")))
+                            else -> emit(ModelOutput.Text(previous.result.value.toString()))
+                        }
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture",
+                    emptySet()) { true }
+                inquiry.tools.hostUi.attach(host)
+                val task = inquiry.submit(TaskRequest("Operate the synthetic orders", "fixture",
+                    integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("operate_fixture" to target.packageName, "read_fixture" to target.packageName)))
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null }
+                click("Read visible screen", "Prepare read")
+                inquiry.tools.hostUi.detach(host)
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                fun overlayButton(text: String): TextView {
+                    await {
+                        overlayWindows().flatMap(::labels).any { it.text == text } || task.state.value.result != null
+                    }
+                    val view = overlayWindows().flatMap(::labels).singleOrNull { it.text == text }
+                        ?: error("Expected overlay button $text, got ${task.state.value}: " +
+                            overlayWindows().flatMap(::labels).map { it.text })
+                    exposeOverlayWindows(service)
+                    await { view.width > 0 }
+                    return view
+                }
+                touch(overlayButton("Grant for this task"))
+                touch(overlayButton("Order list"))
+                touch(overlayButton("Approve one read"))
+                inquiry.tools.hostUi.attach(host)
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, heading = "Changed")
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                await { task.state.value.result != null }
+                val completed = (task.state.value.result as TaskResult.Completed).text
+                assertTrue("expected stale_number, was $completed", completed.contains("stale_number"))
+                assertTrue("must not act on a whole-snapshot-stale screen, was $completed", !completed.contains("acted"))
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
     private fun windowViews(): List<View> {
         val global = Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null)
         return ReflectionHelpers.getField(global, "mViews")
@@ -228,7 +377,7 @@ class LogisticsActorOverlayTest {
         return target
     }
 
-    private fun showWindow(service: AccessibilityService, target: ComponentName) {
+    private fun showWindow(service: AccessibilityService, target: ComponentName, sensitive: Boolean = false, heading: String = "Orders") {
         val window = AccessibilityWindowInfo.obtain()
         shadowOf(window).apply {
             setId(3)
@@ -245,7 +394,13 @@ class LogisticsActorOverlayTest {
             shadowOf(this).setAccessibilityWindowInfo(window)
         }
         val root = node("fixture_orders", "android.widget.LinearLayout")
-        shadowOf(root).addChild(node("fixture_heading", "android.widget.TextView").apply { text = "Orders" })
+        shadowOf(root).addChild(node("fixture_heading", "android.widget.TextView").apply { text = heading })
+        if (sensitive) {
+            shadowOf(root).addChild(node("fixture_secret", "android.widget.EditText").apply {
+                text = "secret"
+                isPassword = true
+            })
+        }
         shadowOf(root).addChild(node("fixture_search_button", "android.widget.Button").apply {
             text = "Search"
             isClickable = true

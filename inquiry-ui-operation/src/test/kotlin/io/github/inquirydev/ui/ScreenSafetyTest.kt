@@ -23,6 +23,37 @@ class ScreenSafetyTest {
         assertEquals(listOf(1), ScreenActions.missingNumbers(store.recorded("task-a"), listOf(1)))
     }
 
+    @Test fun wholeSnapshotStalenessCatchesNonAddressedChangesAndClearDropsEverything() {
+        val store = ModelSnapshotStore()
+        val entries = listOf(
+            entry(1, "Orders", type = "Heading"),
+            entry(2, "Search", id = "fixture_search_button", clickable = true, type = "Button"),
+        )
+        store.record("task-a", entries)
+        assertFalse(ScreenActions.isWholeSnapshotStale(store.recorded("task-a"), entries))
+        // Only the non-addressed heading changed: the addressed entry is unchanged, but the
+        // whole snapshot is stale and must be rejected and invalidated.
+        val changed = listOf(entries[0].copy(label = "Changed", subtreeTexts = listOf("Changed")), entries[1])
+        assertFalse(ScreenActions.isStale(entries[1], changed, 2))
+        assertTrue(ScreenActions.isWholeSnapshotStale(store.recorded("task-a"), changed))
+        assertTrue(ScreenActions.isWholeSnapshotStale(null, entries))
+        store.clear()
+        assertNull(store.recorded("task-a"))
+    }
+
+    @Test fun editableSearchExceptionIsLimitedToTheExactTrustedLogisticsFixture() {
+        assertTrue(ScreenActions.isTrustedFixtureSearch(
+            "dev.inquiry.logistics", "dev.inquiry.logistics", "dev.inquiry.logistics:id/fixture_search"))
+        assertFalse("same view id in another package stays protected", ScreenActions.isTrustedFixtureSearch(
+            "com.example.other", "com.example.other", "com.example.other:id/fixture_search"))
+        assertFalse("fixture id under another target package stays protected", ScreenActions.isTrustedFixtureSearch(
+            "com.example.other", "dev.inquiry.logistics", "dev.inquiry.logistics:id/fixture_search"))
+        assertFalse("another field in the fixture package stays protected", ScreenActions.isTrustedFixtureSearch(
+            "dev.inquiry.logistics", "dev.inquiry.logistics", "dev.inquiry.logistics:id/fixture_password"))
+        assertFalse(ScreenActions.isTrustedFixtureSearch(
+            "dev.inquiry.logistics", null, "dev.inquiry.logistics:id/fixture_search"))
+    }
+
     @Test fun sensitiveStateChangeIsStale() {
         val base = entry(2, "Search", id = "fixture_search_button", clickable = true, type = "Button")
         assertTrue(ScreenActions.isStale(base, listOf(base.copy(sensitive = true)), 2))

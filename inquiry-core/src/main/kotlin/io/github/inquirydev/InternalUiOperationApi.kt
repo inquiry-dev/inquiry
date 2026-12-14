@@ -5,6 +5,7 @@ package io.github.inquirydev
 import android.content.Context
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.put
 
 /** Binary protocol between Inquiry artifacts. Applications use the UI Operation installation API. */
 @RequiresOptIn
@@ -117,6 +118,21 @@ interface SdkLogisticsActor {
         extraConsequentialKeywords: Set<String>,
         guardedAct: suspend (suspend () -> JsonObject) -> JsonObject,
     ): JsonObject
+
+    /**
+     * One fresh safety check after an explicit handoff Continue. Implementations report
+     * `safe=true` only for a cleanly observed current target window and never return screen
+     * content. The default (no SDK service) is never safe, so callers stay in handoff.
+     */
+    @JvmSynthetic
+    suspend fun verifySafeAfterHandoff(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        guardedVerify: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = kotlinx.serialization.json.buildJsonObject {
+        put("status", "unavailable")
+        put("safe", false)
+    }
 }
 
 // Only the fixed, packaged SDK implementation is eligible to present these waits.

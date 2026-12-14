@@ -83,6 +83,8 @@ class ScreenObservationService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        // No model-visible snapshot survives an interrupt/disconnect: contents may have changed unseen.
+        modelSnapshots.clear()
         pending?.signal?.close()
         overlayRead?.stop("overlay_unavailable")
     }
@@ -223,8 +225,15 @@ class ScreenObservationService : AccessibilityService() {
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject = withContext(Dispatchers.Main.immediate) {
         val request = OverlayRead(target, interaction.taskId)
-        fun paused(reason: String) = Observation("waiting_for_user", reason, target.packageName).json()
-        fun noReply() = request.reason?.let(::paused) ?: Observation("rejected").json()
+        fun paused(reason: String): JsonObject {
+            // A wait must never leave a stale model-visible snapshot addressable.
+            modelSnapshots.invalidate(interaction.taskId)
+            return Observation("waiting_for_user", reason, target.packageName).json()
+        }
+        fun noReply(): JsonObject {
+            modelSnapshots.invalidate(interaction.taskId)
+            return request.reason?.let(::paused) ?: Observation("rejected").json()
+        }
         if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
             return@withContext paused("overlay_unavailable")
         }
@@ -309,14 +318,18 @@ class ScreenObservationService : AccessibilityService() {
             put("action", action.kind.name)
             action.number?.let { put("number", it) }
         }
-        fun noReply(): JsonObject = request.reason?.let(::paused)
-            ?: buildJsonObject {
-                put("status", "rejected")
-                put("executed", false)
-                put("launched", launched)
-                put("foreground", foregroundPackage() ?: "unknown")
-                put("action", action.kind.name)
-            }
+        fun noReply(): JsonObject {
+            // A denied/stopped overlay wait invalidates the snapshot; launched state is preserved.
+            modelSnapshots.invalidate(interaction.taskId)
+            return request.reason?.let(::paused)
+                ?: buildJsonObject {
+                    put("status", "rejected")
+                    put("executed", false)
+                    put("launched", launched)
+                    put("foreground", foregroundPackage() ?: "unknown")
+                    put("action", action.kind.name)
+                }
+        }
         fun result(
             status: String,
             accepted: Boolean? = null,
@@ -341,6 +354,15 @@ class ScreenObservationService : AccessibilityService() {
             preview?.let { put("effects", buildJsonArray { it.effects.forEach { e -> add(kotlinx.serialization.json.JsonPrimitive(e)) } }) }
             tree?.let { put("tree", it) }
         }
+        // Raw Observation.json() drops launched/executed/action; non-observed act paths must go
+        // through here so an open_app launch is never lost (and never repeated) on handoff.
+        fun nonObserved(observation: Observation, executed: Boolean = false, preview: ActionPreview? = null): JsonObject =
+            if (observation.status == "waiting_for_user") {
+                paused(observation.reason ?: observation.status)
+            } else {
+                result(observation.status, accepted = false, reason = observation.reason,
+                    executed = executed, preview = preview)
+            }
         if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
             return@withContext paused("overlay_unavailable")
         }
@@ -362,20 +384,28 @@ class ScreenObservationService : AccessibilityService() {
             if (!ready) return@withContext noReply()
             val overlay = checkNotNull(request.overlay)
             if (action.kind == UiActionKind.OpenApp && !launched) {
-                return@withContext result("action_failed", accepted = false, executed = true)
+                // Nothing was launched or executed; never claim otherwise on this path.
+                modelSnapshots.invalidate(interaction.taskId)
+                return@withContext result("action_failed", accepted = false, executed = false, reason = "launch_failed")
             }
             val granted = interaction.requireGrant({ canReply(request) }) {
                 prompt<ApprovalScope>(request, overlay::grant)
             }
             if (!granted) return@withContext noReply()
-            if (!sameWindow(request)) return@withContext paused(request.reason ?: "unexpected_window")
-            if (!panelVisible(request)) return@withContext paused("overlay_unavailable")
+            if (!sameWindow(request)) {
+                modelSnapshots.invalidate(interaction.taskId)
+                return@withContext paused(request.reason ?: "unexpected_window")
+            }
+            if (!panelVisible(request)) {
+                modelSnapshots.invalidate(interaction.taskId)
+                return@withContext paused("overlay_unavailable")
+            }
             val actionNumber = action.number
             val submitNumber = action.submitNumber
             val before = observe(target, request.windowId, overlay)
             if (before.status != "observed") {
                 modelSnapshots.invalidate(interaction.taskId)
-                return@withContext before.json()
+                return@withContext nonObserved(before)
             }
             val preview = ScreenActions.preview(before.entries, action, extraConsequentialKeywords)
                 ?: return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
@@ -389,9 +419,10 @@ class ScreenObservationService : AccessibilityService() {
                 if (missing.isNotEmpty()) {
                     return@withContext result("invalid_number", reason = "number_not_in_model_snapshot")
                 }
-                val stale = addressedNumbers.any { n ->
-                    ScreenActions.isStale(recorded!!.first { it.number == n }, before.entries, n)
-                }
+                val stale = ScreenActions.isWholeSnapshotStale(recorded, before.entries) ||
+                    addressedNumbers.any { n ->
+                        ScreenActions.isStale(recorded!!.first { it.number == n }, before.entries, n)
+                    }
                 if (stale) {
                     modelSnapshots.invalidate(interaction.taskId)
                     return@withContext result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
@@ -406,17 +437,27 @@ class ScreenObservationService : AccessibilityService() {
                 // sequence); each individual system action below is a single synchronous call.
                 run {
                     when {
-                        !sameWindow(request) -> paused(request.reason ?: "unexpected_window")
-                        !panelVisible(request) -> paused("overlay_unavailable")
+                        !sameWindow(request) -> {
+                            modelSnapshots.invalidate(interaction.taskId)
+                            paused(request.reason ?: "unexpected_window")
+                        }
+                        !panelVisible(request) -> {
+                            modelSnapshots.invalidate(interaction.taskId)
+                            paused("overlay_unavailable")
+                        }
                         else -> {
                             val pre = observe(target, request.windowId, overlay)
                             when {
                                 pre.status != "observed" -> {
                                     modelSnapshots.invalidate(interaction.taskId)
-                                    pre.json()
+                                    nonObserved(pre)
                                 }
                                 !currentCoroutineContext().isActive ->
                                     result("cancelled", accepted = false, executed = false, preview = preview)
+                                ScreenActions.isWholeSnapshotStale(before.entries, pre.entries) -> {
+                                    modelSnapshots.invalidate(interaction.taskId)
+                                    result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
+                                }
                                 addressedNumbers.isNotEmpty() &&
                                     ScreenActions.missingNumbers(modelSnapshots.recorded(interaction.taskId), addressedNumbers).isNotEmpty() ->
                                     result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
@@ -478,12 +519,17 @@ class ScreenObservationService : AccessibilityService() {
                                             previousTree = next.tree
                                         }
                                         when {
-                                            latest.status == "waiting_for_user" ->
+                                            latest.status == "waiting_for_user" -> {
+                                                // Failed/sensitive readback: no stale snapshot survives the wait.
+                                                modelSnapshots.invalidate(interaction.taskId)
                                                 result("waiting_for_user", accepted = accepted, executed = true,
                                                     reason = latest.reason, preview = preview)
-                                            latest.status != "observed" ->
+                                            }
+                                            latest.status != "observed" -> {
+                                                modelSnapshots.invalidate(interaction.taskId)
                                                 result("action_failed", accepted = accepted, changed = null,
                                                     stable = stable, reason = latest.status, executed = true, preview = preview)
+                                            }
                                             else -> {
                                                 // The returned tree is model-visible; it becomes the
                                                 // only addressable snapshot for this Task.
@@ -508,6 +554,62 @@ class ScreenObservationService : AccessibilityService() {
                 request.overlay?.close()
             } finally {
                 if (connected === this@ScreenObservationService) setTransitionEvents(0, target.packageName)
+            }
+        }
+    }
+
+    /**
+     * One fresh, content-free safety check after an explicit handoff Continue: succeeds only
+     * when the current target window observes cleanly. No tree or text is returned, the prior
+     * model snapshot is dropped either way (the model must re-read), and a still-sensitive
+     * screen reports safe=false so the caller stays in handoff. Never polls.
+     */
+    @JvmSynthetic
+    internal suspend fun verifySafeAfterHandoff(
+        target: ComponentName,
+        interaction: TargetAppReadInteraction,
+        guardedVerify: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = withContext(Dispatchers.Main.immediate) {
+        fun outcome(status: String, reason: String?, safe: Boolean): JsonObject = buildJsonObject {
+            put("status", status)
+            reason?.let { put("reason", it) }
+            put("safe", safe)
+            put("executed", false)
+            put("launched", false)
+            put("foreground", foregroundPackage() ?: "unknown")
+        }
+        if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
+            modelSnapshots.invalidate(interaction.taskId)
+            return@withContext outcome("waiting_for_user", "overlay_unavailable", false)
+        }
+        guardedVerify {
+            val windowId = try {
+                @Suppress("DEPRECATION")
+                val windows = windowsOnAllDisplays[Display.DEFAULT_DISPLAY].orEmpty()
+                try {
+                    windows.firstOrNull { window ->
+                        if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                            false
+                        } else {
+                            // Windows expose no package name; the root node's package identifies the app.
+                            val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
+                            val pkg = root?.packageName?.toString()
+                            root?.recycle()
+                            pkg == target.packageName
+                        }
+                    }?.id ?: -1
+                } finally {
+                    windows.forEach { it.recycle() }
+                }
+            } catch (_: RuntimeException) {
+                -1
+            }
+            val observation = if (windowId < 0) Observation("unexpected_screen") else observe(target, windowId)
+            modelSnapshots.invalidate(interaction.taskId)
+            if (observation.status == "observed") {
+                outcome("observed", null, true)
+            } else {
+                outcome(observation.status, observation.reason, false)
             }
         }
     }
@@ -863,7 +965,8 @@ private class AndroidNode(
     // The bundled fixture's search field is the one editable node the actor may operate; its
     // contents are model-supplied and user-approved. Every other editable/password node stays protected.
     override val sensitive get() = node.isPassword ||
-        (node.isEditable && node.viewIdResourceName != "$targetPackage:id/fixture_search") ||
+        (node.isEditable && !ScreenActions.isTrustedFixtureSearch(
+            targetPackage, node.packageName?.toString(), node.viewIdResourceName)) ||
         (Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive)
     override val clickable get() = node.isClickable
     override val longClickable get() = node.isLongClickable

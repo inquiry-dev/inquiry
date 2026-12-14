@@ -37,15 +37,15 @@ internal class LogisticsTargetActor(
         val task = call.task
         val taskRequest = task.initial.request
         val targetPackage = component.packageName
-        if (!taskRequest.permitsIntegration(name) || taskRequest.allowedApps?.contains(targetPackage) != true ||
-            taskRequest.targetApps[name] != targetPackage ||
-            taskRequest.integrations?.contains(name) != true
-        ) return status("out_of_scope")
+        fun scopeIsCurrent() = taskRequest.permitsIntegration(name) && taskRequest.allowedApps?.contains(targetPackage) == true &&
+            taskRequest.targetApps[name] == targetPackage && taskRequest.integrations?.contains(name) == true
+        if (!scopeIsCurrent()) return status("out_of_scope")
         if (!available()) return status("unavailable")
         val target = installedTarget() ?: return status("unavailable")
         val host = context.applicationInfo.loadLabel(context.packageManager).toString()
         val consent = TargetAppReadConsent(host, target.label, targetPackage, taskRequest.instruction, explanation)
         fun targetIsCurrent() = available() && target.identity == installedTarget()?.identity
+        val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
 
         suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
             authorizations.withTargetGrant(target, task.id) {
@@ -61,7 +61,7 @@ internal class LogisticsTargetActor(
             if (!targetIsCurrent()) return status("unavailable")
             val observation = actor.act(
                 consent,
-                TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent),
+                interaction,
                 request,
                 extraConsequentialKeywords,
             ) { act -> underGrant(act, status("unavailable")) ?: status("rejected") }
@@ -81,24 +81,71 @@ internal class LogisticsTargetActor(
                 return resume.value != null
             }
 
+            // After an explicit Continue, model continuation requires all of: current Task
+            // scope, a still-valid Grant for this Task, the same signed target identity, and
+            // one fresh safe-screen check. Still-sensitive stays in handoff (one check per
+            // Continue, no polling, no sensitive content returned); scope/Grant/target loss
+            // is terminal and never continues the model with an acted result.
+            suspend fun verifyContinuation(): HandoffContinuation = when {
+                !scopeIsCurrent() || !targetIsCurrent() -> HandoffContinuation.NotCurrent
+                !authorizations.allowsTargetApp(target, task.id) -> HandoffContinuation.NotCurrent
+                else -> {
+                    val check = actor.verifySafeAfterHandoff(consent, interaction) { verify ->
+                        underGrant(verify, status("unavailable")) ?: status("rejected")
+                    }
+                    // Grant was current above and re-checked inside underGrant; scope/target are
+                    // re-evaluated after the screen check so nothing stale can continue the model.
+                    handoffContinuation(
+                        scopeCurrent = scopeIsCurrent(),
+                        grantCurrent = (check["status"] as? JsonPrimitive)?.content != "rejected",
+                        targetCurrent = targetIsCurrent(),
+                        safeScreenStatus = (check["status"] as? JsonPrimitive)?.content
+                            ?.takeIf { (check["safe"] as? JsonPrimitive)?.content == "true" },
+                        safeScreenReason = (check["reason"] as? JsonPrimitive)?.content,
+                    )
+                }
+            }
+
             val executed = (observation["executed"] as? JsonPrimitive)?.content == "true"
-            val launched = (observation["launched"] as? JsonPrimitive)?.content == "true" ||
-                (request.kind == UiActionKind.OpenApp && executed)
+            // launched is authoritative when the SDK reports it; the OpenApp inference is only
+            // a fallback for results that predate the field, never overriding an explicit false.
+            val launched = if (observation.containsKey("launched")) {
+                (observation["launched"] as? JsonPrimitive)?.content == "true"
+            } else {
+                request.kind == UiActionKind.OpenApp && executed
+            }
             val effectHappened = executed || launched
             val waiting = (observation["status"] as? JsonPrimitive)?.content == "waiting_for_user"
             val code = (observation["reason"] as? JsonPrimitive)?.content
             if (effectHappened) {
                 if (!waiting) return observation
                 // A sensitive readback after an action pauses all observation and model
-                // continuation until the explicit safe handoff above completes and the target
-                // is freshly verified. The action is then never replayed: the existed effect is
-                // reported honestly with no inferred tree or foreground.
-                if (!awaitHandoff(code)) return status("cancelled")
-                if (!targetIsCurrent()) return status("unavailable")
-                return afterHandoffEffectResult(observation, executed)
+                // continuation until the explicit safe handoff completes and the target is
+                // freshly verified safe above. The action is then never replayed: the existed
+                // effect is reported honestly with no inferred tree or foreground.
+                var currentCode = code
+                while (true) {
+                    if (!awaitHandoff(currentCode)) return status("cancelled")
+                    when (val continuation = verifyContinuation()) {
+                        HandoffContinuation.Safe -> return afterHandoffEffectResult(observation, executed)
+                        HandoffContinuation.NotCurrent -> return status("unavailable")
+                        is HandoffContinuation.StillSensitive -> currentCode = continuation.reason ?: currentCode
+                    }
+                }
             }
             if (!waiting) return observation
-            if (!awaitHandoff(code)) return status("cancelled")
+            // Nothing executed or launched yet: after Continue, require the same fresh
+            // verification before re-entering the takeover/approval flow (which re-previews
+            // and re-approves; the old action is never silently replayed).
+            var currentCode = code
+            while (true) {
+                if (!awaitHandoff(currentCode)) return status("cancelled")
+                when (val continuation = verifyContinuation()) {
+                    HandoffContinuation.Safe -> break
+                    HandoffContinuation.NotCurrent -> return status("unavailable")
+                    is HandoffContinuation.StillSensitive -> currentCode = continuation.reason ?: currentCode
+                }
+            }
         }
     }
 
@@ -155,11 +202,36 @@ internal class LogisticsTargetActor(
     }
 }
 
+/** Outcome of the fresh verification required before continuing after a handoff Continue. */
+internal sealed interface HandoffContinuation {
+    data object Safe : HandoffContinuation
+    data object NotCurrent : HandoffContinuation
+    data class StillSensitive(val reason: String?) : HandoffContinuation
+}
+
+/** Pure continuation gate: scope, Grant and target identity must all be current before any safe check counts. */
+internal fun handoffContinuation(
+    scopeCurrent: Boolean,
+    grantCurrent: Boolean,
+    targetCurrent: Boolean,
+    safeScreenStatus: String?,
+    safeScreenReason: String?,
+): HandoffContinuation = when {
+    !scopeCurrent || !grantCurrent || !targetCurrent -> HandoffContinuation.NotCurrent
+    safeScreenStatus == "observed" -> HandoffContinuation.Safe
+    else -> HandoffContinuation.StillSensitive(safeScreenReason)
+}
+
 /** Result reported only after the safe handoff completed; no replay, tree, or guessed foreground. */
 internal fun afterHandoffEffectResult(observation: JsonObject, executed: Boolean): JsonObject =
     buildJsonObject {
         observation.forEach { (key, value) -> put(key, value) }
-        if (executed) put("status", "acted")
+        // accepted=false means the system did not accept the action: executed=true alone must
+        // never be reported to the model as "acted". Missing accepted keeps the legacy acted
+        // reading for executed results predating the field.
+        val accepted = (observation["accepted"] as? JsonPrimitive)?.content
+        if (executed && accepted != "false") put("status", "acted")
+        else if (executed) put("status", "action_failed")
         put("tree", JsonPrimitive(null as String?))
         put("foreground", JsonPrimitive("unknown"))
         put("handoff", JsonPrimitive("completed"))

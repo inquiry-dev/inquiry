@@ -95,6 +95,25 @@ internal object ScreenActions {
         numbers.filter { number -> recorded?.none { it.number == number } ?: true }
 
     /**
+     * A snapshot is fresh only as a whole: every entry (including non-addressed headings and
+     * descendants) must still match exactly. A change anywhere invalidates the address book,
+     * so an unchanged addressed number on a changed screen is never silently accepted.
+     */
+    fun isWholeSnapshotStale(recorded: List<ScreenEntry>?, current: List<ScreenEntry>): Boolean =
+        recorded == null || recorded != current
+
+    /**
+     * The one editable node exempt from protected-input handling is the bundled synthetic
+     * Logistics fixture's search field in the same-signed fixture package. The same view id in
+     * any other package, any password node, and every other editable node stay protected.
+     */
+    fun isTrustedFixtureSearch(targetPackage: String, nodePackage: String?, viewIdResourceName: String?): Boolean =
+        targetPackage == TRUSTED_FIXTURE_PACKAGE && nodePackage == TRUSTED_FIXTURE_PACKAGE &&
+            viewIdResourceName == "$TRUSTED_FIXTURE_PACKAGE:id/fixture_search"
+
+    internal const val TRUSTED_FIXTURE_PACKAGE = "dev.inquiry.logistics"
+
+    /**
      * Identity of a typing target after text was entered. Label/subtree text legitimately change
      * to the entered text, so identity compares type, id and capability/state traits only.
      */
@@ -169,5 +188,10 @@ internal class ModelSnapshotStore {
 
     @Synchronized fun invalidate(taskId: String) {
         snapshots.remove(taskId)
+    }
+
+    /** Drop every Task snapshot (service interrupt/disconnect/destroy). */
+    @Synchronized fun clear() {
+        snapshots.clear()
     }
 }

@@ -45,4 +45,12 @@ internal class LogisticsReader private constructor(
     ): JsonObject = service()?.actWithOverlay(screenshotFixture, consent, interaction, accent, request,
         extraConsequentialKeywords, guardedAct)
         ?: Json.encodeToJsonElement(Observation("unavailable")).jsonObject
+
+    @JvmSynthetic
+    override suspend fun verifySafeAfterHandoff(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        guardedVerify: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject = service()?.verifySafeAfterHandoff(screenshotFixture, interaction, guardedVerify)
+        ?: Json.encodeToJsonElement(Observation("unavailable")).jsonObject
 }
