@@ -153,7 +153,7 @@ class LogisticsObservationActivity : Activity() {
         val tools = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)
         val request = TaskRequest(
             "Find the synthetic orders that are not delivered. Open the orders list, " +
-                "search for the not delivered ones, and open the first one.",
+                "search for the not delivered ones, and return the full list to the Host app.",
             "logistics",
             integrations = tools,
             allowedApps = setOf(LOGISTICS_FIXTURE),
@@ -202,63 +202,302 @@ class LogisticsObservationActivity : Activity() {
     }
 }
 
-/** Scripted T5 sequence driven only by numbered tree lines from approved observations. */
+/**
+ * Scripted T5 sequence driven only by numbered lines of approved tree evidence.
+ * The undelivered list is parsed from order/status pairs in those trees, never
+ * assumed. Sign-in and verification screens are handed to the User by the SDK;
+ * this model never enters credentials or acts on a sensitive screen.
+ */
 private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutput) -> Unit) {
-    fun call(actionArgs: String, id: String) = ModelOutput.Call(
-        ToolCall(id, OPERATE_LOGISTICS_SCREEN, actionArgs),
+    val hostPackages = setOf(
+        "io.github.inquirydev.host",
+        "io.github.inquirydev.host.automation",
+        "io.github.inquirydev.host.full",
     )
+    val history = request.history
+    val usedIds = history.map { it.call.id }.toSet()
+    fun nextId(tool: String): String {
+        var n = history.count { it.call.name == tool } + 1
+        var id = "t5-$tool-$n"
+        while (id in usedIds) { n++; id = "t5-$tool-$n" }
+        return id
+    }
+    fun act(args: String) = ModelOutput.Call(ToolCall(nextId(OPERATE_LOGISTICS_SCREEN), OPERATE_LOGISTICS_SCREEN, args))
     fun readCall() = ModelOutput.Call(
-        ToolCall("read", READ_LOGISTICS_SCREEN, """{"explanation":"I need the latest numbered Logistics screen to continue the approved operation."}"""),
+        ToolCall(nextId(READ_LOGISTICS_SCREEN), READ_LOGISTICS_SCREEN,
+            """{"explanation":"I need a fresh numbered Logistics screen from the latest approved observation to continue."}"""),
     )
-    fun treeOf(exchange: io.github.inquirydev.ToolExchange?): String? =
-        (exchange?.result?.value as? JsonObject)?.get("tree")?.jsonPrimitive?.contentOrNull
-    fun statusOf(exchange: io.github.inquirydev.ToolExchange?): String? =
-        (exchange?.result?.value as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
-    fun numberFor(tree: String, needle: String): Int? = tree.lineSequence().firstNotNullOfOrNull { line ->
-        Regex("""^\s*(\d+)\s+""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-            ?.takeIf { line.contains(needle) }
+    fun field(exchange: io.github.inquirydev.ToolExchange?, key: String): String? =
+        (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
+    fun treeOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "tree")
+    fun statusOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "status")
+    fun actionOf(exchange: io.github.inquirydev.ToolExchange?): String? =
+        exchange?.takeIf { it.call.name == OPERATE_LOGISTICS_SCREEN }
+            ?.let { Regex(""""action"\s*:\s*"([a-z_]+)"""").find(it.call.arguments)?.groupValues?.get(1) }
+
+    fun entriesOf(tree: String): List<Pair<Int, String>> = tree.lineSequence().mapNotNull { line ->
+        val match = Regex("""^\s*(\d+)\s+[^:]+:\s+(.*?)\s*\[[^\]]*\]\s*$""").matchEntire(line) ?: return@mapNotNull null
+        val number = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+        number to match.groupValues[2].trim()
+    }.toList()
+
+    data class OrdersEvidence(val complete: Boolean, val undelivered: List<String>)
+
+    fun ordersEvidence(tree: String): OrdersEvidence {
+        val entries = entriesOf(tree)
+        val undelivered = mutableListOf<String>()
+        var complete = entries.isNotEmpty()
+        // Numbered rows must be a contiguous, duplicate-free sequence and every
+        // numbered line must parse; a malformed or missing later row makes the
+        // whole list evidence incomplete rather than silently shorter.
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) complete = false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) complete = false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) complete = false
+        }
+        val seenIds = mutableSetOf<String>()
+        for ((index, entry) in entries.withIndex()) {
+            val isStatus = entry.second == "Delivered" || entry.second == "Not delivered"
+            if (isStatus) {
+                val prev = entries.getOrNull(index - 1)?.second
+                if (prev == null || !prev.startsWith("Order ")) complete = false
+                continue
+            }
+            if (!entry.second.startsWith("Order ")) continue
+            val id = Regex("""Order ([A-Za-z0-9]+)""").matchEntire(entry.second)?.groupValues?.get(1)
+            if (id == null) { complete = false; continue }
+            if (!seenIds.add(id)) complete = false
+            when (entries.getOrNull(index + 1)?.second) {
+                "Not delivered" -> undelivered += id
+                "Delivered" -> Unit
+                else -> complete = false
+            }
+        }
+        if (entries.none { it.second.startsWith("Order ") }) complete = false
+        return OrdersEvidence(complete, undelivered)
     }
 
-    val last = request.history.lastOrNull()
-    val tree = treeOf(last)
-    val text = when {
-        last == null -> call("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""", "open")
-        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
-            last.call.arguments.contains("open_app") -> readCall()
-        last.call.name == READ_LOGISTICS_SCREEN && tree != null && tree.contains("Search orders") &&
-            request.history.none { it.call.name == OPERATE_LOGISTICS_SCREEN && it.call.arguments.contains("\"type\"") } -> {
-            val searchField = numberFor(tree, "Search orders")
-            val searchButton = numberFor(tree, "Button: Search")
-            if (searchField != null && searchButton != null) {
-                call("""{"action":"type","number":$searchField,"submit_number":$searchButton,"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search."}""", "search")
-            } else ModelOutput.Text("The latest screen did not show a usable search field.")
+    fun isSensitiveLabel(label: String): Boolean =
+        label == "Sign in" || label == "Verify your sign-in" || label == "Demo account" ||
+            label == "Verification complete" || label.contains("Verification code")
+
+    fun boolField(exchange: io.github.inquirydev.ToolExchange?, key: String): Boolean? =
+        (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
+            ?.toBooleanStrictOrNull()
+
+    // A Back only counts as successful on positive metadata: acted status with
+    // accepted and executed both explicitly true. Missing or contradictory
+    // metadata is unknown, never success.
+    fun successfulActed(exchange: io.github.inquirydev.ToolExchange?): Boolean =
+        statusOf(exchange) == "acted" && boolField(exchange, "accepted") == true &&
+            boolField(exchange, "executed") == true
+
+    // Positive fresh evidence for one more Back: the tree returned by the
+    // successful first Back itself shows the safe, in-scope Logistics home
+    // screen (same fixture package in foreground and header, Browse orders
+    // present, no sensitive or orders content, well-formed numbered rows).
+    fun isSafeLogisticsHome(tree: String?, foreground: String?): Boolean {
+        if (foreground != LOGISTICS_FIXTURE || tree == null) return false
+        val header = tree.lineSequence().firstOrNull { it.isNotBlank() } ?: return false
+        if (!header.contains("($LOGISTICS_FIXTURE)")) return false
+        val entries = entriesOf(tree)
+        if (entries.isEmpty()) return false
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) return false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) return false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) return false
         }
-        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
-            last.call.arguments.contains("\"type\"") -> readCall()
-        last.call.name == READ_LOGISTICS_SCREEN && tree != null && numberFor(tree, "Text: Order ") != null &&
-            !tree.contains("Search orders") -> {
-            val row = numberFor(tree, "Text: Order ")!!
-            call("""{"action":"click","number":$row,"explanation":"I will open the first not delivered order from the latest list."}""", "open-order")
-        }
-        last.call.name == READ_LOGISTICS_SCREEN && tree != null && tree.contains("Search") &&
-            numberFor(tree, "Text: Order ") != null && tree.contains("Not delivered") -> {
-            val row = numberFor(tree, "Text: Order ")!!
-            call("""{"action":"click","number":$row,"explanation":"I will open the first not delivered order from the latest list."}""", "open-order")
-        }
-        last.call.name == OPERATE_LOGISTICS_SCREEN && statusOf(last) == "acted" &&
-            last.call.arguments.contains("\"click\"") -> readCall()
-        last.call.name == READ_LOGISTICS_SCREEN && tree != null -> ModelOutput.Text(
-            "Opened order detail from the latest approved screen:\n$tree\n" +
-                "Inquiry stays in Logistics after the task. Return to the Host yourself to review the result; " +
-                "no automatic navigation back is performed.",
-        )
-        else -> ModelOutput.Text("The operation could not continue from the latest approved evidence (status=${statusOf(last)}).")
+        val labels = entries.map { it.second }
+        if (labels.any(::isSensitiveLabel)) return false
+        if ("Browse orders" !in labels) return false
+        if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) return false
+        return true
     }
-    emit(text)
+
+    // Collect list evidence in order. A tree returned by (or after) a search type
+    // action is the filtered list; earlier orders trees are the mixed list.
+    var mixed: OrdersEvidence? = null
+    var filtered: OrdersEvidence? = null
+    var mixedIncomplete = false
+    var filteredIncomplete = false
+    var seenType = false
+    for (exchange in history) {
+        if (actionOf(exchange) == "type") seenType = true
+        val tree = treeOf(exchange) ?: continue
+        if (statusOf(exchange) !in setOf("acted", "observed")) continue
+        val evidence = ordersEvidence(tree)
+        val labels = entriesOf(tree).map { it.second }
+        val ordersLike = labels.any { it.startsWith("Order ") } || "Orders" in labels ||
+            "Search orders" in labels
+        if (!ordersLike) continue
+        // A later incomplete/malformed orders tree blocks any list claim until
+        // a complete tree supersedes it; it never falls back to an earlier list.
+        if (seenType) {
+            if (evidence.complete) { filtered = evidence; filteredIncomplete = false }
+            else filteredIncomplete = true
+        } else {
+            if (evidence.complete) { mixed = evidence; mixedIncomplete = false }
+            else mixedIncomplete = true
+        }
+    }
+    val searched = history.any { actionOf(it) == "type" && statusOf(it) == "acted" }
+    val inconsistent = mixed != null && filtered != null &&
+        mixed.undelivered.toSet() != filtered.undelivered.toSet()
+    val undelivered: List<String>? = when {
+        inconsistent -> null
+        filteredIncomplete -> null
+        mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
+        mixed != null -> mixed.undelivered
+        filtered != null && searched -> filtered.undelivered
+        else -> null
+    }
+    val backCount = history.count { actionOf(it) == "back" }
+    val last = history.lastOrNull()
+    val lastStatus = statusOf(last)
+    val lastAction = actionOf(last)
+    val lastForeground = field(last, "foreground")
+
+    fun listText(): String = if (undelivered == null) {
+        "No undelivered list is reported from incomplete or conflicting approved Logistics evidence."
+    } else {
+        "Undelivered orders from the approved Logistics list evidence: " +
+            undelivered.joinToString(", ").ifEmpty { "(none)" }
+    }
+
+    fun returnFallback(reason: String): ModelOutput.Text = ModelOutput.Text(
+        "${listText()}\n$reason A confirmed return to the Host app could not be confirmed from the latest " +
+            "evidence${lastForeground?.let { " (foreground: $it)" } ?: ""}. " +
+            "Return to the Inquiry Logistics Reader yourself to review this result.",
+    )
+
+    fun backCall() = act("""{"action":"back","explanation":"I will go back from Logistics toward the Host app now that the undelivered list is complete."}""")
+
+    val output: ModelOutput = when {
+        last == null -> act("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""")
+
+        // Return phase: a further Back is issued only on positive fresh evidence
+        // (successful first Back whose own tree is the safe Logistics home
+        // screen). Every other latest state -- uncertain or missing foreground
+        // or metadata, waiting_for_user, declined/failed transitions, sensitive
+        // or non-home trees -- stops with the manual fallback and no action.
+        lastAction == "back" -> when {
+            undelivered != null && !inconsistent && successfulActed(last) &&
+                lastForeground in hostPackages -> ModelOutput.Text(
+                "${listText()}\nReturned to the Host app: the latest action reported foreground " +
+                    "$lastForeground (foreground evidence: $lastForeground).",
+            )
+            undelivered != null && !inconsistent && backCount == 1 && successfulActed(last) &&
+                isSafeLogisticsHome(treeOf(last), lastForeground) -> backCall()
+            else -> returnFallback(
+                when (lastStatus) {
+                    "rejected" -> "The return action was declined by the User (rejected), so no further Back was issued."
+                    "cancelled" -> "The return action was cancelled, so no further Back was issued."
+                    "waiting_for_user" -> "The return action is waiting for the User personally, so no further Back was issued. " +
+                        "I will not automate or read a sign-in, verification, or other sensitive screen."
+                    null -> "The latest Back evidence is missing status metadata, so no further Back was issued."
+                    else -> "No further Back was issued because the latest evidence (status=$lastStatus) does not positively " +
+                        "show a successful first Back landing on the safe Logistics home screen."
+                },
+            )
+        }
+
+        lastStatus == "stale_number" -> readCall()
+
+        lastStatus == "rejected" -> ModelOutput.Text(
+            "The operation stopped because the User declined the action (rejected). " +
+                "No undelivered list is reported, because the latest approved evidence is incomplete.",
+        )
+        lastStatus == "cancelled" -> ModelOutput.Text(
+            "The operation stopped because it was cancelled after the current single action. " +
+                "No undelivered list is reported from incomplete evidence.",
+        )
+        lastStatus == "unreadable" -> ModelOutput.Text(
+            "The operation stopped because the current Logistics screen could not be read (unreadable). " +
+                "I will not guess its contents or report an undelivered list from it.",
+        )
+        lastStatus == "unexpected_screen" -> ModelOutput.Text(
+            "The operation stopped because the visible screen was unexpected (unexpected_screen), " +
+                "outside the expected Logistics demo. No order detail or list is reported from it.",
+        )
+        lastStatus == "waiting_for_user" -> ModelOutput.Text(
+            "The operation is paused at a screen that needs the User personally. " +
+                "I will not automate or read a sign-in, verification, or other sensitive screen. " +
+                "Complete that step yourself, return to the Host app reader, and tap Continue so the SDK " +
+                "performs a fresh check before anything continues.",
+        )
+        lastStatus != null && lastStatus !in setOf("acted", "observed") -> ModelOutput.Text(
+            "The operation could not continue from the latest approved evidence (status=$lastStatus). " +
+                "No undelivered list is reported from incomplete evidence.",
+        )
+        lastStatus == null -> ModelOutput.Text(
+            "The operation could not continue because the latest evidence is missing its status metadata. " +
+                "No undelivered list is reported from incomplete evidence, and no further action was taken.",
+        )
+
+        else -> {
+            val tree = treeOf(last)
+            if (tree == null) {
+                // An executed action (for example Browse orders landing on the
+                // sensitive sign-in screen) returns no tree. Re-read so the SDK
+                // can hand a sensitive screen to the User and resume safely.
+                readCall()
+            } else {
+                val entries = entriesOf(tree)
+                val labels = entries.map { it.second }
+                val sensitive = labels.any(::isSensitiveLabel)
+                val browse = entries.firstOrNull { it.second == "Browse orders" }
+                val searchField = entries.firstOrNull { it.second == "Search orders" }
+                val searchButton = entries.firstOrNull { it.second == "Search" }
+                val isOrders = "Orders" in labels || searchField != null
+                val currentEvidence = ordersEvidence(tree)
+                val currentUndelivered = when {
+                    inconsistent || filteredIncomplete -> null
+                    mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
+                    mixed != null -> mixed.undelivered
+                    searched && currentEvidence.complete -> currentEvidence.undelivered
+                    !searched && currentEvidence.complete -> currentEvidence.undelivered
+                    else -> null
+                }
+                when {
+                    sensitive -> ModelOutput.Text(
+                        "The latest screen is a sign-in or verification screen that needs the User personally. " +
+                            "I will not automate or read it. Complete sign in yourself in Logistics, then return " +
+                            "to the Host app reader and tap Continue so the SDK performs a fresh check.",
+                    )
+                    inconsistent -> ModelOutput.Text(
+                        "The mixed and searched Logistics lists disagree, so the undelivered list is not " +
+                            "reported from inconsistent evidence.",
+                    )
+                    isOrders && !searched && searchField != null && searchButton != null -> act(
+                        """{"action":"type","number":${searchField.first},"submit_number":${searchButton.first},"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search as one combined approved action."}""",
+                    )
+                    isOrders && currentUndelivered != null -> backCall()
+                    isOrders -> ModelOutput.Text(
+                        "The latest orders list is incomplete (an order row has no following status), so no " +
+                            "undelivered list is guessed from it.",
+                    )
+                    browse != null -> act(
+                        """{"action":"click","number":${browse.first},"explanation":"I will open Orders from the Logistics home screen."}""",
+                    )
+                    else -> ModelOutput.Text(
+                        "The latest approved Logistics screen is neither the home screen with Browse orders " +
+                            "nor the orders list, so the operation stops here without guessing an outcome.",
+                    )
+                }
+            }
+        }
+    }
+    emit(output)
 }
 
 private const val LOGISTICS_FIXTURE = "dev.inquiry.logistics"
-private const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
+internal const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
 internal const val OPERATE_LOGISTICS_SCREEN = "operate_logistics_screen"
 internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
 
