@@ -66,6 +66,29 @@ class LogisticsActorHandoffTest {
         assertEquals("unknown", result["foreground"]!!.jsonPrimitive.content)
     }
 
+    @Test fun restartedHandoffSynthesizesOnlyCategoryTargetAndEffectFlags() {
+        val pending = SensitiveHandoffPending("call-1", "verification_code", "dev.inquiry.logistics",
+            executed = false, launched = true, accepted = true)
+        val observation = synthesizedHandoffObservation(pending)
+        assertEquals("verification_code", observation["reason"]!!.jsonPrimitive.content)
+        assertEquals("true", observation["launched"]!!.jsonPrimitive.content)
+        assertEquals("true", observation["accepted"]!!.jsonPrimitive.content)
+        val result = afterHandoffEffectResult(observation, executed = false)
+        assertEquals("launched", result["status"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive(null as String?), result["tree"])
+        assertEquals("unknown", result["foreground"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun restartedHandoffWithoutEffectReportsCompletionWithoutTreeOrReplay() {
+        val result = handoffCompletedResult("verification_code", "dev.inquiry.logistics")
+        assertEquals("handoff_completed", result["status"]!!.jsonPrimitive.content)
+        assertEquals("completed", result["handoff"]!!.jsonPrimitive.content)
+        assertEquals("verification_code", result["reason"]!!.jsonPrimitive.content)
+        assertEquals("dev.inquiry.logistics", result["target"]!!.jsonPrimitive.content)
+        assertEquals("false", result["executed"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive(null as String?), result["tree"])
+    }
+
     @Test fun continuationRequiresCurrentScopeGrantTargetAndFreshSafeScreen() {
         fun gate(scope: Boolean = true, grant: Boolean = true, target: Boolean = true,
             status: String? = "observed", reason: String? = null) =

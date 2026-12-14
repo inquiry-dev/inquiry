@@ -102,11 +102,17 @@ internal class TargetAppReader(
             val notify = {
                 notifyTargetForeground(context, task.id, "Inquiry screen reading is paused. Return to review it.", returnTo)
             }
-            val resume = call.screenHandoffPrompt(kind, if (usesOverlay) notify else null) { activity, reply ->
+            val resume = call.screenHandoffPrompt(
+                kind, if (usesOverlay) notify else null,
+                category = if (pause == null) SensitiveScreenReason.from(code).code else pause.code,
+                targetPackage = targetPackage,
+                resumeInHandoff = false,
+            ) { activity, reply ->
                 if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
                 else resumePausedRead(activity, host, target, pause, reply)
             }
             if (resume.value == null) return status("cancelled")
+            call.task.clearSensitiveHandoff()
         }
     }
 

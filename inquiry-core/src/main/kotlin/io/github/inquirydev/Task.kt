@@ -1029,7 +1029,7 @@ class TaskHandle internal constructor(
             checkpoint.copy(
                 calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
                 generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
-                handoffLaunched = false,
+                handoffLaunched = false, sensitiveHandoff = null,
             )
         } else checkpoint
         persist(next, event, progress = progress)
@@ -1051,6 +1051,25 @@ class TaskHandle internal constructor(
         execution.ensureActive()
         check(checkpoint.calls.first() == call && !checkpoint.handlerStarted)
         save(current, checkpoint.copy(handlerStarted = true))
+    }
+
+    /** Record the minimal sensitive-handoff state; the pending call stays in memory only. */
+    internal suspend fun markSensitiveHandoff(pending: SensitiveHandoffPending) {
+        mutate {
+            if (checkpoint.sensitiveHandoff != pending) {
+                save(current, checkpoint.copy(sensitiveHandoff = pending))
+            }
+        }
+        // Keep the Task's existing target Grant re-checkable after a restart while
+        // this handoff is pending; it is removed when the Task ends or is revoked.
+        authorizations.persistTaskTargetGrants(id, pending.targetPackage)
+    }
+
+    /** The handoff completed and was verified; later saves carry no sensitive pending state. */
+    internal suspend fun clearSensitiveHandoff() = mutate {
+        if (checkpoint.sensitiveHandoff != null) {
+            save(current, checkpoint.copy(sensitiveHandoff = null))
+        }
     }
 
     internal suspend fun finish(result: TaskResult) = mutate {

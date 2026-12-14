@@ -31,9 +31,12 @@ internal class LogisticsTargetActor(
     }
 
     private suspend fun operate(arguments: JsonObject): JsonObject {
-        val request = parse(arguments) ?: return status("invalid_arguments")
-        val explanation = (arguments["explanation"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         val call = checkNotNull(coroutineContext[HostUiCall])
+        // A call resumed after a process restart has redacted arguments and must never
+        // be parsed or replayed: it re-enters only the handoff wait below.
+        val resumed = call.sensitiveResume
+        val request = if (resumed == null) parse(arguments) ?: return status("invalid_arguments") else null
+        val explanation = (arguments["explanation"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         val task = call.task
         val taskRequest = task.initial.request
         val targetPackage = component.packageName
@@ -52,62 +55,95 @@ internal class LogisticsTargetActor(
                 if (targetIsCurrent()) read() else unavailable
             }
 
+        suspend fun awaitHandoff(
+            code: String?,
+            returnTo: ComponentName?,
+            executed: Boolean = false,
+            launched: Boolean = false,
+            accepted: Boolean? = null,
+        ): Boolean {
+            call.userAnswer = null
+            val pause = UiOperationPause.entries.firstOrNull { it.code == code }
+            val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
+            val notify = {
+                notifyTargetForeground(context, task.id, "Inquiry screen operation is paused. Return to review it.", returnTo)
+            }
+            val resume = call.screenHandoffPrompt(
+                kind, notify,
+                category = if (pause == null) SensitiveScreenReason.from(code).code else pause.code,
+                targetPackage = targetPackage,
+                executed = executed, launched = launched, accepted = accepted,
+            ) { activity, reply ->
+                if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
+                else resumePausedRead(activity, host, target, pause, reply)
+            }
+            return resume.value != null
+        }
+
+        // After an explicit Continue, model continuation requires all of: current Task
+        // scope, a still-valid Grant for this Task, the same signed target identity, and
+        // one fresh safe-screen check. That check is content-free and internal only:
+        // Continue itself never authorizes releasing a tree (the Grant panel promises
+        // a separate approval per read), so any newly read tree must come from a fresh
+        // one-read approval through the normal read path. Still-sensitive stays in
+        // handoff (one check per Continue, no polling, no sensitive content returned);
+        // scope/Grant/target loss is terminal and never continues the model.
+        suspend fun verifyContinuation(): HandoffContinuation = when {
+            !scopeIsCurrent() || !targetIsCurrent() -> HandoffContinuation.NotCurrent
+            !authorizations.allowsTargetApp(target, task.id) -> HandoffContinuation.NotCurrent
+            else -> {
+                val check = actor.verifySafeAfterHandoff(consent, interaction) { verify ->
+                    underGrant(verify, status("unavailable")) ?: status("rejected")
+                }
+                // Grant was current above and re-checked inside underGrant; scope/target are
+                // re-evaluated after the screen check so nothing stale can continue the model.
+                handoffContinuation(
+                    scopeCurrent = scopeIsCurrent(),
+                    grantCurrent = (check["status"] as? JsonPrimitive)?.content != "rejected",
+                    targetCurrent = targetIsCurrent(),
+                    safeScreenStatus = (check["status"] as? JsonPrimitive)?.content
+                        ?.takeIf { (check["safe"] as? JsonPrimitive)?.content == "true" },
+                    safeScreenReason = (check["reason"] as? JsonPrimitive)?.content,
+                )
+            }
+        }
+
+        if (resumed != null) {
+            // Process restarted during the handoff: wait for the User personally again.
+            // Continue only re-checks scope, Grant, target and the sensitive state;
+            // still-sensitive remains in handoff, and a pass continues from the fresh
+            // screen without replaying the old action or releasing a tree.
+            var currentCode: String? = resumed.category
+            while (true) {
+                if (!awaitHandoff(currentCode, null, resumed.executed, resumed.launched, resumed.accepted)) {
+                    return status("cancelled")
+                }
+                when (val continuation = verifyContinuation()) {
+                    HandoffContinuation.Safe -> return if (resumed.executed || resumed.launched) {
+                        afterHandoffEffectResult(synthesizedHandoffObservation(resumed), resumed.executed)
+                    } else {
+                        handoffCompletedResult(resumed.category, targetPackage)
+                    }
+                    HandoffContinuation.NotCurrent -> return status("unavailable")
+                    is HandoffContinuation.StillSensitive -> currentCode = continuation.reason ?: currentCode
+                }
+            }
+        }
+        val actionRequest = checkNotNull(request)
+
         while (true) {
             if (!targetIsCurrent()) return status("unavailable")
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
-                confirmLogisticsAction(activity, host, target, request.kind, reply)
+                confirmLogisticsAction(activity, host, target, actionRequest.kind, reply)
             }
             if (confirm.value == null) return status("cancelled")
             if (!targetIsCurrent()) return status("unavailable")
             val observation = actor.act(
                 consent,
                 interaction,
-                request,
+                actionRequest,
                 extraConsequentialKeywords,
             ) { act -> underGrant(act, status("unavailable")) ?: status("rejected") }
-
-            suspend fun awaitHandoff(code: String?): Boolean {
-                call.userAnswer = null
-                val pause = UiOperationPause.entries.firstOrNull { it.code == code }
-                val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
-                val returnTo = confirm.screen.activity.componentName
-                val notify = {
-                    notifyTargetForeground(context, task.id, "Inquiry screen operation is paused. Return to review it.", returnTo)
-                }
-                val resume = call.screenHandoffPrompt(kind, notify) { activity, reply ->
-                    if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
-                    else resumePausedRead(activity, host, target, pause, reply)
-                }
-                return resume.value != null
-            }
-
-            // After an explicit Continue, model continuation requires all of: current Task
-            // scope, a still-valid Grant for this Task, the same signed target identity, and
-            // one fresh safe-screen check. That check is content-free and internal only:
-            // Continue itself never authorizes releasing a tree (the Grant panel promises
-            // a separate approval per read), so any newly read tree must come from a fresh
-            // one-read approval through the normal read path. Still-sensitive stays in
-            // handoff (one check per Continue, no polling, no sensitive content returned);
-            // scope/Grant/target loss is terminal and never continues the model.
-            suspend fun verifyContinuation(): HandoffContinuation = when {
-                !scopeIsCurrent() || !targetIsCurrent() -> HandoffContinuation.NotCurrent
-                !authorizations.allowsTargetApp(target, task.id) -> HandoffContinuation.NotCurrent
-                else -> {
-                    val check = actor.verifySafeAfterHandoff(consent, interaction) { verify ->
-                        underGrant(verify, status("unavailable")) ?: status("rejected")
-                    }
-                    // Grant was current above and re-checked inside underGrant; scope/target are
-                    // re-evaluated after the screen check so nothing stale can continue the model.
-                    handoffContinuation(
-                        scopeCurrent = scopeIsCurrent(),
-                        grantCurrent = (check["status"] as? JsonPrimitive)?.content != "rejected",
-                        targetCurrent = targetIsCurrent(),
-                        safeScreenStatus = (check["status"] as? JsonPrimitive)?.content
-                            ?.takeIf { (check["safe"] as? JsonPrimitive)?.content == "true" },
-                        safeScreenReason = (check["reason"] as? JsonPrimitive)?.content,
-                    )
-                }
-            }
 
             val executed = (observation["executed"] as? JsonPrimitive)?.content == "true"
             // launched is authoritative when the SDK reports it; the OpenApp inference is only
@@ -115,7 +151,7 @@ internal class LogisticsTargetActor(
             val launched = if (observation.containsKey("launched")) {
                 (observation["launched"] as? JsonPrimitive)?.content == "true"
             } else {
-                request.kind == UiActionKind.OpenApp && executed
+                actionRequest.kind == UiActionKind.OpenApp && executed
             }
             val effectHappened = executed || launched
             val waiting = (observation["status"] as? JsonPrimitive)?.content == "waiting_for_user"
@@ -127,8 +163,11 @@ internal class LogisticsTargetActor(
                 // freshly verified safe above. The action is then never replayed: the existed
                 // effect is reported honestly with no inferred tree or foreground.
                 var currentCode = code
+                val accepted = (observation["accepted"] as? JsonPrimitive)?.booleanOrNull
                 while (true) {
-                    if (!awaitHandoff(currentCode)) return status("cancelled")
+                    if (!awaitHandoff(currentCode, confirm.screen.activity.componentName, executed, launched, accepted)) {
+                        return status("cancelled")
+                    }
                     when (val continuation = verifyContinuation()) {
                         HandoffContinuation.Safe -> {
                             // The handoff is complete and the screen is verified safe, but
@@ -151,9 +190,14 @@ internal class LogisticsTargetActor(
             // and re-approves; the old action is never silently replayed).
             var currentCode = code
             while (true) {
-                if (!awaitHandoff(currentCode)) return status("cancelled")
+                if (!awaitHandoff(currentCode, confirm.screen.activity.componentName)) return status("cancelled")
                 when (val continuation = verifyContinuation()) {
-                    HandoffContinuation.Safe -> break
+                    HandoffContinuation.Safe -> {
+                        // Verified safe: the handoff is over, so later saves are normal
+                        // again before the takeover/approval flow re-previews the action.
+                        call.task.clearSensitiveHandoff()
+                        break
+                    }
                     HandoffContinuation.NotCurrent -> return status("unavailable")
                     is HandoffContinuation.StillSensitive -> currentCode = continuation.reason ?: currentCode
                 }
@@ -241,6 +285,35 @@ internal fun handoffContinuation(
  * for this result, and Continue alone is not a read approval. The Host resumes once via a
  * fresh read with its own one-read approval; the launch is never repeated.
  */
+/** Rebuilds the minimal effect observation retained across a restart; no tree or parameters. */
+internal fun synthesizedHandoffObservation(pending: SensitiveHandoffPending): JsonObject =
+    buildJsonObject {
+        put("status", "waiting_for_user")
+        put("reason", pending.category)
+        put("executed", pending.executed)
+        put("launched", pending.launched)
+        pending.accepted?.let { put("accepted", it) }
+        put("foreground", "unknown")
+    }
+
+/**
+ * Result after a restarted handoff whose pending action never took effect: the screen
+ * is verified safe and the User completed the handoff personally, but no tree is
+ * released and the old action is not replayed. The model continues from a fresh read
+ * with its own one-read approval.
+ */
+internal fun handoffCompletedResult(category: String, targetPackage: String): JsonObject =
+    buildJsonObject {
+        put("status", "handoff_completed")
+        put("handoff", "completed")
+        put("reason", category)
+        put("executed", false)
+        put("launched", false)
+        put("target", targetPackage)
+        put("tree", JsonPrimitive(null as String?))
+        put("foreground", "unknown")
+    }
+
 internal fun afterHandoffEffectResult(observation: JsonObject, executed: Boolean): JsonObject =
     buildJsonObject {
         observation.forEach { (key, value) -> put(key, value) }

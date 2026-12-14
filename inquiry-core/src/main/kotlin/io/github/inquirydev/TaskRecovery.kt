@@ -3,6 +3,27 @@ package io.github.inquirydev
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * The only state retained while a sensitive-screen handoff is pending across a process
+ * restart: which call is parked, its classification category, the target app package and
+ * whether an effect already happened. Never field values, trigger words, parameters,
+ * trees or images; the pending call's arguments are redacted from persisted storage.
+ */
+@Serializable
+internal data class SensitiveHandoffPending(
+    val toolCallId: String,
+    val category: String,
+    val targetPackage: String,
+    val executed: Boolean = false,
+    val launched: Boolean = false,
+    val accepted: Boolean? = null,
+    /**
+     * True only for screen-operation calls: after a restart they re-enter the handoff
+     * wait. Read calls keep the generic interrupted projection on resume.
+     */
+    val resumeInHandoff: Boolean = true,
+)
+
 /** Saved atomically with the Task record, never inferred from diagnostics. */
 @Serializable
 internal data class TaskCheckpoint(
@@ -23,6 +44,7 @@ internal data class TaskCheckpoint(
     val handoffTargets: Map<String, UrlTarget> = emptyMap(),
     val handoffActions: List<String> = emptyList(),
     val rejectedTransfers: Set<String> = emptySet(),
+    val sensitiveHandoff: SensitiveHandoffPending? = null,
 ) {
     fun targetFor(action: String) = handoffTargets[action]
         ?: urlTarget.takeIf { action == OPEN_URL }
@@ -37,6 +59,7 @@ internal data class TaskCheckpoint(
         if (step == null || step.stepId != modelStep || completed) return false
         val first = calls.first()
         if (handlerStarted && first.id !in step.toolCallIds) return false
+        if (sensitiveHandoff != null && sensitiveHandoff.toolCallId != first.id) return false
         if (step.pendingHostUi?.let { !handlerStarted || it.toolCallId != first.id } == true) return false
         if (record.pendingApproval?.let { it.toolCallId != first.id || it.toolName != first.name } == true) return false
         val finishedCalls = step.exchanges.map { it.call.id }.toSet()
@@ -73,6 +96,11 @@ internal data class SavedTask(
     /** Project a dead handler as unknown, without writing anything on passive reads. */
     fun parked(): SavedTask {
         val progress = checkpoint ?: return this
+        // A pending sensitive handoff is not an unknown generic interruption: the call
+        // stays parked in its handoff (arguments already redacted on disk) until the
+        // User personally continues after a restart. No interrupted exchange is
+        // projected, so no parameters reach the model and nothing is replayed.
+        if (progress.sensitiveHandoff?.resumeInHandoff == true) return this
         if (!progress.handlerStarted) return this
         val call = progress.calls.first()
         val step = record.steps.last()
@@ -87,6 +115,7 @@ internal data class SavedTask(
             )),
             checkpoint = progress.copy(
                 calls = progress.calls.drop(1), handlerStarted = false, renewApproval = false, handoffLaunched = false,
+                sensitiveHandoff = null,
             ),
         )
     }
@@ -118,7 +147,14 @@ internal data class SavedTask(
                 steps = parked.record.steps.clearHostUi(), pendingQuestion = null,
                 pendingApproval = null, pendingNetworkWait = null,
             ),
-            progress?.copy(renewApproval = progress.renewApproval || recordedCall),
+            progress?.copy(
+                renewApproval = progress.renewApproval || recordedCall,
+                // Re-dispatching the parked call in handoff-wait mode (never replaying
+                // its action) must be allowed to start its handler again; the sensitive
+                // pending state itself is kept until the User continues and the
+                // continuation is verified.
+                handlerStarted = if (progress?.sensitiveHandoff?.resumeInHandoff == true) false else progress.handlerStarted,
+            ),
         )
     }
 }

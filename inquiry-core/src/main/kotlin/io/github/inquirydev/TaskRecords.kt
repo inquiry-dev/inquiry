@@ -220,10 +220,17 @@ internal class TaskRecords(private val directory: File?) {
         }
         withContext(Dispatchers.IO) {
             val data = json.encodeToJsonElement(TaskRecord.serializer(), record) as JsonObject
-            val saved = if (checkpoint == null) data else JsonObject(
+            // While a sensitive handoff is pending, the pending call's arguments are
+            // redacted from persisted storage only; the live handler keeps its request.
+            val persistedCheckpoint = checkpoint?.takeIf { it.sensitiveHandoff != null }?.let { pending ->
+                pending.copy(calls = pending.calls.map { call ->
+                    if (call.id == pending.sensitiveHandoff?.toolCallId) call.copy(arguments = "{}") else call
+                })
+            } ?: checkpoint
+            val saved = if (persistedCheckpoint == null) data else JsonObject(
                 data + mapOf(
                     "checkpointVersion" to checkpointVersion,
-                    "checkpoint" to json.encodeToJsonElement(TaskCheckpoint.serializer(), checkpoint),
+                    "checkpoint" to json.encodeToJsonElement(TaskCheckpoint.serializer(), persistedCheckpoint),
                 ),
             )
             replace(record.id, saved.toString())

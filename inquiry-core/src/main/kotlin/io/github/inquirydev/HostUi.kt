@@ -23,12 +23,21 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class HostUiRequest(val id: String, val toolCallId: String, val kind: HostUiKind = HostUiKind.Foreground) {
+data class HostUiRequest(
+    val id: String,
+    val toolCallId: String,
+    val kind: HostUiKind = HostUiKind.Foreground,
+    /** Sensitive-handoff classification category only; never screen content. */
+    val category: String? = null,
+    /** Sensitive-handoff target app package only. */
+    val targetPackage: String? = null,
+) {
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(id: String, toolCallId: String) : this(id, toolCallId, HostUiKind.Foreground)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
-    fun copy(id: String = this.id, toolCallId: String = this.toolCallId) = HostUiRequest(id, toolCallId, kind)
+    fun copy(id: String = this.id, toolCallId: String = this.toolCallId) =
+        HostUiRequest(id, toolCallId, kind, category, targetPackage)
 }
 
 enum class HostUiKind {
@@ -68,6 +77,13 @@ internal class HostUiCall(val ui: HostUi, val task: TaskHandle, val callId: Stri
     companion object Key : CoroutineContext.Key<HostUiCall>
     val lock = Mutex()
     var userAnswer: UserAnswer? = null
+
+    /**
+     * Set only when this dispatch resumes a call parked in a sensitive handoff by a
+     * dead process. Handlers must re-enter the handoff wait (and its fresh verification)
+     * instead of executing the redacted pending action.
+     */
+    var sensitiveResume: SensitiveHandoffPending? = null
 }
 
 /**
@@ -102,10 +118,15 @@ private suspend fun HostUiCall.awaitForeground(notify: (() -> (() -> Unit))? = n
     return attached
 }
 
-internal suspend fun <T> HostUiCall.waitForUser(kind: HostUiKind, block: suspend (HostUiRequest) -> T): T {
+internal suspend fun <T> HostUiCall.waitForUser(
+    kind: HostUiKind,
+    category: String? = null,
+    targetPackage: String? = null,
+    block: suspend (HostUiRequest) -> T,
+): T {
     val step = task.state.value.step
     val clock = checkNotNull(currentCoroutineContext()[ToolClock])
-    val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind)
+    val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind, category, targetPackage)
     clock.pause()
     try {
         task.publish(TaskEvent.HostUiRequested(request, step))
@@ -147,10 +168,25 @@ internal suspend fun <T : Any> HostUiCall.targetPromptOn(
 internal suspend fun HostUiCall.screenHandoffPrompt(
     kind: HostUiKind,
     notify: (() -> (() -> Unit))?,
+    category: String? = null,
+    targetPackage: String? = null,
+    executed: Boolean = false,
+    launched: Boolean = false,
+    accepted: Boolean? = null,
+    resumeInHandoff: Boolean = true,
     prompt: (Activity, (Unit?) -> Unit) -> Dialog,
 ): HostChoice<Unit> = lock.withLock {
     withContext(Dispatchers.Main.immediate) {
-        waitForUser(kind) {
+        waitForUser(kind, category, targetPackage) {
+            // Persist only the minimal restart state (category, target, effect flags)
+            // before waiting; persisted storage redacts the pending call's arguments.
+            if (category != null && targetPackage != null) {
+                task.markSensitiveHandoff(
+                    SensitiveHandoffPending(
+                        callId, category, targetPackage, executed, launched, accepted, resumeInHandoff,
+                    ),
+                )
+            }
             var choice: HostChoice<Unit>? = null
             while (choice == null) {
                 val dismiss = if (ui.current() == null) notify?.invoke() else null

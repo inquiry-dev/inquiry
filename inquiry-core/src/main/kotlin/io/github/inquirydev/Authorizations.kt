@@ -44,23 +44,27 @@ class Authorizations private constructor(
         else Authorizations(file, directory.resolve("inquiry-target-app-grants.json"), live, memory)
 
     suspend fun list(): List<Authorization> = access {
-        read(file) + savedTargets() + live.values.filter { it.targetPackage == null || targetFile != null }
+        (read(file) + savedTargets() + live.values.filter { it.targetPackage == null || targetFile != null })
+            .distinctBy { it.id }
     }
 
     suspend fun revoke(id: String): Boolean = access {
+        var removed = false
         if (live[id]?.let { it.targetPackage == null || targetFile != null } == true) {
             live.remove(id)
-            return@access true
+            removed = true
         }
         val saved = read(file)
         if (saved.any { it.id == id }) {
             write(file, saved.filterNot { it.id == id })
-            return@access true
+            removed = true
         }
         val targets = savedTargets()
-        if (targets.none { it.id == id }) return@access false
-        write(checkNotNull(targetFile), targets.filterNot { it.id == id })
-        true
+        if (targets.any { it.id == id }) {
+            write(checkNotNull(targetFile), targets.filterNot { it.id == id })
+            removed = true
+        }
+        removed
     }
 
     internal suspend fun allows(entry: HostTools.Entry, taskId: String): Boolean =
@@ -71,7 +75,15 @@ class Authorizations private constructor(
         }
 
     internal suspend fun endTask(taskId: String) {
-        lock.withLock { live.values.removeAll { it.taskId == taskId } }
+        lock.withLock {
+            live.values.removeAll { it.taskId == taskId }
+            // Task-scoped target grants persist only so a restarted process can
+            // re-check them for the resumed Task; ending the Task removes them.
+            val saved = read(file)
+            if (saved.any { it.taskId == taskId }) {
+                write(file, saved.filterNot { it.taskId == taskId })
+            }
+        }
     }
 
     internal suspend fun remember(
@@ -94,6 +106,21 @@ class Authorizations private constructor(
 
     internal suspend fun allowsTargetApp(target: UrlCandidate, taskId: String) =
         access { hasTargetGrant(target, taskId) }
+
+    /**
+     * Persist this Task's live target grant(s) for [targetPackage] beside the Task
+     * records, only while a sensitive handoff is pending, so the restarted process can
+     * re-check the same Grant before continuing. endTask/revoke remove them again.
+     */
+    internal suspend fun persistTaskTargetGrants(taskId: String, targetPackage: String) {
+        if (file == null) return
+        access {
+            val grants = live.values.filter {
+                it.taskId == taskId && it.scope == ApprovalScope.Task && it.targetPackage == targetPackage
+            }
+            grants.forEach { grant -> write(file, read(file).filterNot { it.id == grant.id } + grant) }
+        }
+    }
 
     internal suspend fun rememberTargetApp(
         target: UrlCandidate,
@@ -128,7 +155,8 @@ class Authorizations private constructor(
     private fun hasTargetGrant(target: UrlCandidate, taskId: String): Boolean {
         fun matches(grant: Authorization) =
             grant.targetPackage == target.packageName && grant.approvalKey == target.installationKey
-        return live.values.any { it.taskId == taskId && matches(it) } || savedTargets().any(::matches)
+        return live.values.any { it.taskId == taskId && matches(it) } ||
+            read(file).any { it.taskId == taskId && matches(it) } || savedTargets().any(::matches)
     }
 
     private fun savedTargets() = targetFile?.let(::read).orEmpty()

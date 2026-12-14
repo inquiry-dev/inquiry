@@ -203,6 +203,8 @@ private suspend fun runModelLoop(
                 if (offered[call.name]?.screen == true) screens.image = null
                 task.publish(TaskEvent.Tool.Call(step, call))
                 val hostCall = HostUiCall(tools.hostUi, task, call.id)
+                hostCall.sensitiveResume = task.checkpoint.sensitiveHandoff
+                    ?.takeIf { it.toolCallId == call.id }
                 val result = if (call.name in request.disabledHostTools) {
                     ToolResult(error = "Tool disabled")
                 } else {
