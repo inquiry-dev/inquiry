@@ -247,8 +247,29 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
         val entries = entriesOf(tree)
         val undelivered = mutableListOf<String>()
         var complete = entries.isNotEmpty()
+        // Numbered rows must be a contiguous, duplicate-free sequence and every
+        // numbered line must parse; a malformed or missing later row makes the
+        // whole list evidence incomplete rather than silently shorter.
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) complete = false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) complete = false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) complete = false
+        }
+        val seenIds = mutableSetOf<String>()
         for ((index, entry) in entries.withIndex()) {
-            val id = Regex("""Order ([A-Za-z0-9]+)""").matchEntire(entry.second)?.groupValues?.get(1) ?: continue
+            val isStatus = entry.second == "Delivered" || entry.second == "Not delivered"
+            if (isStatus) {
+                val prev = entries.getOrNull(index - 1)?.second
+                if (prev == null || !prev.startsWith("Order ")) complete = false
+                continue
+            }
+            if (!entry.second.startsWith("Order ")) continue
+            val id = Regex("""Order ([A-Za-z0-9]+)""").matchEntire(entry.second)?.groupValues?.get(1)
+            if (id == null) { complete = false; continue }
+            if (!seenIds.add(id)) complete = false
             when (entries.getOrNull(index + 1)?.second) {
                 "Not delivered" -> undelivered += id
                 "Delivered" -> Unit
@@ -259,27 +280,79 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
         return OrdersEvidence(complete, undelivered)
     }
 
+    fun isSensitiveLabel(label: String): Boolean =
+        label == "Sign in" || label == "Verify your sign-in" || label == "Demo account" ||
+            label == "Verification complete" || label.contains("Verification code")
+
+    fun boolField(exchange: io.github.inquirydev.ToolExchange?, key: String): Boolean? =
+        (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
+            ?.toBooleanStrictOrNull()
+
+    // A Back only counts as successful on positive metadata: acted status with
+    // accepted and executed both explicitly true. Missing or contradictory
+    // metadata is unknown, never success.
+    fun successfulActed(exchange: io.github.inquirydev.ToolExchange?): Boolean =
+        statusOf(exchange) == "acted" && boolField(exchange, "accepted") == true &&
+            boolField(exchange, "executed") == true
+
+    // Positive fresh evidence for one more Back: the tree returned by the
+    // successful first Back itself shows the safe, in-scope Logistics home
+    // screen (same fixture package in foreground and header, Browse orders
+    // present, no sensitive or orders content, well-formed numbered rows).
+    fun isSafeLogisticsHome(tree: String?, foreground: String?): Boolean {
+        if (foreground != LOGISTICS_FIXTURE || tree == null) return false
+        val header = tree.lineSequence().firstOrNull { it.isNotBlank() } ?: return false
+        if (!header.contains("($LOGISTICS_FIXTURE)")) return false
+        val entries = entriesOf(tree)
+        if (entries.isEmpty()) return false
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) return false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) return false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) return false
+        }
+        val labels = entries.map { it.second }
+        if (labels.any(::isSensitiveLabel)) return false
+        if ("Browse orders" !in labels) return false
+        if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) return false
+        return true
+    }
+
     // Collect list evidence in order. A tree returned by (or after) a search type
     // action is the filtered list; earlier orders trees are the mixed list.
     var mixed: OrdersEvidence? = null
     var filtered: OrdersEvidence? = null
+    var mixedIncomplete = false
+    var filteredIncomplete = false
     var seenType = false
     for (exchange in history) {
         if (actionOf(exchange) == "type") seenType = true
         val tree = treeOf(exchange) ?: continue
         if (statusOf(exchange) !in setOf("acted", "observed")) continue
         val evidence = ordersEvidence(tree)
-        if (!evidence.complete && evidence.undelivered.isEmpty() &&
-            entriesOf(tree).none { it.second.startsWith("Order ") }
-        ) continue
-        if (seenType) { if (evidence.complete) filtered = evidence }
-        else if (evidence.complete) mixed = evidence
+        val labels = entriesOf(tree).map { it.second }
+        val ordersLike = labels.any { it.startsWith("Order ") } || "Orders" in labels ||
+            "Search orders" in labels
+        if (!ordersLike) continue
+        // A later incomplete/malformed orders tree blocks any list claim until
+        // a complete tree supersedes it; it never falls back to an earlier list.
+        if (seenType) {
+            if (evidence.complete) { filtered = evidence; filteredIncomplete = false }
+            else filteredIncomplete = true
+        } else {
+            if (evidence.complete) { mixed = evidence; mixedIncomplete = false }
+            else mixedIncomplete = true
+        }
     }
     val searched = history.any { actionOf(it) == "type" && statusOf(it) == "acted" }
     val inconsistent = mixed != null && filtered != null &&
         mixed.undelivered.toSet() != filtered.undelivered.toSet()
     val undelivered: List<String>? = when {
         inconsistent -> null
+        filteredIncomplete -> null
+        mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
         mixed != null -> mixed.undelivered
         filtered != null && searched -> filtered.undelivered
         else -> null
@@ -290,8 +363,12 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
     val lastAction = actionOf(last)
     val lastForeground = field(last, "foreground")
 
-    fun listText() = "Undelivered orders from the approved Logistics list evidence: " +
-        (undelivered?.joinToString(", ") ?: "(none reported)")
+    fun listText(): String = if (undelivered == null) {
+        "No undelivered list is reported from incomplete or conflicting approved Logistics evidence."
+    } else {
+        "Undelivered orders from the approved Logistics list evidence: " +
+            undelivered.joinToString(", ").ifEmpty { "(none)" }
+    }
 
     fun returnFallback(reason: String): ModelOutput.Text = ModelOutput.Text(
         "${listText()}\n$reason A confirmed return to the Host app could not be confirmed from the latest " +
@@ -304,20 +381,30 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
     val output: ModelOutput = when {
         last == null -> act("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""")
 
-        // Return phase: only Back actions are issued from here, and the outcome is
-        // reported from foreground evidence rather than assumed.
-        lastAction == "back" && undelivered != null && !inconsistent -> when {
-            lastStatus == "rejected" || lastStatus == "cancelled" ->
-                returnFallback("The return action was ${lastStatus}.")
-            lastForeground in hostPackages -> ModelOutput.Text(
+        // Return phase: a further Back is issued only on positive fresh evidence
+        // (successful first Back whose own tree is the safe Logistics home
+        // screen). Every other latest state -- uncertain or missing foreground
+        // or metadata, waiting_for_user, declined/failed transitions, sensitive
+        // or non-home trees -- stops with the manual fallback and no action.
+        lastAction == "back" -> when {
+            undelivered != null && !inconsistent && successfulActed(last) &&
+                lastForeground in hostPackages -> ModelOutput.Text(
                 "${listText()}\nReturned to the Host app: the latest action reported foreground " +
                     "$lastForeground (foreground evidence: $lastForeground).",
             )
-            backCount >= 2 -> returnFallback(
-                "I attempted to return to the Host app with Back, but the latest evidence still reports " +
-                    "foreground ${lastForeground ?: "unknown"}.",
+            undelivered != null && !inconsistent && backCount == 1 && successfulActed(last) &&
+                isSafeLogisticsHome(treeOf(last), lastForeground) -> backCall()
+            else -> returnFallback(
+                when (lastStatus) {
+                    "rejected" -> "The return action was declined by the User (rejected), so no further Back was issued."
+                    "cancelled" -> "The return action was cancelled, so no further Back was issued."
+                    "waiting_for_user" -> "The return action is waiting for the User personally, so no further Back was issued. " +
+                        "I will not automate or read a sign-in, verification, or other sensitive screen."
+                    null -> "The latest Back evidence is missing status metadata, so no further Back was issued."
+                    else -> "No further Back was issued because the latest evidence (status=$lastStatus) does not positively " +
+                        "show a successful first Back landing on the safe Logistics home screen."
+                },
             )
-            else -> backCall()
         }
 
         lastStatus == "stale_number" -> readCall()
@@ -348,6 +435,10 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             "The operation could not continue from the latest approved evidence (status=$lastStatus). " +
                 "No undelivered list is reported from incomplete evidence.",
         )
+        lastStatus == null -> ModelOutput.Text(
+            "The operation could not continue because the latest evidence is missing its status metadata. " +
+                "No undelivered list is reported from incomplete evidence, and no further action was taken.",
+        )
 
         else -> {
             val tree = treeOf(last)
@@ -359,17 +450,15 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             } else {
                 val entries = entriesOf(tree)
                 val labels = entries.map { it.second }
-                val sensitive = labels.any {
-                    it == "Sign in" || it == "Verify your sign-in" || it == "Demo account" ||
-                        it == "Verification complete" || it.contains("Verification code")
-                }
+                val sensitive = labels.any(::isSensitiveLabel)
                 val browse = entries.firstOrNull { it.second == "Browse orders" }
                 val searchField = entries.firstOrNull { it.second == "Search orders" }
                 val searchButton = entries.firstOrNull { it.second == "Search" }
                 val isOrders = "Orders" in labels || searchField != null
                 val currentEvidence = ordersEvidence(tree)
                 val currentUndelivered = when {
-                    inconsistent -> null
+                    inconsistent || filteredIncomplete -> null
+                    mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
                     mixed != null -> mixed.undelivered
                     searched && currentEvidence.complete -> currentEvidence.undelivered
                     !searched && currentEvidence.complete -> currentEvidence.undelivered

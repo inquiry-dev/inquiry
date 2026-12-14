@@ -194,7 +194,295 @@ class LogisticsDemoModelTest {
         assertTrue(calls.count { env.actionOf(it) == "back" } >= 1)
     }
 
+    @Test
+    fun secondBackRequiresPositiveLogisticsHomeEvidenceFromFirstBack() {
+        val out = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"),
+        ))
+        assertTrue("positive home evidence must permit one more Back, was $out", out is ModelOutput.Call)
+        val call = (out as ModelOutput.Call).call
+        assertEquals(OPERATE_LOGISTICS_SCREEN, call.name)
+        assertTrue(call.arguments.contains(""""action":"back""""))
+        assertFalse(call.id == "t5-back-1")
+    }
+
+    @Test
+    fun noSecondBackWhenFirstBackForegroundIsUncertainOrMissing() {
+        val missing = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = null, foreground = null),
+        ))
+        assertNoFurtherCallWithManualFallback(missing)
+        val other = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "com.example.other"),
+        ))
+        assertNoFurtherCallWithManualFallback(other)
+    }
+
+    @Test
+    fun noSecondBackWhenFirstBackStillShowsLogisticsOrdersOrUnknownTree() {
+        val env = FakeLogistics(standardOrders(), signedIn = true)
+        val orders = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = env.ordersTree(""), foreground = "dev.inquiry.logistics"),
+        ))
+        assertNoFurtherCallWithManualFallback(orders)
+        val noTree = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = null, foreground = "dev.inquiry.logistics"),
+        ))
+        assertNoFurtherCallWithManualFallback(noTree)
+    }
+
+    @Test
+    fun noActionAfterWaitingDeclinedCancelledOrFailedBackTransition() {
+        for (status in listOf("waiting_for_user", "rejected", "cancelled", "failed", "unreadable", "unexpected_screen", "unsupported")) {
+            val out = nextOutput(completeHistoryUpToSearch() + backExchange(
+                returnResult(status, tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"),
+            ))
+            assertTrue("status=$status must not trigger further action, was $out", out is ModelOutput.Text)
+            val text = (out as ModelOutput.Text).text
+            assertTrue("status=$status text must keep a manual fallback: $text",
+                text.contains("could not be confirmed") || text.contains("User") ||
+                    text.contains("rejected") || text.contains("cancelled") || text.contains("stopped"))
+        }
+    }
+
+    @Test
+    fun noSecondBackOnSensitiveOrWrongPackageHomeTreeAfterFirstBack() {
+        val sensitive = """
+            Inquiry Logistics (dev.inquiry.logistics)
+            1 Heading: Sign in [enabled]
+            2 Text: Demo account [enabled]
+            3 Button: Sign in [enabled]
+        """.trimIndent()
+        val sensitiveOut = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = sensitive, foreground = "dev.inquiry.logistics"),
+        ))
+        assertTrue("sensitive tree must not be acted on, was $sensitiveOut", sensitiveOut is ModelOutput.Text)
+        val wrongPackage = FakeLogistics.homeTree().replace("(dev.inquiry.logistics)", "(com.example.fake)")
+        val wrongOut = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = wrongPackage, foreground = "dev.inquiry.logistics"),
+        ))
+        assertNoFurtherCallWithManualFallback(wrongOut)
+        val mismatched = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "com.example.fake"),
+        ))
+        assertNoFurtherCallWithManualFallback(mismatched)
+    }
+
+    @Test
+    fun noSecondBackWhenFirstBackMetadataIsMissingOrContradictory() {
+        val missingAccepted = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics",
+                accepted = null, executed = null),
+        ))
+        assertNoFurtherCallWithManualFallback(missingAccepted)
+        val refused = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics",
+                accepted = false, executed = false),
+        ))
+        assertNoFurtherCallWithManualFallback(refused)
+        val gapInNumbers = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult("acted", tree = FakeLogistics.homeTree().replace("3 Button:", "9 Button:"),
+                foreground = "dev.inquiry.logistics"),
+        ))
+        assertNoFurtherCallWithManualFallback(gapInNumbers)
+    }
+
+    @Test
+    fun confirmedHostReturnRequiresSuccessfulActedEvidenceNotJustHostForegroundString() {
+        val missingStatus = nextOutput(completeHistoryUpToSearch() + backExchange(
+            returnResult(null, tree = null, foreground = "io.github.inquirydev.host.automation"),
+        ) + backExchange(
+            // second back exchange is appended below by rebuilding history; see helper use
+            returnResult(null, tree = null, foreground = "io.github.inquirydev.host.automation"),
+            id = "t5-back-2",
+        ))
+        assertTrue(missingStatus is ModelOutput.Text)
+        assertFalse("missing metadata must not claim a confirmed return: $missingStatus",
+            (missingStatus as ModelOutput.Text).text.contains("Returned to the Host app"))
+        assertTrue(missingStatus.text.contains("could not be confirmed"))
+
+        val waiting = nextOutput(completeHistoryUpToSearch() + listOf(
+            backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
+            backExchange(returnResult("waiting_for_user", foreground = "io.github.inquirydev.host.automation"), id = "t5-back-2"),
+        ))
+        assertTrue(waiting is ModelOutput.Text)
+        assertFalse("waiting_for_user must not claim a confirmed return: $waiting",
+            (waiting as ModelOutput.Text).text.contains("Returned to the Host app"))
+    }
+
+    @Test
+    fun positiveSecondBackResultConfirmsHostReturnWithCompleteList() {
+        val history = completeHistoryUpToSearch() + listOf(
+            backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
+            backExchange(returnResult("acted", tree = null, foreground = "io.github.inquirydev.host.automation"), id = "t5-back-2"),
+        )
+        val out = nextOutput(history)
+        assertTrue(out is ModelOutput.Text)
+        val text = (out as ModelOutput.Text).text
+        assertTrue(text.contains("Returned to the Host app"))
+        assertTrue(text.contains("B24") && text.contains("D42"))
+    }
+
+    @Test
+    fun noThirdBackAfterSecondBackStillInLogistics() {
+        val history = completeHistoryUpToSearch() + listOf(
+            backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
+            backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"), id = "t5-back-2"),
+        )
+        assertNoFurtherCallWithManualFallback(nextOutput(history))
+    }
+
+    @Test
+    fun malformedFilteredRowBlocksListClaimAndBack() {
+        val malformedFiltered = """
+            Inquiry Logistics (dev.inquiry.logistics)
+            1 Heading: Orders [enabled]
+            2 Text: Search orders [enabled]
+            3 Button: Search [enabled]
+            4 Text: Order B24 [enabled]
+            5 Text: Not delivered [enabled]
+            6 Text: Order D42
+            7 Text: Not delivered [enabled]
+        """.trimIndent()
+        val history = listOf(
+            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+                result("acted", tree = FakeLogistics.homeTree())),
+            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+                result("acted", tree = mixedOrdersTree())),
+            exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
+                """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                result("acted", tree = malformedFiltered)),
+        )
+        val out = nextOutput(history)
+        assertTrue("malformed filtered rows must not trigger Back, was $out", out is ModelOutput.Text)
+        val text = (out as ModelOutput.Text).text
+        assertFalse("no list may be claimed from malformed later rows: $text", text.contains("B24"))
+        assertFalse(text.contains("D42"))
+    }
+
+    @Test
+    fun missingOrIncompleteLaterFilteredRowsBlockListClaim() {
+        val missingRowFiltered = """
+            Inquiry Logistics (dev.inquiry.logistics)
+            1 Heading: Orders [enabled]
+            2 Text: Search orders [enabled]
+            3 Button: Search [enabled]
+            4 Text: Order B24 [enabled]
+            5 Text: Not delivered [enabled]
+        """.trimIndent()
+        val truncatedFiltered = """
+            Inquiry Logistics (dev.inquiry.logistics)
+            1 Heading: Orders [enabled]
+            2 Text: Search orders [enabled]
+            3 Button: Search [enabled]
+            4 Text: Order B24 [enabled]
+            5 Text: Not delivered [enabled]
+            6 Text: Order D42 [enabled]
+        """.trimIndent()
+        for (filtered in listOf(missingRowFiltered, truncatedFiltered)) {
+            val history = listOf(
+                exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+                    result("acted", tree = FakeLogistics.homeTree())),
+                exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+                    result("acted", tree = mixedOrdersTree())),
+                exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
+                    """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                    result("acted", tree = filtered)),
+            )
+            val out = nextOutput(history)
+            assertTrue("missing/truncated filtered rows must not trigger Back, was $out", out is ModelOutput.Text)
+            val text = (out as ModelOutput.Text).text
+            assertFalse("no complete list may be claimed: $text", text.contains("B24"))
+            assertFalse(text.contains("D42"))
+        }
+    }
+
+    @Test
+    fun conflictingMixedAndFilteredListsReportNoList() {
+        val filteredOther = """
+            Inquiry Logistics (dev.inquiry.logistics)
+            1 Heading: Orders [enabled]
+            2 Text: Search orders [enabled]
+            3 Button: Search [enabled]
+            4 Text: Order A17 [enabled]
+            5 Text: Not delivered [enabled]
+        """.trimIndent()
+        val history = listOf(
+            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+                result("acted", tree = mixedOrdersTree())),
+            exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
+                """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                result("acted", tree = filteredOther)),
+        )
+        val out = nextOutput(history)
+        assertTrue(out is ModelOutput.Text)
+        val text = (out as ModelOutput.Text).text
+        assertFalse(text.contains("B24"))
+        assertFalse(text.contains("A17"))
+    }
+
     // --- helpers ------------------------------------------------------------
+
+    private fun assertNoFurtherCallWithManualFallback(out: ModelOutput) {
+        assertTrue("must not trigger further action, was $out", out is ModelOutput.Text)
+        val text = (out as ModelOutput.Text).text
+        assertTrue("must keep explicit manual fallback: $text",
+            text.contains("could not be confirmed") || text.contains("yourself"))
+        assertFalse("must not claim a confirmed return: $text", text.contains("Returned to the Host app"))
+    }
+
+    private fun returnResult(
+        status: String?,
+        tree: String? = null,
+        foreground: String? = "dev.inquiry.logistics",
+        accepted: Boolean? = true,
+        executed: Boolean? = true,
+    ): JsonObject = buildJsonObject {
+        status?.let { put("status", it) }
+        accepted?.let { put("accepted", it) }
+        executed?.let { put("executed", it) }
+        foreground?.let { put("foreground", it) }
+        tree?.let { put("tree", JsonPrimitive(it)) }
+    }
+
+    private fun backExchange(value: JsonObject, id: String = "t5-back-1") =
+        exchange(id, OPERATE_LOGISTICS_SCREEN, """{"action":"back","explanation":"back"}""", value)
+
+    private fun completeHistoryUpToSearch(): List<ToolExchange> = listOf(
+        exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+            result("acted", tree = FakeLogistics.homeTree())),
+        exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+            result("acted", tree = mixedOrdersTree())),
+        exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
+            """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+            result("acted", tree = filteredOrdersTree())),
+    )
+
+    private fun mixedOrdersTree() = """
+        Inquiry Logistics (dev.inquiry.logistics)
+        1 Heading: Orders [enabled]
+        2 Text: Search orders [enabled]
+        3 Button: Search [enabled]
+        4 Text: Order A17 [enabled]
+        5 Text: Delivered [enabled]
+        6 Text: Order B24 [enabled]
+        7 Text: Not delivered [enabled]
+        8 Text: Order C31 [enabled]
+        9 Text: Delivered [enabled]
+        10 Text: Order D42 [enabled]
+        11 Text: Not delivered [enabled]
+    """.trimIndent()
+
+    private fun filteredOrdersTree() = """
+        Inquiry Logistics (dev.inquiry.logistics)
+        1 Heading: Orders [enabled]
+        2 Text: Search orders [enabled]
+        3 Button: Search [enabled]
+        4 Text: Order B24 [enabled]
+        5 Text: Not delivered [enabled]
+        6 Text: Order D42 [enabled]
+        7 Text: Not delivered [enabled]
+    """.trimIndent()
 
     private fun standardOrders() = listOf(
         "A17" to "Delivered", "B24" to "Not delivered",
