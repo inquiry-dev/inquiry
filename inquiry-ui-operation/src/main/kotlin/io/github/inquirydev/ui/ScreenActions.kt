@@ -2,6 +2,7 @@
 
 package io.github.inquirydev.ui
 
+import android.graphics.Rect
 import io.github.inquirydev.LogisticsActionRequest
 import io.github.inquirydev.UiActionKind
 import java.text.Normalizer
@@ -20,7 +21,14 @@ internal data class ScreenEntry(
     val scrollable: Boolean,
     val subtreeTexts: List<String>,
     val sensitive: Boolean = false,
-)
+) {
+    /**
+     * Verified visible bounds of this entry, captured at observation time for display
+     * (the approval outline) only. A body property, so bounds never affect entry
+     * equality or staleness: acting stays numbered-node based, never coordinate based.
+     */
+    var screenBounds: Rect? = null
+}
 
 /** SDK-computed preview shown to the User before any action runs. */
 internal data class ActionPreview(
@@ -35,6 +43,9 @@ internal data class ActionPreview(
     val entry: ScreenEntry?,
     val submitEntry: ScreenEntry?,
     val inputText: String? = null,
+    /** Verified visible bounds of the addressed field/control and submit control, for the outline. */
+    val targetBounds: Rect? = null,
+    val submitBounds: Rect? = null,
 )
 
 internal object ScreenActions {
@@ -76,6 +87,8 @@ internal object ScreenActions {
             entry = target,
             submitEntry = submit,
             inputText = request.text.takeIf { input },
+            targetBounds = target?.screenBounds?.let(::Rect),
+            submitBounds = submit?.screenBounds?.let(::Rect),
         )
     }
 

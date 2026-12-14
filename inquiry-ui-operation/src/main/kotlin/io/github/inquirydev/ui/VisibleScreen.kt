@@ -84,6 +84,11 @@ internal object VisibleScreen {
                 entryIndex = entries.size
                 entries += ScreenEntry(number, type, label, node.id?.substringAfterLast('/'), node.enabled,
                     node.clickable, node.longClickable, node.editable, node.scrollable, ownTexts)
+                // Verified visible bounds for display outline only (never for acting);
+                // absent/empty bounds stay null and the outline keeps the whole window.
+                entries[entryIndex] = entries[entryIndex].apply {
+                    screenBounds = node.screenBounds?.let { Rect(it) }?.takeIf { !it.isEmpty }
+                }
                 if (forScreenshot) {
                     val bounds = node.screenBounds ?: throw Stop("unreadable")
                     if (bounds.isEmpty) throw Stop("unreadable")
@@ -96,7 +101,12 @@ internal object VisibleScreen {
                 val child = node.child(index) ?: throw Stop("unreadable")
                 child.use { subtree += visit(it, depth + 1, childIndent) }
             }
-            if (entryIndex >= 0) entries[entryIndex] = entries[entryIndex].copy(subtreeTexts = subtree)
+            if (entryIndex >= 0) {
+                // copy() drops body properties, so carry the display bounds across explicitly.
+                val previous = entries[entryIndex]
+                entries[entryIndex] = previous.copy(subtreeTexts = subtree)
+                    .apply { screenBounds = previous.screenBounds }
+            }
             return subtree
         }
 

@@ -133,23 +133,6 @@ interface SdkLogisticsActor {
         put("status", "unavailable")
         put("safe", false)
     }
-
-    /**
-     * One fresh safe read after an explicit handoff Continue, for a launched-only
-     * effect that executed nothing. Implementations observe the current target
-     * window once through the same safety checks as a normal read (a sensitive
-     * screen yields waiting_for_user with no tree) and return the fresh tree only
-     * on a clean observation. The default (no SDK service) never reads.
-     */
-    @JvmSynthetic
-    suspend fun readSafeAfterHandoff(
-        consent: TargetAppReadConsent,
-        interaction: TargetAppReadInteraction,
-        guardedRead: suspend (suspend () -> JsonObject) -> JsonObject,
-    ): JsonObject = kotlinx.serialization.json.buildJsonObject {
-        put("status", "unavailable")
-        put("safe", false)
-    }
 }
 
 // Only the fixed, packaged SDK implementation is eligible to present these waits.

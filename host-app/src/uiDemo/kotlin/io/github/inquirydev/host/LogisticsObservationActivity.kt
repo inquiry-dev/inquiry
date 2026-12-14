@@ -425,10 +425,12 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             "The operation stopped because the visible screen was unexpected (unexpected_screen), " +
                 "outside the expected Logistics demo. No order detail or list is reported from it.",
         )
-        // A launched-only open_app whose handoff already completed is not still
-        // waiting: take one fresh safe read (the SDK read re-checks sensitivity,
-        // Grant and approval) instead of stopping, and never launch a second time.
-        lastStatus == "waiting_for_user" && field(last, "handoff") == "completed" &&
+        // A launched-only open_app whose handoff already completed reports the launch
+        // honestly (status=launched, executed=false, no tree): resume once via a fresh
+        // read, which re-checks sensitivity, Grant and takes its own one-read approval.
+        // Continue alone released no tree, and the app is never launched a second time.
+        (lastStatus == "launched" || lastStatus == "waiting_for_user") &&
+            field(last, "handoff") == "completed" &&
             boolField(last, "launched") == true -> readCall()
         lastStatus == "waiting_for_user" -> ModelOutput.Text(
             "The operation is paused at a screen that needs the User personally. " +

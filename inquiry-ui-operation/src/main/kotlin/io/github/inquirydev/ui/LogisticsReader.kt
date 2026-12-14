@@ -53,12 +53,4 @@ internal class LogisticsReader private constructor(
         guardedVerify: suspend (suspend () -> JsonObject) -> JsonObject,
     ): JsonObject = service()?.verifySafeAfterHandoff(screenshotFixture, interaction, guardedVerify)
         ?: Json.encodeToJsonElement(Observation("unavailable")).jsonObject
-
-    @JvmSynthetic
-    override suspend fun readSafeAfterHandoff(
-        consent: TargetAppReadConsent,
-        interaction: TargetAppReadInteraction,
-        guardedRead: suspend (suspend () -> JsonObject) -> JsonObject,
-    ): JsonObject = service()?.readSafeAfterHandoff(screenshotFixture, interaction, guardedRead)
-        ?: Json.encodeToJsonElement(Observation("unavailable")).jsonObject
 }

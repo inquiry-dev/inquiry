@@ -561,8 +561,10 @@ class ScreenObservationService : AccessibilityService() {
 
     /**
      * One fresh, content-free safety check after an explicit handoff Continue: succeeds only
-     * when the current target window observes cleanly. No tree or text is returned, the prior
-     * model snapshot is dropped either way (the model must re-read), and a still-sensitive
+     * when the current target window observes cleanly. No tree or text is returned (the
+     * result stays internal; Continue never authorizes sending tree data, which requires a
+     * separate fresh one-read approval through the normal read path), the prior model
+     * snapshot is dropped either way (the model must re-read), and a still-sensitive
      * screen reports safe=false so the caller stays in handoff. Never polls.
      */
     @JvmSynthetic
@@ -616,45 +618,6 @@ class ScreenObservationService : AccessibilityService() {
         }
     } catch (_: RuntimeException) {
         -1
-    }
-
-    /**
-     * One fresh safe read of the current target window after an explicit handoff
-     * Continue, for a launched-only effect. Uses the same guarded one-shot
-     * observation as [verifySafeAfterHandoff] but returns the tree on success and
-     * records it as the Task's addressable snapshot; a sensitive or unreadable
-     * screen yields no tree and no snapshot. Never polls and never launches.
-     */
-    @JvmSynthetic
-    internal suspend fun readSafeAfterHandoff(
-        target: ComponentName,
-        interaction: TargetAppReadInteraction,
-        guardedRead: suspend (suspend () -> JsonObject) -> JsonObject,
-    ): JsonObject = withContext(Dispatchers.Main.immediate) {
-        fun outcome(status: String, reason: String?): JsonObject = buildJsonObject {
-            put("status", status)
-            reason?.let { put("reason", it) }
-            put("executed", false)
-            put("launched", false)
-            put("foreground", foregroundPackage() ?: "unknown")
-            put("tree", JsonPrimitive(null as String?))
-        }
-        if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
-            modelSnapshots.invalidate(interaction.taskId)
-            return@withContext outcome("waiting_for_user", "overlay_unavailable")
-        }
-        guardedRead {
-            val windowId = currentTargetWindowId(target)
-            val observation = if (windowId < 0) Observation("unexpected_screen") else observe(target, windowId)
-            if (observation.status == "observed") {
-                // Only a tree actually returned to the model becomes addressable.
-                modelSnapshots.record(interaction.taskId, observation.entries)
-                observation.json()
-            } else {
-                modelSnapshots.invalidate(interaction.taskId)
-                outcome(observation.status, observation.reason)
-            }
-        }
     }
 
     private fun launchTarget(target: ComponentName): Boolean = try {

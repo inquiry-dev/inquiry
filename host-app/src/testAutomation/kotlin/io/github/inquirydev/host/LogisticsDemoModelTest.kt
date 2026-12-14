@@ -184,7 +184,7 @@ class LogisticsDemoModelTest {
         val completed = nextOutput(listOf(
             exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
                 """{"action":"open_app","explanation":"open"}""",
-                launchedResult("waiting_for_user", "completed")),
+                launchedResult("launched", "completed")),
         ))
         assertTrue("completed launched handoff must trigger a fresh read, was $completed",
             completed is ModelOutput.Call)

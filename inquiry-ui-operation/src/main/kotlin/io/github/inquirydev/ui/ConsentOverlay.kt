@@ -37,6 +37,9 @@ internal class ConsentOverlay(
     stop: () -> Unit,
 ) : AutoCloseable {
     private val windowTitlePrefix = "Inquiry SDK ${UUID.randomUUID()}"
+    private val accentColor = accent
+    private var contentBounds: Rect? = null
+    private var panelBounds: Rect? = null
     private val frame = View(context).apply {
         background = GradientDrawable().apply {
             setColor(Color.TRANSPARENT)
@@ -96,6 +99,13 @@ internal class ConsentOverlay(
     }
 
     fun actionApproval(preview: ActionPreview, reply: (Boolean) -> Unit) {
+        // Outline the actual addressed field/control (union with the submit control for a
+        // combined type-and-submit) from its verified visible bounds, not the whole
+        // screen. Display only: the action itself is performed on the numbered node.
+        val addressed = preview.targetBounds?.let { target ->
+            preview.submitBounds?.let { submit -> Rect(target).apply { union(submit) } } ?: Rect(target)
+        }
+        focusTarget(addressed)
         content("UI Operation action")
         body.label("Agent explanation", 13, bold = true)
         body.label(consent.explanation?.let(::plain) ?: "No explanation supplied.")
@@ -133,6 +143,51 @@ internal class ConsentOverlay(
         })
     }
 
+    /**
+     * Narrows the outline frame to [addressed] (expanded by a few dp so the stroke sits
+     * outside the control) and, if the bottom panel would cover that control, moves the
+     * panel to the top of the content area so the addressed target stays visible. A null,
+     * empty, or off-content rect keeps the whole-window outline. Display only.
+     */
+    private fun focusTarget(addressed: Rect?) {
+        if (!frameAdded || addressed == null || addressed.isEmpty) return
+        val content = contentBounds ?: return
+        val expanded = Rect(addressed).apply { inset(-dp(4), -dp(4)) }
+        if (!Rect.intersects(expanded, content)) return
+        try {
+            (frame.background as? GradientDrawable)?.setStroke(dp(6), accentColor)
+            applyRect(frame, expanded, "outline", WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        } catch (_: RuntimeException) {
+            return
+        }
+        val panelRect = panelBounds
+        if (panelAdded && panelRect != null && Rect.intersects(expanded, panelRect)) {
+            val moved = Rect(panelRect.left, content.top, panelRect.right, content.top + panelRect.height())
+            try {
+                applyRect(panel, moved, "consent", 0)
+                panelBounds = moved
+            } catch (_: RuntimeException) {
+                // Keep the original panel position; the outline still marks the target.
+            }
+        }
+    }
+
+    /** Mutates the live layout params in place, then asks the window manager to relayout. */
+    private fun applyRect(view: View, rect: Rect, name: String, flags: Int) {
+        val newParams = params(rect, name, flags)
+        val current = view.layoutParams as? WindowManager.LayoutParams
+        if (current != null) {
+            current.x = newParams.x
+            current.y = newParams.y
+            current.width = newParams.width
+            current.height = newParams.height
+            windows.updateViewLayout(view, current)
+        } else {
+            view.layoutParams = newParams
+            windows.updateViewLayout(view, newParams)
+        }
+    }
+
     private var panelAdded = false
     private var frameAdded = false
     val isShowing get() = panel.isAttachedToWindow && panel.isShown && frame.isAttachedToWindow && frame.isShown
@@ -147,10 +202,12 @@ internal class ConsentOverlay(
             if (!content.intersect(bounds)) return false
             val panelHeight = minOf(dp(410), content.height() * 3 / 5)
             if (content.width() < dp(280) || panelHeight < dp(300)) return false
+            contentBounds = Rect(content)
             windows.addView(frame, params(bounds, "outline",
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE))
             frameAdded = true
             val panelBounds = Rect(content.left, content.bottom - panelHeight, content.right, content.bottom)
+            this.panelBounds = Rect(panelBounds)
             windows.addView(panel, params(panelBounds, "consent", 0))
             panelAdded = true
             true
