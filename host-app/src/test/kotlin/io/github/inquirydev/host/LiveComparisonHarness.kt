@@ -38,6 +38,7 @@ import java.io.File
 import java.net.URI
 import java.time.Instant
 import java.util.Base64
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -281,8 +282,16 @@ object RealToolComparison {
     private fun toolResults(task: TaskHandle): List<String> =
         task.state.value.steps.flatMap { it.exchanges }.map { it.result.value.toString() }
 
-    private suspend fun awaitCompleted(task: TaskHandle, scenarioId: String): TaskResult.Completed =
-        task.awaitResult() as? TaskResult.Completed ?: error("$scenarioId task did not complete: ${task.state.value.result}")
+    private suspend fun awaitCompleted(task: TaskHandle, scenarioId: String): TaskResult.Completed {
+        // A startup recovery check can hold the Task queue lock across I/O. Let its
+        // continuation run on Robolectric's paused main Looper before awaiting the Task.
+        while (task.state.value.result == null && !task.state.value.isInterrupted) {
+            shadowOf(Looper.getMainLooper()).idle()
+            delay(10)
+        }
+        return task.awaitResult() as? TaskResult.Completed
+            ?: error("$scenarioId task did not complete: ${task.state.value.result}")
+    }
 
     /** T1: real Notes tool, parent Task plus follow-up reusing the parent Task's locked model. */
     suspend fun executeT1(selection: LockedModelSelection): ComparisonOutcome {

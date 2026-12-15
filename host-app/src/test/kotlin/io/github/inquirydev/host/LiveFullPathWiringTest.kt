@@ -23,7 +23,7 @@ import org.robolectric.annotation.GraphicsMode
  * fake HTTP server. This runs the same [RealToolComparison] executors the env-gated live tests
  * use — real demo tool registrations and Task path, only the Model Client is the fake-endpoint
  * Live client — and asserts six redacted report files (T1-T6), the T6 contrasts, recorded User
- * approvals, and that the credential canary never appears in reports, Trace/records or logs.
+ * approvals, and that the credential canary stays out of reports and request bodies.
  * It is wiring verification only (`WIRING_VERIFICATION`), NOT live acceptance.
  *
  * Runs in the full variant (all real paths available); skipped in other variants. T2
@@ -56,24 +56,19 @@ class LiveFullPathWiringTest {
                 ComparisonAcceptanceKind.WIRING_VERIFICATION,
                 selection,
             ) { scenario -> RealToolComparison.execute(selection, scenario) }
-            assertSixReports(reportDir, report, canary, expectedImage_bodies = server.bodies())
-            runContrasts(server, selection, reportDir, canary)
+            assertSixReports(reportDir, report, server.bodies())
+            runContrasts(selection, reportDir)
             assertNoCanaryAnywhere(reportDir, canary)
             assertTrue(server.authorization().contains(canary))
+            assertEquals(21, server.bodies().size)
+            assertFalse("credential canary in request body", server.bodies().any { canary in it })
         }
     }
 
     @Test(timeout = 300_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun anthropicFullT1ToT6LivePathWritesSixRedactedReportsWithoutCredentialCanary() = runBlocking {
         assumeFullVariantWithNativeFixture()
-        // The Anthropic adapter's HttpURLConnection SSE stream is truncated by the Robolectric
-        // sandbox (direct generate fails Incomplete under Robolectric while the identical
-        // script passes plain-JVM in LiveWiringAnthropicTest). Skip rather than fail; the
-        // plain-JVM Anthropic tool-use wiring test covers the adapter offline.
-        assumeTrue(
-            "Anthropic six-path wiring skipped under Robolectric sandbox transport limitation",
-            false,
-        )
         FakeServer().use { server ->
             enqueueAnthropicScript(server)
             val canary = "fixture-token-CANARY-F59"
@@ -92,10 +87,12 @@ class LiveFullPathWiringTest {
                 ComparisonAcceptanceKind.WIRING_VERIFICATION,
                 selection,
             ) { scenario -> RealToolComparison.execute(selection, scenario) }
-            assertSixReports(reportDir, report, canary, expectedImage_bodies = server.bodies())
-            runContrasts(server, selection, reportDir, canary)
+            assertSixReports(reportDir, report, server.bodies())
+            runContrasts(selection, reportDir)
             assertNoCanaryAnywhere(reportDir, canary)
             assertTrue(server.authorization().contains(canary))
+            assertEquals(21, server.bodies().size)
+            assertFalse("credential canary in request body", server.bodies().any { canary in it })
         }
     }
 
@@ -111,8 +108,7 @@ class LiveFullPathWiringTest {
     private suspend fun assertSixReports(
         reportDir: File,
         report: ComparisonReport,
-        canary: String,
-        expectedImage_bodies: List<String>,
+        requestBodies: List<String>,
     ) {
         val files = LiveReportWriter.writeReports(reportDir, report)
         assertEquals(6, files.size)
@@ -145,15 +141,13 @@ class LiveFullPathWiringTest {
         val marker = image.base64.take(60)
         assertEquals(
             "capable T6 request must carry the image exactly once",
-            1, expectedImage_bodies.count { marker in it },
+            1, requestBodies.count { marker in it },
         )
     }
 
     private suspend fun runContrasts(
-        server: FakeServer,
         selection: LockedModelSelection,
         reportDir: File,
-        canary: String,
     ) {
         val nonImageSelection = selection.copy(supportsImages = false)
         val nonImageScenario = ComparisonScenarios.contrasts.single { it.id == "T6-nonimage" }
@@ -224,27 +218,37 @@ class LiveFullPathWiringTest {
     }
 
     private fun enqueueAnthropicScript(server: FakeServer) {
-        server.enqueueRaw("text/event-stream", anthropicToolUse("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}"""))
-        server.enqueueRaw("text/event-stream", anthropicText("2026-12-07 · Planning meeting — review sketches\n2026-12-13 · Team meeting — confirm delivery"))
-        server.enqueueRaw("text/event-stream", anthropicText("2026-12-13 · Team meeting — confirm delivery"))
-        server.enqueueRaw("text/event-stream", anthropicToolUse("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}"""))
-        server.enqueueRaw("text/event-stream", anthropicText("2 meeting notes this week\n2026-12-07 · review sketches\n2026-12-13 · confirm delivery"))
-        server.enqueueRaw("text/event-stream", anthropicToolUse("weekly_pdf", """{"summary":"2 meeting notes this week"}"""))
-        server.enqueueRaw("text/event-stream", anthropicText("Weekly meeting PDF created."))
-        server.enqueueDynamicRaw { body -> anthropicToolUse("share_file", """{"fileId":"${fileIdIn(body)}"}""") }
-        server.enqueueRaw("text/event-stream", anthropicText("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome."))
-        server.enqueueRaw("text/event-stream", anthropicToolUse("track_order", """{"orderId":"A17"}"""))
-        server.enqueueRaw("text/event-stream", anthropicText("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page."))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(OPERATE, """{"action":"open_app","explanation":"open"}"""))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(OPERATE, """{"action":"click","number":2,"explanation":"browse"}"""))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}"""))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(OPERATE, """{"action":"back","explanation":"back"}"""))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(OPERATE, """{"action":"back","explanation":"back"}"""))
-        server.enqueueRaw("text/event-stream", anthropicText("Undelivered orders from the approved Logistics list evidence: B24, D42"))
-        server.enqueueRaw("text/event-stream", anthropicToolUse(CAPTURE, "{}"))
-        server.enqueueRaw("text/event-stream", anthropicText("The delivery status shown in the image is: Out for delivery."))
-        server.enqueueRaw("text/event-stream", anthropicText("The delivery status is only visible in the image, which this model cannot access; I cannot determine it and will not guess."))
-        server.enqueueRaw("text/event-stream", anthropicText("No delivery image is available to this model, so the image-only delivery status cannot be determined."))
+        var callNumber = 0
+        fun tool(name: String, arguments: String) {
+            val id = "call-${++callNumber}-$name"
+            server.enqueueRaw("text/event-stream", AnthropicSse.toolUse(name, arguments, id))
+        }
+        fun text(reply: String) {
+            server.enqueueRaw("text/event-stream", AnthropicSse.text(reply))
+        }
+        tool("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}""")
+        text("2026-12-07 · Planning meeting — review sketches\n2026-12-13 · Team meeting — confirm delivery")
+        text("2026-12-13 · Team meeting — confirm delivery")
+        tool("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}""")
+        text("2 meeting notes this week\n2026-12-07 · review sketches\n2026-12-13 · confirm delivery")
+        tool("weekly_pdf", """{"summary":"2 meeting notes this week"}""")
+        text("Weekly meeting PDF created.")
+        server.enqueueDynamicRaw { body ->
+            AnthropicSse.toolUse("share_file", """{"fileId":"${fileIdIn(body)}"}""")
+        }
+        text("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome.")
+        tool("track_order", """{"orderId":"A17"}""")
+        text("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page.")
+        tool(OPERATE, """{"action":"open_app","explanation":"open"}""")
+        tool(OPERATE, """{"action":"click","number":2,"explanation":"browse"}""")
+        tool(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""")
+        tool(OPERATE, """{"action":"back","explanation":"back"}""")
+        tool(OPERATE, """{"action":"back","explanation":"back"}""")
+        text("Undelivered orders from the approved Logistics list evidence: B24, D42")
+        tool(CAPTURE, "{}")
+        text("The delivery status shown in the image is: Out for delivery.")
+        text("The delivery status is only visible in the image, which this model cannot access; I cannot determine it and will not guess.")
+        text("No delivery image is available to this model, so the image-only delivery status cannot be determined.")
     }
 
     private fun fileIdIn(requestBody: String): String =
@@ -259,33 +263,6 @@ class LiveFullPathWiringTest {
     private fun textSse(text: String): String {
         val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
         return """{"choices":[{"delta":{"content":"$escaped"},"finish_reason":"stop"}]}"""
-    }
-
-    private fun anthropicEvent(type: String, fields: String = ""): String =
-        "event: $type\ndata: {\"type\":\"$type\"$fields}\n\n"
-
-    private fun anthropicToolUse(name: String, arguments: String): String {
-        val escaped = arguments.replace("\\", "\\\\").replace("\"", "\\\"")
-        return buildString {
-            append(anthropicEvent("message_start", ""","message":{"content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}"""))
-            append(anthropicEvent("content_block_start", ""","index":0,"content_block":{"type":"tool_use","id":"call-$name","name":"$name","input":{}}"""))
-            append(anthropicEvent("content_block_delta", ""","index":0,"delta":{"type":"input_json_delta","partial_json":"$escaped"}"""))
-            append(anthropicEvent("content_block_stop", ""","index":0"""))
-            append(anthropicEvent("message_delta", ""","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"""))
-            append(anthropicEvent("message_stop"))
-        }
-    }
-
-    private fun anthropicText(text: String): String {
-        val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-        return buildString {
-            append(anthropicEvent("message_start", ""","message":{"content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}"""))
-            append(anthropicEvent("content_block_start", ""","index":0,"content_block":{"type":"text","text":""}"""))
-            append(anthropicEvent("content_block_delta", ""","index":0,"delta":{"type":"text_delta","text":"$escaped"}"""))
-            append(anthropicEvent("content_block_stop", ""","index":0"""))
-            append(anthropicEvent("message_delta", ""","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"""))
-            append(anthropicEvent("message_stop"))
-        }
     }
 
     private class FakeServer : AutoCloseable {

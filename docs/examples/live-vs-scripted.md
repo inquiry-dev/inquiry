@@ -58,15 +58,12 @@ the endpoint reduced to its host and any header-shaped secret stripped.
 These are listed separately and must not be conflated:
 
 - **Scripted verification** (`SCRIPTED_VERIFICATION`): offline checks of the runner/selection.
-- **Wiring verification** (`WIRING_VERIFICATION`): the full T1–T6 path driven offline against a
-  local fake HTTP server through the same real-tool executors — OpenAI-compatible adapter
-  (`LiveFullPathWiringTest`, full variant, six reports asserted, credential canary absent from
-  reports/Trace/logs, image bytes present only in the capable T6 request), plus the plain-JVM
-  Anthropic wiring tests (`LiveWiringAnthropicTest`, including tool-use). The Anthropic
-  six-path run is skipped under Robolectric: the sandbox truncates the Anthropic adapter's
-  `HttpURLConnection` SSE tool-use stream (direct generate fails *Incomplete* under Robolectric
-  while the identical script passes plain-JVM). This proves wiring only for the paths that run —
-  it is **not** live acceptance.
+- **Wiring verification** (`WIRING_VERIFICATION`): `LiveFullPathWiringTest` drives T1–T6
+  through the real demo tools with each adapter against a local fake HTTP server. For each
+  adapter it checks six reports, recorded approvals, unconfirmed hand-offs, the credential
+  canary's absence from reports and request bodies, and that only the capable T6 request
+  carries the image. `LiveWiringAnthropicTest` also checks on plain JVM that the Notes tool
+  result reaches the second Messages request.
 - **Live acceptance** (`LIVE_ACCEPTANCE`): **NOT yet done.** No real-model run has been performed
   for this ticket; the owner gate (six real-model run logs) remains open. Scripted or wiring
   results must never be reported as Live passing. Real-model acceptance is not done until the
