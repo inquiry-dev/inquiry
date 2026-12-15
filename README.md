@@ -84,6 +84,8 @@ A live network wait is visible as `pendingNetworkWait` in the Task state, record
 
 `TaskLimits.networkWaitTimeoutMillis` defaults to 600,000. On expiry, the saved Task reports `TaskPauseReason.NetworkTimeout` and emits `Paused`. The Task gives up its place. Call `inquiry.resume(id)` explicitly to enqueue the same Task ahead of waiting work. An active Task continues uninterrupted. The resumed Task retains saved tool results and its remaining execution budget. Reading the record or restoring connectivity after expiry leaves it paused. A live handle can still deliver its final result after resume or cancellation.
 
+A Sensitive Screen handoff waits for the User without a deadline by default. To limit that wait, set `TaskLimits.sensitiveHandoffTimeoutMillis` to a positive duration. Expiry ends the Task with `Failed(SensitiveHandoffExpired)` without reading the screen or repeating an action. The handoff deadline and the remaining `totalTimeoutMillis` both survive process restart, and cancellation still applies.
+
 ## Approve a Host Tool
 
 Tap **Edit the December 10 note** in the sample. Check the current text and the proposed change before allowing or rejecting it. The script toggles the pickup time. **Forget saved note approval** removes a remembered Always choice.

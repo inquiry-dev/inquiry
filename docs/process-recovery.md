@@ -8,6 +8,8 @@ The Harness records that a Host Tool started before entering its handler. If the
 
 A network wait that expires preserves the Task's prior exchanges, files, token usage, and remaining run time. If the process stops while a resume request is queued, the next process still shows the saved network pause and waits for explicit resume.
 
+A Task that stops during a Sensitive Screen handoff stays in that handoff after restart. The record keeps only the waiting state, the screen category, the Target App, the remaining run time and any handoff deadline. Field values, tool parameters, screen trees and images are not saved. Resume re-enters the handoff without calling the model, observing the screen or repeating an action. **Continue** re-checks the Task scope, Grant, Target App and current screen. A screen that is still sensitive keeps the handoff open. Any later screen read needs its own one-read approval, and an action approved before the handoff must be read and approved again.
+
 ## Upgrade the SDK with saved Tasks
 
 Keep using the same app-private record directory when upgrading within a major version. Inquiry reads compatible old Tasks and Conversations automatically. Opening history or listing unfinished work never schedules execution. A Task with a supported checkpoint can be resumed explicitly. Inquiry writes the current checkpoint format on the next execution save.
