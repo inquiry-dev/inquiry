@@ -1,0 +1,551 @@
+package io.github.inquirydev.host
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.os.Bundle
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.ScreenshotCapability
+import io.github.inquirydev.TaskHandle
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.UiOperationCapability
+import io.github.inquirydev.ui.UiOperation
+import java.io.IOException
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+
+class LogisticsObservationActivity : Activity() {
+    private val scope = MainScope()
+    private lateinit var inquiry: Inquiry
+    private lateinit var capability: TextView
+    private lateinit var status: TextView
+    private lateinit var settings: Button
+    private lateinit var read: Button
+    private lateinit var operate: Button
+    private lateinit var textOnly: Button
+    private lateinit var cancelRead: Button
+    private lateinit var screenshot: TextView
+    private lateinit var queryScreenshot: () -> ScreenshotCapability
+    private var task: TaskHandle? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        inquiry = Inquiry(this, mapOf(
+            "logistics" to { demoModel(supportsImages = LogisticsScreenshotDemo.installed) },
+            "logistics-text" to { demoModel(supportsImages = false) },
+        ))
+        val target = ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")
+        val trustTarget = {
+            val app = applicationContext
+            app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
+        }
+        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, Color.rgb(20, 102, 125),
+            OPERATE_LOGISTICS_SCREEN, emptySet(), trustTarget)
+        queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry)
+        val gap = (20 * resources.displayMetrics.density).toInt()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(gap, gap, gap, gap)
+        }
+        capability = TextView(this).also(panel::addView)
+        screenshot = TextView(this).also(panel::addView)
+        settings = Button(this).apply {
+            text = "Open accessibility settings"
+            setOnClickListener {
+                if (!UiOperation.openSettings(this@LogisticsObservationActivity)) {
+                    status.text = "Accessibility settings are unavailable."
+                }
+            }
+        }.also(panel::addView)
+        read = Button(this).apply {
+            text = "Read logistics screen"
+            setOnClickListener { readScreen(false) }
+        }.also(panel::addView)
+        operate = Button(this).apply {
+            text = "Operate orders demo (T5)"
+            setOnClickListener { operateOrders() }
+        }.also(panel::addView)
+        textOnly = Button(this).apply {
+            text = "Read with text-only model"
+            visibility = if (LogisticsScreenshotDemo.installed) View.VISIBLE else View.GONE
+            setOnClickListener { readScreen(true) }
+        }.also(panel::addView)
+        cancelRead = Button(this).apply {
+            text = "Cancel read"
+            setOnClickListener { task?.let { handle -> scope.launch { inquiry.cancel(handle.id) } } }
+        }.also(panel::addView)
+        panel.addView(Button(this).apply {
+            text = "Forget logistics grant"
+            setOnClickListener {
+                scope.launch {
+                    try {
+                        inquiry.authorizations.list().filter { it.targetPackage == LOGISTICS_FIXTURE }
+                            .forEach { inquiry.authorizations.revoke(it.id) }
+                        status.text = "The logistics grant has been cleared."
+                    } catch (_: IOException) {
+                        status.text = "The logistics grant could not be updated."
+                    }
+                }
+            }
+        })
+        status = TextView(this).also(panel::addView)
+        setContentView(ScrollView(this).apply { addView(panel) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        inquiry.tools.hostUi.attach(this)
+        updateCapability()
+    }
+
+    override fun onPause() {
+        inquiry.tools.hostUi.detach(this)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        // The demo Task is local to this screen. Cancel its consent and any in-flight read.
+        task?.let { handle -> MainScope().launch { inquiry.cancel(handle.id) } }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun updateCapability() {
+        val state = UiOperationCapability.query(this)
+        capability.text = when (state) {
+            UiOperationCapability.NotInstalled -> "The optional reader is absent."
+            UiOperationCapability.Unsupported -> "The reader requires Android 11 and a non-Play build."
+            UiOperationCapability.Disabled -> "Enable Inquiry Screen Reader to read the synthetic demo."
+            UiOperationCapability.Available -> "The reader is enabled. Install the matching Inquiry Logistics demo."
+        }
+        settings.isEnabled = state == UiOperationCapability.Disabled
+        read.isEnabled = state == UiOperationCapability.Available && task == null
+        operate.isEnabled = read.isEnabled
+        textOnly.isEnabled = read.isEnabled
+        cancelRead.isEnabled = task != null
+        screenshot.text = when (val capture = queryScreenshot()) {
+            ScreenshotCapability.NotInstalled -> "Screenshots are not installed."
+            is ScreenshotCapability.Unsupported -> capture.reason
+            ScreenshotCapability.Initializing -> "Preparing on-device screenshot checks."
+            ScreenshotCapability.Ready -> "Checked screenshots are available on request."
+            is ScreenshotCapability.Unavailable -> capture.reason
+        }
+    }
+
+    private fun operateOrders() {
+        if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
+        val tools = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)
+        val request = TaskRequest(
+            "Find the synthetic orders that are not delivered. Open the orders list, " +
+                "search for the not delivered ones, and return the full list to the Host app.",
+            "logistics",
+            integrations = tools,
+            allowedApps = setOf(LOGISTICS_FIXTURE),
+            targetApps = tools.associateWith { LOGISTICS_FIXTURE },
+        )
+        val handle = inquiry.submit(request)
+        task = handle
+        status.text = "Waiting for the operation to finish. Approve each action in the overlay over Logistics."
+        updateCapability()
+        scope.launch {
+            val result = handle.awaitResult()
+            status.text = when (result) {
+                is TaskResult.Completed -> result.text
+                TaskResult.Cancelled -> "The operation was cancelled after the current single action."
+                else -> "The operation ended."
+            }
+            task = null
+            updateCapability()
+        }
+    }
+
+    private fun readScreen(textOnly: Boolean) {
+        if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
+        val model = if (textOnly) "logistics-text" else "logistics"
+        val tools = if (LogisticsScreenshotDemo.installed && !textOnly) {
+            setOf(READ_LOGISTICS_SCREEN, CAPTURE_LOGISTICS_SCREEN)
+        } else setOf(READ_LOGISTICS_SCREEN)
+        val request = TaskRequest("Read the current synthetic logistics screen.", model,
+            integrations = tools,
+            allowedApps = setOf(LOGISTICS_FIXTURE),
+            targetApps = tools.associateWith { LOGISTICS_FIXTURE })
+        val handle = inquiry.submit(request)
+        task = handle
+        status.text = "Waiting for the read to finish."
+        updateCapability()
+        scope.launch {
+            val result = handle.awaitResult()
+            status.text = when (result) {
+                is TaskResult.Completed -> result.text
+                TaskResult.Cancelled -> "The read was cancelled."
+                else -> "The read ended."
+            }
+            task = null
+            updateCapability()
+        }
+    }
+}
+
+/**
+ * Scripted T5 sequence driven only by numbered lines of approved tree evidence.
+ * The undelivered list is parsed from order/status pairs in those trees, never
+ * assumed. Sign-in and verification screens are handed to the User by the SDK;
+ * this model never enters credentials or acts on a sensitive screen.
+ */
+private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutput) -> Unit) {
+    val hostPackages = setOf(
+        "io.github.inquirydev.host",
+        "io.github.inquirydev.host.automation",
+        "io.github.inquirydev.host.full",
+    )
+    val history = request.history
+    val usedIds = history.map { it.call.id }.toSet()
+    fun nextId(tool: String): String {
+        var n = history.count { it.call.name == tool } + 1
+        var id = "t5-$tool-$n"
+        while (id in usedIds) { n++; id = "t5-$tool-$n" }
+        return id
+    }
+    fun act(args: String) = ModelOutput.Call(ToolCall(nextId(OPERATE_LOGISTICS_SCREEN), OPERATE_LOGISTICS_SCREEN, args))
+    fun readCall() = ModelOutput.Call(
+        ToolCall(nextId(READ_LOGISTICS_SCREEN), READ_LOGISTICS_SCREEN,
+            """{"explanation":"I need a fresh numbered Logistics screen from the latest approved observation to continue."}"""),
+    )
+    fun field(exchange: io.github.inquirydev.ToolExchange?, key: String): String? =
+        (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
+    fun treeOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "tree")
+    fun statusOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "status")
+    fun actionOf(exchange: io.github.inquirydev.ToolExchange?): String? =
+        exchange?.takeIf { it.call.name == OPERATE_LOGISTICS_SCREEN }
+            ?.let { Regex(""""action"\s*:\s*"([a-z_]+)"""").find(it.call.arguments)?.groupValues?.get(1) }
+
+    fun entriesOf(tree: String): List<Pair<Int, String>> = tree.lineSequence().mapNotNull { line ->
+        val match = Regex("""^\s*(\d+)\s+[^:]+:\s+(.*?)\s*\[[^\]]*\]\s*$""").matchEntire(line) ?: return@mapNotNull null
+        val number = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+        number to match.groupValues[2].trim()
+    }.toList()
+
+    data class OrdersEvidence(val complete: Boolean, val undelivered: List<String>)
+
+    fun ordersEvidence(tree: String): OrdersEvidence {
+        val entries = entriesOf(tree)
+        val undelivered = mutableListOf<String>()
+        var complete = entries.isNotEmpty()
+        // Numbered rows must be a contiguous, duplicate-free sequence and every
+        // numbered line must parse; a malformed or missing later row makes the
+        // whole list evidence incomplete rather than silently shorter.
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) complete = false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) complete = false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) complete = false
+        }
+        val seenIds = mutableSetOf<String>()
+        for ((index, entry) in entries.withIndex()) {
+            val isStatus = entry.second == "Delivered" || entry.second == "Not delivered"
+            if (isStatus) {
+                val prev = entries.getOrNull(index - 1)?.second
+                if (prev == null || !prev.startsWith("Order ")) complete = false
+                continue
+            }
+            if (!entry.second.startsWith("Order ")) continue
+            val id = Regex("""Order ([A-Za-z0-9]+)""").matchEntire(entry.second)?.groupValues?.get(1)
+            if (id == null) { complete = false; continue }
+            if (!seenIds.add(id)) complete = false
+            when (entries.getOrNull(index + 1)?.second) {
+                "Not delivered" -> undelivered += id
+                "Delivered" -> Unit
+                else -> complete = false
+            }
+        }
+        if (entries.none { it.second.startsWith("Order ") }) complete = false
+        return OrdersEvidence(complete, undelivered)
+    }
+
+    fun isSensitiveLabel(label: String): Boolean =
+        label == "Sign in" || label == "Verify your sign-in" || label == "Demo account" ||
+            label == "Verification complete" || label.contains("Verification code")
+
+    fun boolField(exchange: io.github.inquirydev.ToolExchange?, key: String): Boolean? =
+        (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
+            ?.toBooleanStrictOrNull()
+
+    // A Back only counts as successful on positive metadata: acted status with
+    // accepted and executed both explicitly true. Missing or contradictory
+    // metadata is unknown, never success.
+    fun successfulActed(exchange: io.github.inquirydev.ToolExchange?): Boolean =
+        statusOf(exchange) == "acted" && boolField(exchange, "accepted") == true &&
+            boolField(exchange, "executed") == true
+
+    // Positive fresh evidence for one more Back: the tree returned by the
+    // successful first Back itself shows the safe, in-scope Logistics home
+    // screen (same fixture package in foreground and header, Browse orders
+    // present, no sensitive or orders content, well-formed numbered rows).
+    fun isSafeLogisticsHome(tree: String?, foreground: String?): Boolean {
+        if (foreground != LOGISTICS_FIXTURE || tree == null) return false
+        val header = tree.lineSequence().firstOrNull { it.isNotBlank() } ?: return false
+        if (!header.contains("($LOGISTICS_FIXTURE)")) return false
+        val entries = entriesOf(tree)
+        if (entries.isEmpty()) return false
+        val numbers = entries.map { it.first }
+        if (numbers.distinct().size != numbers.size) return false
+        if (numbers.zipWithNext().any { (a, b) -> b != a + 1 }) return false
+        val parsedNumbers = numbers.toSet()
+        for (line in tree.lineSequence()) {
+            val numbered = Regex("""^\s*(\d+)\s+.*$""").matchEntire(line) ?: continue
+            if (numbered.groupValues[1].toIntOrNull() !in parsedNumbers) return false
+        }
+        val labels = entries.map { it.second }
+        if (labels.any(::isSensitiveLabel)) return false
+        if ("Browse orders" !in labels) return false
+        if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) return false
+        return true
+    }
+
+    // Collect list evidence in order. A tree returned by (or after) a search type
+    // action is the filtered list; earlier orders trees are the mixed list.
+    var mixed: OrdersEvidence? = null
+    var filtered: OrdersEvidence? = null
+    var mixedIncomplete = false
+    var filteredIncomplete = false
+    var seenType = false
+    for (exchange in history) {
+        if (actionOf(exchange) == "type") seenType = true
+        val tree = treeOf(exchange) ?: continue
+        if (statusOf(exchange) !in setOf("acted", "observed")) continue
+        val evidence = ordersEvidence(tree)
+        val labels = entriesOf(tree).map { it.second }
+        val ordersLike = labels.any { it.startsWith("Order ") } || "Orders" in labels ||
+            "Search orders" in labels
+        if (!ordersLike) continue
+        // A later incomplete/malformed orders tree blocks any list claim until
+        // a complete tree supersedes it; it never falls back to an earlier list.
+        if (seenType) {
+            if (evidence.complete) { filtered = evidence; filteredIncomplete = false }
+            else filteredIncomplete = true
+        } else {
+            if (evidence.complete) { mixed = evidence; mixedIncomplete = false }
+            else mixedIncomplete = true
+        }
+    }
+    val searched = history.any { actionOf(it) == "type" && statusOf(it) == "acted" }
+    val inconsistent = mixed != null && filtered != null &&
+        mixed.undelivered.toSet() != filtered.undelivered.toSet()
+    val undelivered: List<String>? = when {
+        inconsistent -> null
+        filteredIncomplete -> null
+        mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
+        mixed != null -> mixed.undelivered
+        filtered != null && searched -> filtered.undelivered
+        else -> null
+    }
+    val backCount = history.count { actionOf(it) == "back" }
+    val last = history.lastOrNull()
+    val lastStatus = statusOf(last)
+    val lastAction = actionOf(last)
+    val lastForeground = field(last, "foreground")
+
+    fun listText(): String = if (undelivered == null) {
+        "No undelivered list is reported from incomplete or conflicting approved Logistics evidence."
+    } else {
+        "Undelivered orders from the approved Logistics list evidence: " +
+            undelivered.joinToString(", ").ifEmpty { "(none)" }
+    }
+
+    fun returnFallback(reason: String): ModelOutput.Text = ModelOutput.Text(
+        "${listText()}\n$reason A confirmed return to the Host app could not be confirmed from the latest " +
+            "evidence${lastForeground?.let { " (foreground: $it)" } ?: ""}. " +
+            "Return to the Inquiry Logistics Reader yourself to review this result.",
+    )
+
+    fun backCall() = act("""{"action":"back","explanation":"I will go back from Logistics toward the Host app now that the undelivered list is complete."}""")
+
+    val output: ModelOutput = when {
+        last == null -> act("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""")
+
+        // Return phase: a further Back is issued only on positive fresh evidence
+        // (successful first Back whose own tree is the safe Logistics home
+        // screen). Every other latest state -- uncertain or missing foreground
+        // or metadata, waiting_for_user, declined/failed transitions, sensitive
+        // or non-home trees -- stops with the manual fallback and no action.
+        lastAction == "back" -> when {
+            undelivered != null && !inconsistent && successfulActed(last) &&
+                lastForeground in hostPackages -> ModelOutput.Text(
+                "${listText()}\nReturned to the Host app: the latest action reported foreground " +
+                    "$lastForeground (foreground evidence: $lastForeground).",
+            )
+            undelivered != null && !inconsistent && backCount == 1 && successfulActed(last) &&
+                isSafeLogisticsHome(treeOf(last), lastForeground) -> backCall()
+            else -> returnFallback(
+                when (lastStatus) {
+                    "rejected" -> "The return action was declined by the User (rejected), so no further Back was issued."
+                    "cancelled" -> "The return action was cancelled, so no further Back was issued."
+                    "waiting_for_user" -> "The return action is waiting for the User personally, so no further Back was issued. " +
+                        "I will not automate or read a sign-in, verification, or other sensitive screen."
+                    null -> "The latest Back evidence is missing status metadata, so no further Back was issued."
+                    else -> "No further Back was issued because the latest evidence (status=$lastStatus) does not positively " +
+                        "show a successful first Back landing on the safe Logistics home screen."
+                },
+            )
+        }
+
+        lastStatus == "stale_number" -> readCall()
+
+        lastStatus == "rejected" -> ModelOutput.Text(
+            "The operation stopped because the User declined the action (rejected). " +
+                "No undelivered list is reported, because the latest approved evidence is incomplete.",
+        )
+        lastStatus == "cancelled" -> ModelOutput.Text(
+            "The operation stopped because it was cancelled after the current single action. " +
+                "No undelivered list is reported from incomplete evidence.",
+        )
+        lastStatus == "unreadable" -> ModelOutput.Text(
+            "The operation stopped because the current Logistics screen could not be read (unreadable). " +
+                "I will not guess its contents or report an undelivered list from it.",
+        )
+        lastStatus == "unexpected_screen" -> ModelOutput.Text(
+            "The operation stopped because the visible screen was unexpected (unexpected_screen), " +
+                "outside the expected Logistics demo. No order detail or list is reported from it.",
+        )
+        // A launched-only open_app whose handoff already completed reports the launch
+        // honestly (status=launched, executed=false, no tree): resume once via a fresh
+        // read, which re-checks sensitivity, Grant and takes its own one-read approval.
+        // Continue alone released no tree, and the app is never launched a second time.
+        (lastStatus == "launched" || lastStatus == "waiting_for_user") &&
+            field(last, "handoff") == "completed" &&
+            boolField(last, "launched") == true -> readCall()
+        lastStatus == "waiting_for_user" -> ModelOutput.Text(
+            "The operation is paused at a screen that needs the User personally. " +
+                "I will not automate or read a sign-in, verification, or other sensitive screen. " +
+                "Complete that step yourself, return to the Host app reader, and tap Continue so the SDK " +
+                "performs a fresh check before anything continues.",
+        )
+        lastStatus != null && lastStatus !in setOf("acted", "observed") -> ModelOutput.Text(
+            "The operation could not continue from the latest approved evidence (status=$lastStatus). " +
+                "No undelivered list is reported from incomplete evidence.",
+        )
+        lastStatus == null -> ModelOutput.Text(
+            "The operation could not continue because the latest evidence is missing its status metadata. " +
+                "No undelivered list is reported from incomplete evidence, and no further action was taken.",
+        )
+
+        else -> {
+            val tree = treeOf(last)
+            if (tree == null) {
+                // An executed action (for example Browse orders landing on the
+                // sensitive sign-in screen) returns no tree. Re-read so the SDK
+                // can hand a sensitive screen to the User and resume safely.
+                readCall()
+            } else {
+                val entries = entriesOf(tree)
+                val labels = entries.map { it.second }
+                val sensitive = labels.any(::isSensitiveLabel)
+                val browse = entries.firstOrNull { it.second == "Browse orders" }
+                val searchField = entries.firstOrNull { it.second == "Search orders" }
+                val searchButton = entries.firstOrNull { it.second == "Search" }
+                val isOrders = "Orders" in labels || searchField != null
+                val currentEvidence = ordersEvidence(tree)
+                val currentUndelivered = when {
+                    inconsistent || filteredIncomplete -> null
+                    mixedIncomplete -> if (filtered != null && searched) filtered.undelivered else null
+                    mixed != null -> mixed.undelivered
+                    searched && currentEvidence.complete -> currentEvidence.undelivered
+                    !searched && currentEvidence.complete -> currentEvidence.undelivered
+                    else -> null
+                }
+                when {
+                    sensitive -> ModelOutput.Text(
+                        "The latest screen is a sign-in or verification screen that needs the User personally. " +
+                            "I will not automate or read it. Complete sign in yourself in Logistics, then return " +
+                            "to the Host app reader and tap Continue so the SDK performs a fresh check.",
+                    )
+                    inconsistent -> ModelOutput.Text(
+                        "The mixed and searched Logistics lists disagree, so the undelivered list is not " +
+                            "reported from inconsistent evidence.",
+                    )
+                    isOrders && !searched && searchField != null && searchButton != null -> act(
+                        """{"action":"type","number":${searchField.first},"submit_number":${searchButton.first},"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search as one combined approved action."}""",
+                    )
+                    isOrders && currentUndelivered != null -> backCall()
+                    isOrders -> ModelOutput.Text(
+                        "The latest orders list is incomplete (an order row has no following status), so no " +
+                            "undelivered list is guessed from it.",
+                    )
+                    browse != null -> act(
+                        """{"action":"click","number":${browse.first},"explanation":"I will open Orders from the Logistics home screen."}""",
+                    )
+                    else -> ModelOutput.Text(
+                        "The latest approved Logistics screen is neither the home screen with Browse orders " +
+                            "nor the orders list, so the operation stops here without guessing an outcome.",
+                    )
+                }
+            }
+        }
+    }
+    emit(output)
+}
+
+private const val LOGISTICS_FIXTURE = "dev.inquiry.logistics"
+internal const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
+internal const val OPERATE_LOGISTICS_SCREEN = "operate_logistics_screen"
+internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
+
+internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
+    override val supportsImages = supportsImages
+
+    override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        if (request.tools.any { it.name == OPERATE_LOGISTICS_SCREEN } &&
+            request.instruction.contains("not delivered", ignoreCase = true)
+        ) {
+            operateDemo(request, emit)
+            return TokenUsage(0, 0)
+        }
+        if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
+            emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
+                """{"explanation":"I need the visible delivery details to answer your request."}""")))
+        } else {
+            val exchange = request.history.lastOrNull()
+            val result = exchange?.result?.value as? JsonObject
+            val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
+            val status = result?.get("status")?.jsonPrimitive?.contentOrNull
+            if (status == "unreadable" && request.history.last().call.name == READ_LOGISTICS_SCREEN &&
+                request.tools.any { it.name == CAPTURE_LOGISTICS_SCREEN }
+            ) {
+                emit(ModelOutput.Call(ToolCall("capture", CAPTURE_LOGISTICS_SCREEN, "{}")))
+                return TokenUsage(0, 0)
+            }
+            val response = when {
+                status == "screenshot_observed" && request.images.size == 1 ->
+                    "The scripted model received a checked screenshot. It does not interpret the delivery status."
+                status == "screenshot_observed" -> "The screenshot was unavailable to the model."
+                tree != null -> exchange.userAnswer?.let { "${it.text}\n$tree" } ?: tree
+                else -> when (status) {
+                    "unreadable" -> "The delivery status could not be read from the available screen data."
+                    "unexpected_screen" -> "The visible screen was outside the expected logistics demo."
+                    "cancelled", "rejected" -> "The read was cancelled."
+                    else -> "The reader or matching demo is unavailable."
+                }
+            }
+            emit(ModelOutput.Text(response))
+        }
+        return TokenUsage(0, 0)
+    }
+}

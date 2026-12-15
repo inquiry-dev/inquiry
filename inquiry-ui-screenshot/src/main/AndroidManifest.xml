@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <service android:name="io.github.inquirydev.ui.ScreenObservationService">
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/inquiry_ui_screenshot_observer"
+                tools:replace="android:resource" />
+            <meta-data
+                android:name="io.github.inquirydev.ui.screenshot"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,21 @@
+// Compare two builds of the same Automation variant. Each pair uses identical
+// app sources, application ID and signing configuration.
+gradle.beforeProject { project ->
+    if (project.path != ':host-app') return
+    project.plugins.withId('com.android.application') {
+        def abi = project.providers.gradleProperty('ocrMeasurementAbi').getOrElse('arm64-v8a')
+        if (!(abi in ['arm64-v8a', 'x86_64'])) {
+            throw new GradleException('Select arm64-v8a or x86_64 for OCR size measurement')
+        }
+        project.androidComponents.finalizeDsl { android ->
+            android.productFlavors.named('automation') {
+                ndk.abiFilters.clear()
+                ndk.abiFilters.add(abi)
+            }
+            if (project.providers.gradleProperty('ocrMeasurementWithScreenshot').isPresent()) {
+                project.dependencies.add('automationImplementation',
+                    project.dependencies.project(path: ':inquiry-ui-screenshot'))
+            }
+        }
+    }
+}

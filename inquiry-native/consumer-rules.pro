@@ -1,0 +1,2 @@
+-keep class io.github.inquirydev.nativebridge.NativeBridge { *; }
+-keep class io.github.inquirydev.nativebridge.NativeTaskBridge { *; }
