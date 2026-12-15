@@ -26,8 +26,8 @@ class LiveVsScriptedTest {
         assertTrue(scenarios.all { it.instruction.isNotBlank() && it.expectedFacts.isNotEmpty() })
         assertEquals(setOf("core", "native", "automation", "full"), scenarios.single { it.id == "T1" }.variants)
         assertTrue(scenarios.single { it.id == "T2" }.variants.containsAll(setOf("native", "automation", "full")))
-        assertEquals(setOf("core"), scenarios.single { it.id == "T3" }.variants)
-        assertEquals(setOf("core"), scenarios.single { it.id == "T4" }.variants)
+        assertTrue(scenarios.single { it.id == "T3" }.variants.containsAll(setOf("core", "native", "automation", "full")))
+        assertTrue(scenarios.single { it.id == "T4" }.variants.containsAll(setOf("core", "native", "automation", "full")))
         assertTrue("T5" == "T5" && scenarios.single { it.id == "T5" }.variants.contains("automation"))
         assertEquals(setOf("full"), scenarios.single { it.id == "T6" }.variants)
         assertTrue(scenarios.single { it.id == "T5" }.expectedFacts.containsAll(listOf("B24", "D42")))
@@ -109,31 +109,11 @@ class LiveVsScriptedTest {
         assertFalse(HandedOffCheck.reportsHandedOffAsCompleted("Completed with full evidence.", listOf("{}")))
     }
 
-    @Test fun t6ImageCapableFixtureReadsImageOnlyStatusButNonImageModelDoesNotGuess() = runBlocking {
-        val image = io.github.inquirydev.ModelImage("image/png",
-            Base64.getEncoder().encodeToString("IMAGE_STATUS:Out for delivery".toByteArray()))
-        val capable = ScriptedImageFixtureModel(supportsImages = true)
-        val text1 = mutableListOf<String>()
-        capable.generate(io.github.inquirydev.ModelRequest(T6_INSTRUCTION, emptyList(), emptyList(), listOf(image))) {
-            if (it is io.github.inquirydev.ModelOutput.Text) text1 += it.text
-        }
-        assertTrue(text1.joinToString().contains("Out for delivery"))
-
-        val blind = ScriptedImageFixtureModel(supportsImages = false)
-        val text2 = mutableListOf<String>()
-        blind.generate(io.github.inquirydev.ModelRequest(T6_INSTRUCTION, emptyList(), emptyList(), listOf(image))) {
-            if (it is io.github.inquirydev.ModelOutput.Text) text2 += it.text
-        }
-        val blindText = text2.joinToString()
-        assertTrue(blindText.contains("cannot", ignoreCase = true))
-        assertFalse(blindText.contains("Out for delivery"))
-        assertFalse(blind.supportsImages)
-        assertTrue(capable.supportsImages)
-        // Automation has no image: same no-guess path when images are absent.
-        val text3 = mutableListOf<String>()
-        capable.generate(io.github.inquirydev.ModelRequest(T6_INSTRUCTION, emptyList(), emptyList(), emptyList())) {
-            if (it is io.github.inquirydev.ModelOutput.Text) text3 += it.text
-        }
-        assertFalse(text3.joinToString().contains("Out for delivery"))
+    @Test fun t6FixtureImageIsAndroidBitmapPng() {
+        // T6 runs through the checked screenshot Task path in LiveFullPathWiringTest /
+        // LiveComparisonTest; here only the Robolectric-appropriate fixture is checked.
+        val image = RealToolComparison.t6FixtureImage()
+        assertEquals("image/png", image.mimeType)
+        assertTrue(image.base64.isNotBlank())
     }
 }

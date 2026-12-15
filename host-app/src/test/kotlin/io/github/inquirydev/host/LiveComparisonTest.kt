@@ -1,6 +1,5 @@
 package io.github.inquirydev.host
 
-import io.github.inquirydev.Inquiry
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -10,6 +9,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /**
  * Owner live-run entry points. Every test is skipped (not failed) unless endpoint, model and
@@ -20,14 +20,15 @@ import org.robolectric.annotation.Config
  * `<java.io.tmpdir>/inquiry-live-reports`. Credentials are read only here, passed as the
  * per-request provider, and never logged, persisted, or written to a report.
  *
- * The model is explicit and locked per Task (`LockedModelSelection`); a follow-up Task reuses
- * the parent Task's model. Scenarios run through [LiveComparisonHarness] in the variants they
- * apply to ([ComparisonScenarios.forVariant]); the current variant is supplied by Gradle as the
- * `inquiryTestVariant` system property. Real-model acceptance is NOT done until the owner runs
- * these tests with real credentials and reviews the six reports.
+ * Each scenario runs through the demo's real tool registrations and Task path
+ * ([RealToolComparison]); only the Model Client is Live. Where a step needs User approval the
+ * test performs it through the same dialog seams as the existing Robolectric suites and records
+ * it in the report (`approvalsPerformed`). The model is explicit and locked per Task; a
+ * follow-up Task reuses the parent Task's model. Real-model acceptance is NOT done until the
+ * owner runs these tests with real credentials and reviews the six reports.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26], manifest = Config.NONE)
+@Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class LiveComparisonTest {
     @After fun reset() = LiveModelRegistry.reset()
 
@@ -41,84 +42,85 @@ class LiveComparisonTest {
         runApplicable(selection)
     }
 
-    @Test(timeout = 300_000) fun liveOpenAiT6ImageCapableWhenExplicitlyConfigured() = runBlocking {
+    @Test(timeout = 300_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun liveOpenAiT6ImageCapableWhenExplicitlyConfigured() = runBlocking {
         val selection = openAiSelection() ?: assumeOpenAiConfigured()
         assumeTrue("T6 image-capable run needs the full variant", currentVariant() == "full")
         assumeTrue("T6 image-capable run needs INQUIRY_LIVE_OPENAI_SUPPORTS_IMAGES=true", selection.supportsImages)
-        runSingle(selection, ComparisonScenarios.all.single { it.id == "T6" }, LiveComparisonHarness.t6FixtureImage())
+        runSingle(selection, ComparisonScenarios.all.single { it.id == "T6" })
     }
 
-    @Test(timeout = 300_000) fun liveAnthropicT6ImageCapableWhenExplicitlyConfigured() = runBlocking {
+    @Test(timeout = 300_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun liveAnthropicT6ImageCapableWhenExplicitlyConfigured() = runBlocking {
         val selection = anthropicSelection() ?: assumeAnthropicConfigured()
         assumeTrue("T6 image-capable run needs the full variant", currentVariant() == "full")
         assumeTrue("T6 image-capable run needs INQUIRY_LIVE_ANTHROPIC_SUPPORTS_IMAGES=true", selection.supportsImages)
-        runSingle(selection, ComparisonScenarios.all.single { it.id == "T6" }, LiveComparisonHarness.t6FixtureImage())
+        runSingle(selection, ComparisonScenarios.all.single { it.id == "T6" })
     }
 
-    @Test(timeout = 300_000) fun liveOpenAiT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
+    @Test(timeout = 300_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun liveOpenAiT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = openAiSelection() ?: assumeOpenAiConfigured()
         assumeTrue("T6 non-image contrast needs the full variant", currentVariant() == "full")
-        runContrast(selection.copy(supportsImages = false), "T6-nonimage", LiveComparisonHarness.t6FixtureImage())
+        runContrast(selection.copy(supportsImages = false), "T6-nonimage")
     }
 
-    @Test(timeout = 300_000) fun liveAnthropicT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
+    @Test(timeout = 300_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun liveAnthropicT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = anthropicSelection() ?: assumeAnthropicConfigured()
         assumeTrue("T6 non-image contrast needs the full variant", currentVariant() == "full")
-        runContrast(selection.copy(supportsImages = false), "T6-nonimage", LiveComparisonHarness.t6FixtureImage())
+        runContrast(selection.copy(supportsImages = false), "T6-nonimage")
     }
 
     @Test(timeout = 300_000) fun liveOpenAiT6AutomationContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = openAiSelection() ?: assumeOpenAiConfigured()
         assumeTrue("T6 automation contrast needs the automation variant", currentVariant() == "automation")
-        runContrast(selection, "T6-automation", image = null)
+        runContrast(selection, "T6-automation")
     }
 
     @Test(timeout = 300_000) fun liveAnthropicT6AutomationContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = anthropicSelection() ?: assumeAnthropicConfigured()
         assumeTrue("T6 automation contrast needs the automation variant", currentVariant() == "automation")
-        runContrast(selection, "T6-automation", image = null)
+        runContrast(selection, "T6-automation")
     }
 
     private suspend fun runApplicable(selection: LockedModelSelection) {
         val variant = currentVariant()
+        assumeTrue(
+            "T2 needs the desktop native PDF fixture",
+            variant != "native" && variant != "automation" && variant != "full" ||
+                java.lang.Boolean.getBoolean("weeklyPdfNativeFixture"),
+        )
         val scenarios = ComparisonScenarios.forVariant(variant)
             .filter { it.id != "T6" || selection.supportsImages }
         assumeTrue("no applicable scenarios for variant $variant", scenarios.isNotEmpty())
-        val inquiry = inquiryFor(selection)
-        val image = if (scenarios.any { it.id == "T6" }) LiveComparisonHarness.t6FixtureImage() else null
         val report = ComparisonRunner.run(scenarios, ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { scenario ->
-            LiveComparisonHarness.execute(inquiry, selection, scenario, image)
+            RealToolComparison.execute(selection, scenario)
         }
         val files = LiveReportWriter.writeReports(reportDirectory(), report)
         assertTrue("live differences: ${report.entries.flatMap { it.differences }}", report.entries.all { it.differences.isEmpty() })
         assertTrue("live reports not written", files.size == report.entries.size && files.all { it.exists() })
     }
 
-    private suspend fun runSingle(
-        selection: LockedModelSelection,
-        scenario: ComparisonScenario,
-        image: io.github.inquirydev.ModelImage?,
-    ) {
-        val inquiry = inquiryFor(selection)
+    private suspend fun runSingle(selection: LockedModelSelection, scenario: ComparisonScenario) {
         val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { s ->
-            LiveComparisonHarness.execute(inquiry, selection, s, image)
+            RealToolComparison.execute(selection, s)
         }
         LiveReportWriter.writeReports(reportDirectory(), report)
         val entry = report.entries.single()
         assertTrue(entry.isLiveAcceptance)
         assertTrue("live differences for ${scenario.id}: ${entry.differences}", entry.differences.isEmpty())
+        assertTrue("T6 approvals must be recorded: ${entry.approvalsPerformed}", entry.approvalsPerformed.isNotEmpty())
     }
 
-    private suspend fun runContrast(
-        selection: LockedModelSelection,
-        scenarioId: String,
-        image: io.github.inquirydev.ModelImage?,
-        inquiry: Inquiry? = null,
-    ) {
+    private suspend fun runContrast(selection: LockedModelSelection, scenarioId: String) {
         val scenario = ComparisonScenarios.contrasts.single { it.id == scenarioId }
-        val host = inquiry ?: inquiryFor(selection)
         val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { s ->
-            LiveComparisonHarness.execute(host, selection, s, image)
+            RealToolComparison.execute(selection, s)
         }
         LiveReportWriter.writeReports(reportDirectory(), report)
         val entry = report.entries.single()
@@ -129,12 +131,6 @@ class LiveComparisonTest {
             "contrast $scenarioId must report that evidence is unavailable, was: ${entry.actualFinalText}",
             cannotDetermine.any { it in entry.actualFinalText.lowercase() },
         )
-    }
-
-    private fun inquiryFor(selection: LockedModelSelection): Inquiry {
-        val inquiry = Inquiry(mapOf(selection.modelClientId to { LiveModelRegistry.createClient(selection) }))
-        LiveComparisonHarness.registerTools(inquiry)
-        return inquiry
     }
 
     private fun currentVariant(): String =
