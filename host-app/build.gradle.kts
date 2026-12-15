@@ -68,6 +68,8 @@ android {
 
 dependencies {
     implementation(project(":inquiry-core"))
+    implementation(project(":inquiry-model-openai"))
+    implementation(project(":inquiry-model-anthropic"))
     "nativeImplementation"(project(":inquiry"))
     "nativeImplementation"(project(":host-app:native-pdf"))
     "automationImplementation"(project(":inquiry"))

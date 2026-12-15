@@ -12,8 +12,11 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import io.github.inquirydev.AnswerResult
 import io.github.inquirydev.HostUiKind
@@ -91,6 +94,30 @@ class MainActivity : Activity() {
         val intro = label(16f).apply {
             text = "Search or summarize the demo week (Dec 7–13, 2026), or run an offline echo."
         }
+        // Explicit per-Task model choice; captured at submit and locked into that TaskRequest.
+        val modelOptions = listOf(
+            "Scripted" to ComparisonModelKind.SCRIPTED,
+            "Live (OpenAI-compatible)" to ComparisonModelKind.LIVE_OPENAI,
+            "Live (Anthropic)" to ComparisonModelKind.LIVE_ANTHROPIC,
+        )
+        val modelSelection = Spinner(this).apply {
+            id = R.id.model_selection
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, modelOptions.map { it.first })
+            form.addView(this)
+        }
+        val modelAvailability = label(14f, R.id.model_availability)
+        fun selectedModel(): LockedModelSelection =
+            LiveModelRegistry.selection(modelOptions[modelSelection.selectedItemPosition.coerceAtLeast(0)].second)
+        fun refreshModelAvailability() {
+            val selection = selectedModel()
+            modelAvailability.text = LiveModelRegistry.unavailableReason(selection)
+                ?: "Selected model: ${selection.modelClientId} (locked for the next Task)"
+        }
+        modelSelection.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = refreshModelAvailability()
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        refreshModelAvailability()
         val find = Button(this).apply {
             id = R.id.find_meetings
             text = FIND_MEETINGS
@@ -317,6 +344,7 @@ class MainActivity : Activity() {
             shareSample?.isEnabled = enabled
             failureScenarios.isEnabled = enabled
             resetScenarios.isEnabled = enabled
+            modelSelection.isEnabled = enabled
         }
         fun showTask(id: String) {
             if (taskId == id && taskObservation?.isActive == true) return
@@ -576,7 +604,8 @@ class MainActivity : Activity() {
             enableSubmission(false)
             result.text = ""
             screen.launch {
-                val request = TaskRequest(LAST_MEETING, SCRIPTED, disabledHostTools = setOf("search_notes"))
+                val parentModel = inquiry.record(parent)?.request?.modelClientId ?: SCRIPTED
+                val request = TaskRequest(LAST_MEETING, parentModel, disabledHostTools = setOf("search_notes"))
                 val outcome = inquiry.followUp(parent, request)
                 when (outcome) {
                     is FollowUpResult.Started -> showTask(outcome.task.id)
@@ -685,7 +714,13 @@ class MainActivity : Activity() {
                 instruction.error = "Enter an instruction"
                 return@setOnClickListener
             }
-            showTask(inquiry.submit(TaskRequest(instruction = input, modelClientId = SCRIPTED)).id)
+            val locked = selectedModel()
+            val unavailable = LiveModelRegistry.unavailableReason(locked)
+            if (unavailable != null) {
+                progress.text = unavailable
+                return@setOnClickListener
+            }
+            showTask(inquiry.submit(TaskRequest(instruction = input, modelClientId = locked.modelClientId)).id)
         }
         approvalDemo.setOnClickListener {
             showTask(inquiry.submit(TaskRequest("Toggle the pickup time on the December 10 note", EDIT_DEMO)).id)

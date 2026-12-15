@@ -62,7 +62,8 @@ class HostApplication : Application() {
             REVIEW to ::reviewModel,
             RECOVERY to recovery::model,
             NETWORK_REVIEW to ::networkReviewModel,
-        ) + DeveloperMenu.models() + PdfDemo.models(this) + OrderTrackingDemo.models() + ShareDemo.models()
+        ) + DeveloperMenu.models() + PdfDemo.models(this) + OrderTrackingDemo.models() + ShareDemo.models() +
+            LiveModelRegistry.models()
         modelClientIds = models.keys
         val records = noBackupFilesDir.resolve("tasks")
         inquiry = Inquiry(this, models, records, connectivity = reviewOnline)

@@ -24,4 +24,6 @@
     <item type="id" name="offline_review" />
     <item type="id" name="restore_network" />
     <item type="id" name="resume_review" />
+    <item type="id" name="model_selection" />
+    <item type="id" name="model_availability" />
 </resources>
