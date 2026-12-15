@@ -18,7 +18,15 @@ internal data class Search(val from: String, val until: String, val query: Strin
 internal data class EditNote(val original: Note, val replacement: String)
 
 class Notes {
-    private val notes = mutableListOf(
+    private val notes = mutableListOf<Note>().also { it.addAll(initialNotes()) }
+
+    @Synchronized
+    fun reset() {
+        notes.clear()
+        notes.addAll(initialNotes())
+    }
+
+    private fun initialNotes() = listOf(
         Note("2026-12-06", "Previous meeting — set priorities"),
         Note("2026-12-07", "Planning meeting — review sketches"),
         Note("2026-12-10", "Pick up prints"),

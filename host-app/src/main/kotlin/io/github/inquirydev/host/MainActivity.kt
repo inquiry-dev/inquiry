@@ -261,6 +261,18 @@ class MainActivity : Activity() {
             }
             form.addView(this)
         }
+        val failureScenarios = Button(this).apply {
+            text = DeveloperMenu.menuTitle()
+            isAllCaps = false
+            visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+            form.addView(this)
+        }
+        val resetScenarios = Button(this).apply {
+            text = DeveloperMenu.resetTitle()
+            isAllCaps = false
+            visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+            form.addView(this)
+        }
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(form)
@@ -303,6 +315,8 @@ class MainActivity : Activity() {
             recoveryDemo.isEnabled = enabled
             offlineReview.isEnabled = enabled
             shareSample?.isEnabled = enabled
+            failureScenarios.isEnabled = enabled
+            resetScenarios.isEnabled = enabled
         }
         fun showTask(id: String) {
             if (taskId == id && taskObservation?.isActive == true) return
@@ -465,6 +479,41 @@ class MainActivity : Activity() {
             }
         }
 
+        resetScenarios.setOnClickListener {
+            screen.launch {
+                withContext(Dispatchers.IO) { DeveloperMenu.reset(host) }
+                progress.text = DeveloperMenu.resetDoneText()
+                refreshNotes()
+            }
+        }
+        failureScenarios.setOnClickListener {
+            val options = DeveloperMenu.choices(host)
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(DeveloperMenu.menuTitle())
+                .setItems(options.map { it.title }.toTypedArray()) { _, index ->
+                    val scenario = options[index]
+                    val launched = runCatching { DeveloperMenu.launch(host, scenario.title) }.getOrElse {
+                        progress.text = it.message ?: "Scenario unavailable in this Host build"
+                        return@setItems
+                    }
+                    if (launched != null) {
+                        progress.text = scenario.guidance
+                        showTask(launched.id)
+                    } else {
+                        progress.text = scenario.guidance
+                        runCatching {
+                            startActivity(
+                                Intent().setClassName(
+                                    packageName,
+                                    "io.github.inquirydev.host.LogisticsObservationActivity",
+                                ),
+                            )
+                        }
+                    }
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
         val active = when (val reviewState = host.review.value) {
             is Review.Running -> reviewState.id
             is Review.Paused -> reviewState.id

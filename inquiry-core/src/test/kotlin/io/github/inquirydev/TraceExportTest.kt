@@ -36,6 +36,20 @@ class TraceExportTest {
         }
     }
 
+    @Test fun detailedExportIsRejectedWithoutExplicitDebugConfiguration() = runBlocking {
+        val inquiry = Inquiry(mapOf("local" to { ModelClient { _, _ -> TokenUsage(1, 1) } }))
+        val task = inquiry.submit(TaskRequest("Fixture", "local"))
+        assertTrue(task.awaitResult() is TaskResult.Completed)
+        for (level in listOf(TraceLevel.Verbose, TraceLevel.Full)) {
+            val failure = runCatching {
+                inquiry.traces.export(task.id, ByteArrayOutputStream(), level)
+            }.exceptionOrNull()
+            // A release (non-debug) core build rejects detailed export outright; a debug
+            // build still requires explicit detail configuration before submission.
+            assertTrue("$level: $failure", failure is IllegalStateException)
+        }
+    }
+
     @Test fun failedExportMarksOnlyDiagnosticsIncomplete() = runBlocking {
         val inquiry = Inquiry(mapOf("local" to { ModelClient { _, _ -> TokenUsage(1, 1) } }))
         val task = inquiry.submit(TaskRequest("Fixture", "local"))

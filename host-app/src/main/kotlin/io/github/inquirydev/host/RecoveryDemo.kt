@@ -24,6 +24,12 @@ private const val NOTICE = 2
 internal class RecoveryDemo(private val file: File) {
     val count = MutableStateFlow(if (file.isFile) file.readText().toInt() else 0)
 
+    fun reset() {
+        file.delete()
+        file.resolveSibling("recovery-counter.tmp").delete()
+        count.value = 0
+    }
+
     fun model() = ToolModelClient { request, emit ->
         if (request.history.isEmpty()) {
             emit(ModelOutput.Call(ToolCall("increment", "increment_recovery_counter", "{}")))
