@@ -4,9 +4,15 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,13 +85,15 @@ class SensitiveHandoffRestartTest {
     fun resumedSensitiveWaitHonoursTotalDeadline() = runBlocking {
         val root = directory.root
         val records = root.resolve("records")
-        val first = sensitiveInquiry(records, AtomicInteger())
+        val first = sensitiveInquiry(records, AtomicInteger(), beforeCallMillis = 1_500)
         val task = first.submit(
-            TaskRequest("sensitive", "test", limits = TaskLimits(totalTimeoutMillis = 2_000)),
+            TaskRequest("sensitive", "test", limits = TaskLimits(totalTimeoutMillis = 3_000)),
         )
         task.state.first {
             it.pendingHostUi?.kind == HostUiKind.SensitiveScreen || it.result != null
         }
+        assertEquals(HostUiKind.SensitiveScreen, task.state.value.pendingHostUi?.kind)
+        val saved = records.resolve("${task.id}.json").readText()
         val restarted = root.resolve("restarted")
         records.copyRecursively(restarted, overwrite = true)
         assertTrue(first.cancel(task.id))
@@ -94,14 +102,19 @@ class SensitiveHandoffRestartTest {
         val resumedModelCalls = AtomicInteger()
         val second = sensitiveInquiry(restarted, resumedModelCalls)
         val resumed = requireNotNull(second.resume(task.id))
-        assertEquals(TaskResult.LimitReached, resumed.awaitResult())
+        assertEquals(TaskResult.LimitReached, withTimeoutOrNull(2_500) { resumed.awaitResult() })
         assertEquals(0, resumedModelCalls.get())
+        val checkpoint = Json.parseToJsonElement(saved).jsonObject.getValue("checkpoint").jsonObject
+        assertTrue(checkpoint.getValue("remainingRunMillis").jsonPrimitive.long in 1..1_500)
+        assertTrue(checkpoint.getValue("runDeadlineEpochMillis").jsonPrimitive.long <= System.currentTimeMillis())
+        assertFalse(saved.contains("hunter2-secret"))
     }
 
-    private fun sensitiveInquiry(records: File, modelCalls: AtomicInteger): Inquiry {
+    private fun sensitiveInquiry(records: File, modelCalls: AtomicInteger, beforeCallMillis: Long = 0): Inquiry {
         val inquiry = Inquiry(mapOf("test" to {
             ToolModelClient { _, emit ->
                 modelCalls.incrementAndGet()
+                delay(beforeCallMillis)
                 emit(ModelOutput.Call(ToolCall("act-1", "operate_fixture",
                     """{"action":"type","text":"hunter2-secret","explanation":"Enter the secret text"}""")))
                 TokenUsage(1, 2)
@@ -112,10 +125,8 @@ class SensitiveHandoffRestartTest {
         inquiry.tools.registerScreenOperation("operate_fixture", "Sensitive fixture", "{}") {
             val call = checkNotNull(coroutineContext[HostUiCall])
             val pending = call.sensitiveResume
-            call.task.markSensitiveHandoff(
-                pending ?: SensitiveHandoffPending(call.callId, "verification_code", "dev.inquiry.logistics"),
-            )
-            call.waitForUser(HostUiKind.SensitiveScreen, "verification_code", "dev.inquiry.logistics") {
+                ?: SensitiveHandoffPending(call.callId, "verification_code", "dev.inquiry.logistics")
+            call.waitForUser(HostUiKind.SensitiveScreen, pending.category, pending.targetPackage, pending) {
                 awaitCancellation()
             }
             buildJsonObject { put("status", "unexpected") }

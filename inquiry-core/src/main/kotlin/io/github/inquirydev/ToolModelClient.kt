@@ -230,7 +230,10 @@ private suspend fun runModelLoop(
     if (task.checkpoint.calls.isNotEmpty()) {
         val step = task.checkpoint.modelStep
         task.trace.continueStep(step)
-        if (!dispatchBatch(step, tools.snapshot(request, structured, supportsImages))) return TaskResult.LimitReached
+        val resumingTool = task.checkpoint.calls.first().name.takeIf { task.checkpoint.sensitiveHandoff != null }
+        if (!dispatchBatch(step, tools.snapshot(request, structured, supportsImages, resumingTool))) {
+            return TaskResult.LimitReached
+        }
     }
     val lastStep = savedSteps.lastOrNull()
     val retryStep = lastStep?.takeIf { it.stepId > task.checkpoint.modelStep && it.exchanges.isEmpty() }

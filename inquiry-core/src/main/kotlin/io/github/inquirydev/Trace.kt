@@ -35,6 +35,7 @@ enum class SpanStatus { Running, Succeeded, Failed, Cancelled, LimitReached, Int
 enum class SpanError {
     PartialResponse, ToolFailure, ToolTimeout, Rejected, Interrupted,
     ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, ApprovalExpired, RecoveryUnavailable,
+    SensitiveHandoffExpired,
 }
 enum class WaitReason {
     Retry, Question, Queue, Approval, HostUi, Network, AppSelection, TargetAppGrant, ScreenTakeover,
@@ -293,6 +294,7 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
             TaskResult.Failed.Reason.RecordUnavailable -> SpanError.RecordUnavailable
             TaskResult.Failed.Reason.QuestionExpired -> SpanError.QuestionExpired
             TaskResult.Failed.Reason.RecoveryUnavailable -> SpanError.RecoveryUnavailable
+            TaskResult.Failed.Reason.SensitiveHandoffExpired -> SpanError.SensitiveHandoffExpired
             null -> null
         }
         // A stopped handler may already have committed a side effect.

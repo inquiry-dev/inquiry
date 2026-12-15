@@ -20,6 +20,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -122,6 +123,7 @@ internal suspend fun <T> HostUiCall.waitForUser(
     kind: HostUiKind,
     category: String? = null,
     targetPackage: String? = null,
+    sensitiveHandoff: SensitiveHandoffPending? = null,
     block: suspend (HostUiRequest) -> T,
 ): T {
     val step = task.state.value.step
@@ -129,7 +131,7 @@ internal suspend fun <T> HostUiCall.waitForUser(
     val request = HostUiRequest(UUID.randomUUID().toString(), callId, kind, category, targetPackage)
     clock.pause()
     try {
-        task.publish(TaskEvent.HostUiRequested(request, step))
+        task.publish(TaskEvent.HostUiRequested(request, step), sensitiveHandoff = sensitiveHandoff)
         val reply = block(request)
         task.publish(TaskEvent.HostUiReturned(request, step))
         return reply
@@ -177,28 +179,34 @@ internal suspend fun HostUiCall.screenHandoffPrompt(
     prompt: (Activity, (Unit?) -> Unit) -> Dialog,
 ): HostChoice<Unit> = lock.withLock {
     withContext(Dispatchers.Main.immediate) {
-        waitForUser(kind, category, targetPackage) {
-            // Persist only the minimal restart state (category, target, effect flags)
-            // before waiting; persisted storage redacts the pending call's arguments.
-            if (category != null && targetPackage != null) {
-                task.markSensitiveHandoff(
-                    SensitiveHandoffPending(
-                        callId, category, targetPackage, executed, launched, accepted, resumeInHandoff,
-                    ),
-                )
-            }
-            var choice: HostChoice<Unit>? = null
-            while (choice == null) {
-                val dismiss = if (ui.current() == null) notify?.invoke() else null
-                try {
-                    ui.awaitScreen()
-                } finally {
-                    dismiss?.invoke()
+        val existing = task.checkpoint.sensitiveHandoff?.takeIf { it.toolCallId == callId }
+        val deadline = existing?.deadlineEpochMillis ?: task.initial.request.limits.sensitiveHandoffTimeoutMillis
+            ?.takeIf { kind == HostUiKind.SensitiveScreen }
+            ?.let { deadlineAfter(System.currentTimeMillis(), it) }
+        val pending = if (category != null && targetPackage != null) {
+            SensitiveHandoffPending(
+                callId, category, targetPackage, executed, launched, accepted, resumeInHandoff, deadline,
+            )
+        } else null
+        waitForUser(kind, category, targetPackage, pending) {
+            suspend fun promptUntilAnswered(): HostChoice<Unit> {
+                var choice: HostChoice<Unit>? = null
+                while (choice == null) {
+                    val dismiss = if (ui.current() == null) notify?.invoke() else null
+                    try {
+                        ui.awaitScreen()
+                    } finally {
+                        dismiss?.invoke()
+                    }
+                    val attached = ui.current() ?: continue
+                    choice = showTargetPrompt(attached, prompt)
                 }
-                val attached = ui.current() ?: continue
-                choice = showTargetPrompt(attached, prompt)
+                return choice
             }
-            choice
+            if (deadline == null) promptUntilAnswered() else {
+                withTimeoutOrNull(deadline - System.currentTimeMillis()) { promptUntilAnswered() }
+                    ?.takeIf { System.currentTimeMillis() < deadline } ?: throw SensitiveHandoffExpired()
+            }
         }
     }
 }

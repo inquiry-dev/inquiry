@@ -6,8 +6,8 @@ import kotlinx.serialization.Serializable
 /**
  * The only state retained while a sensitive-screen handoff is pending across a process
  * restart: which call is parked, its classification category, the target app package and
- * whether an effect already happened. Never field values, trigger words, parameters,
- * trees or images; the pending call's arguments are redacted from persisted storage.
+ * whether an effect already happened, with an optional deadline timestamp. The pending
+ * call's arguments are redacted from persisted storage.
  */
 @Serializable
 internal data class SensitiveHandoffPending(
@@ -17,12 +17,14 @@ internal data class SensitiveHandoffPending(
     val executed: Boolean = false,
     val launched: Boolean = false,
     val accepted: Boolean? = null,
-    /**
-     * True only for screen-operation calls: after a restart they re-enter the handoff
-     * wait. Read calls keep the generic interrupted projection on resume.
-     */
+    /** Older read checkpoints set this to false even for Sensitive Screens. */
     val resumeInHandoff: Boolean = true,
-)
+    val deadlineEpochMillis: Long? = null,
+) {
+    fun resumesHandoff() = resumeInHandoff || SensitiveScreenReason.entries.any { it.code == category }
+}
+
+internal class SensitiveHandoffExpired : Exception()
 
 /** Saved atomically with the Task record, never inferred from diagnostics. */
 @Serializable
@@ -45,6 +47,7 @@ internal data class TaskCheckpoint(
     val handoffActions: List<String> = emptyList(),
     val rejectedTransfers: Set<String> = emptySet(),
     val sensitiveHandoff: SensitiveHandoffPending? = null,
+    val runDeadlineEpochMillis: Long? = null,
 ) {
     fun targetFor(action: String) = handoffTargets[action]
         ?: urlTarget.takeIf { action == OPEN_URL }
@@ -66,6 +69,9 @@ internal data class TaskCheckpoint(
         return calls.none { it.id in finishedCalls } && calls.map { it.id }.distinct().size == calls.size
     }
 }
+
+internal fun deadlineAfter(now: Long, durationMillis: Long): Long =
+    now + minOf(durationMillis, Long.MAX_VALUE - now)
 
 internal data class SavedTask(
     val record: TaskRecord,
@@ -100,7 +106,7 @@ internal data class SavedTask(
         // stays parked in its handoff (arguments already redacted on disk) until the
         // User personally continues after a restart. No interrupted exchange is
         // projected, so no parameters reach the model and nothing is replayed.
-        if (progress.sensitiveHandoff?.resumeInHandoff == true) return this
+        if (progress.sensitiveHandoff?.resumesHandoff() == true) return this
         if (!progress.handlerStarted) return this
         val call = progress.calls.first()
         val step = record.steps.last()
@@ -153,7 +159,7 @@ internal data class SavedTask(
                 // its action) must be allowed to start its handler again; the sensitive
                 // pending state itself is kept until the User continues and the
                 // continuation is verified.
-                handlerStarted = if (progress?.sensitiveHandoff?.resumeInHandoff == true) false else progress.handlerStarted,
+                handlerStarted = if (progress?.sensitiveHandoff?.resumesHandoff() == true) false else progress.handlerStarted,
             ),
         )
     }

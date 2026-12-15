@@ -199,7 +199,29 @@ data class TaskLimits(
     val totalTimeoutMillis: Long? = null,
     val networkWaitTimeoutMillis: Long = 600_000,
     val maxSharedFileBytes: Long? = null,
+    /**
+     * Maximum milliseconds to wait for the User during a Sensitive Screen handoff.
+     * Null means no handoff deadline. The deadline survives process restart and is
+     * separate from [totalTimeoutMillis]. Expiry fails the Task with
+     * [TaskResult.Failed.Reason.SensitiveHandoffExpired].
+     */
+    val sensitiveHandoffTimeoutMillis: Long? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null,
+        networkWaitTimeoutMillis: Long = 600_000, maxSharedFileBytes: Long? = null) :
+        this(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        maxSteps: Int = this.maxSteps,
+        maxTokens: Long? = this.maxTokens,
+        totalTimeoutMillis: Long? = this.totalTimeoutMillis,
+        networkWaitTimeoutMillis: Long = this.networkWaitTimeoutMillis,
+        maxSharedFileBytes: Long? = this.maxSharedFileBytes,
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes,
+        sensitiveHandoffTimeoutMillis)
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null,
         networkWaitTimeoutMillis: Long = 600_000) :
@@ -211,7 +233,8 @@ data class TaskLimits(
         maxTokens: Long? = this.maxTokens,
         totalTimeoutMillis: Long? = this.totalTimeoutMillis,
         networkWaitTimeoutMillis: Long = this.networkWaitTimeoutMillis,
-    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes)
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes,
+        sensitiveHandoffTimeoutMillis)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(maxSteps: Int = 50, maxTokens: Long? = null, totalTimeoutMillis: Long? = null) :
@@ -222,7 +245,8 @@ data class TaskLimits(
         maxSteps: Int = this.maxSteps,
         maxTokens: Long? = this.maxTokens,
         totalTimeoutMillis: Long? = this.totalTimeoutMillis,
-    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes)
+    ) = TaskLimits(maxSteps, maxTokens, totalTimeoutMillis, networkWaitTimeoutMillis, maxSharedFileBytes,
+        sensitiveHandoffTimeoutMillis)
 
     init {
         require(maxSteps > 0)
@@ -230,6 +254,7 @@ data class TaskLimits(
         require(totalTimeoutMillis == null || totalTimeoutMillis > 0)
         require(networkWaitTimeoutMillis > 0)
         require(maxSharedFileBytes == null || maxSharedFileBytes >= 0)
+        require(sensitiveHandoffTimeoutMillis == null || sensitiveHandoffTimeoutMillis > 0)
     }
 }
 
@@ -259,7 +284,10 @@ sealed interface TaskResult {
     @Serializable
     @SerialName("failed")
     data class Failed(val reason: Reason) : TaskResult {
-        enum class Reason { ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, RecoveryUnavailable }
+        enum class Reason {
+            ModelClientMissing, ModelClientFailure, RecordUnavailable, QuestionExpired, RecoveryUnavailable,
+            SensitiveHandoffExpired,
+        }
     }
 }
 
@@ -992,7 +1020,11 @@ class TaskHandle internal constructor(
     }
 
     // Bind text deltas to the model loop's active step.
-    internal suspend fun publish(update: TaskEvent, exchange: ToolExchange? = null) = mutate {
+    internal suspend fun publish(
+        update: TaskEvent,
+        exchange: ToolExchange? = null,
+        sensitiveHandoff: SensitiveHandoffPending? = null,
+    ) = mutate {
         execution.ensureActive()
         if (current.result != null) throw CancellationException("The Task has finished")
         val event = if (update is TaskEvent.TextDelta) update.copy(stepId = current.step) else update
@@ -1024,7 +1056,11 @@ class TaskHandle internal constructor(
             is TaskEvent.Snapshot -> error("Snapshots are created on subscription")
             is TaskEvent.Paused, is TaskEvent.Resumed -> error("Only the queue controls paused Tasks")
         }
-        val progress = if (event is TaskEvent.Tool.Result) {
+        val progress = if (sensitiveHandoff != null) {
+            check(event is TaskEvent.HostUiRequested && event.toolCallId == sensitiveHandoff.toolCallId)
+            authorizations.persistTaskTargetGrants(id, sensitiveHandoff.targetPackage)
+            checkpoint.copy(sensitiveHandoff = sensitiveHandoff)
+        } else if (event is TaskEvent.Tool.Result) {
             check(checkpoint.calls.first().id == event.toolCallId)
             checkpoint.copy(
                 calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
@@ -1053,17 +1089,8 @@ class TaskHandle internal constructor(
         save(current, checkpoint.copy(handlerStarted = true))
     }
 
-    /** Record the minimal sensitive-handoff state; the pending call stays in memory only. */
-    internal suspend fun markSensitiveHandoff(pending: SensitiveHandoffPending) {
-        mutate {
-            if (checkpoint.sensitiveHandoff != pending) {
-                save(current, checkpoint.copy(sensitiveHandoff = pending))
-            }
-        }
-        // Keep the Task's existing target Grant re-checkable after a restart while
-        // this handoff is pending; it is removed when the Task ends or is revoked.
-        authorizations.persistTaskTargetGrants(id, pending.targetPackage)
-    }
+    // Bound to the monotonic timer of this execution by Inquiry.runTask.
+    internal var remainingRunTime: (() -> Long?)? = null
 
     /** The handoff completed and was verified; later saves carry no sensitive pending state. */
     internal suspend fun clearSensitiveHandoff() = mutate {
@@ -1131,8 +1158,16 @@ class TaskHandle internal constructor(
             pendingQuestion = next.pendingQuestion, pendingApproval = next.pendingApproval,
             queueOrder = null, pendingNetworkWait = next.pendingNetworkWait, networkCheckpoint = network,
         )
-        checkNotNull(records).save(record, if (next.result == null) progress else null)
-        checkpoint = progress
+        val remaining = remainingRunTime?.invoke()
+        val updated = if (remaining != null && (progress.sensitiveHandoff != null || progress.runDeadlineEpochMillis != null)) {
+            progress.copy(
+                remainingRunMillis = remaining,
+                runDeadlineEpochMillis = progress.runDeadlineEpochMillis
+                    ?: deadlineAfter(System.currentTimeMillis(), remaining),
+            )
+        } else progress
+        checkNotNull(records).save(record, if (next.result == null) updated else null)
+        checkpoint = updated
     }
 
     // A streamed prefix was visible before the client reported a broken response.

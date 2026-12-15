@@ -103,6 +103,14 @@ interface SdkLogisticsReader {
         interaction: TargetAppReadInteraction,
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject
+
+    /** Check the current window once, returning its safety status without a tree. */
+    @JvmSynthetic
+    suspend fun verifySafeAfterHandoff(
+        consent: TargetAppReadConsent,
+        interaction: TargetAppReadInteraction,
+        guardedVerify: suspend (suspend () -> JsonObject) -> JsonObject,
+    ): JsonObject
 }
 
 @InternalUiOperationApi

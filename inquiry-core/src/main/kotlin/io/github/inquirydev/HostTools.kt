@@ -301,7 +301,12 @@ class HostTools internal constructor(
     }
 
     @Synchronized
-    internal fun snapshot(request: TaskRequest, structured: Boolean, supportsImages: Boolean = false): Map<String, Entry> {
+    internal fun snapshot(
+        request: TaskRequest,
+        structured: Boolean,
+        supportsImages: Boolean = false,
+        resumingHandoffTool: String? = null,
+    ): Map<String, Entry> {
         val offered = entries.filter { (name, entry) ->
             val integration = entry.integration != null || entry === builtIns[name] || entry.targetReader
             val imageTarget = entry.imageTargetPackage
@@ -309,7 +314,7 @@ class HostTools internal constructor(
                 (imageTarget == null || supportsImages && request.targetApps[name] == imageTarget &&
                     request.allowedApps?.contains(imageTarget) == true) &&
                 (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name))) &&
-                entry.available()
+                (entry.available() || name == resumingHandoffTool && entry.targetReader)
         }
         if (FIND_APPS !in builtIns || request.integrations == null || offered.any { (name, entry) ->
                 name != FIND_APPS && (entry.integration != null || entry === builtIns[name])
@@ -324,7 +329,8 @@ class HostTools internal constructor(
         entry: Entry?,
     ): ToolResult {
         val name = call.name
-        if (entry == null || synchronized(this) { entries[name] !== entry } || !entry.available()) {
+        val resumingReader = entry?.targetReader == true && task.checkpoint.sensitiveHandoff?.toolCallId == call.id
+        if (entry == null || synchronized(this) { entries[name] !== entry } || (!resumingReader && !entry.available())) {
             return ToolResult(error = "Tool not found")
         }
         val action = name to arguments
@@ -369,6 +375,8 @@ class HostTools internal constructor(
             }
         } catch (error: TaskRecords.WriteFailure) {
             throw error
+        } catch (expired: SensitiveHandoffExpired) {
+            throw expired
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ToolFailure) {

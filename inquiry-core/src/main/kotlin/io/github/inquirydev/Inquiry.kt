@@ -248,7 +248,15 @@ class Inquiry private constructor(
         val factory = factories[request.modelClientId]
             ?: return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing)
         val started = TimeSource.Monotonic.markNow()
-        val timeout = task.checkpoint.remainingRunMillis ?: request.limits.totalTimeoutMillis
+        val savedBudget = task.checkpoint.remainingRunMillis ?: request.limits.totalTimeoutMillis
+        val timeout = task.checkpoint.runDeadlineEpochMillis?.let { deadline ->
+            minOf(savedBudget ?: Long.MAX_VALUE, deadline - System.currentTimeMillis())
+        } ?: savedBudget
+        if (timeout != null && timeout <= 0) return TaskResult.LimitReached
+        if (task.checkpoint.sensitiveHandoff?.deadlineEpochMillis?.let { it <= System.currentTimeMillis() } == true) {
+            return TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired)
+        }
+        task.remainingRunTime = { timeout?.minus(started.elapsedNow().inWholeMilliseconds)?.coerceAtLeast(0) }
         return try {
             suspend fun run(): TaskResult {
                 val client = factory()
@@ -271,13 +279,16 @@ class Inquiry private constructor(
             if (timeout == null) run() else withTimeoutOrNull(timeout) { run() } ?: TaskResult.LimitReached
         } catch (expired: NetworkWaitExpired) {
             currentCoroutineContext().ensureActive()
-            val remaining = timeout?.minus(started.elapsedNow().inWholeMilliseconds)
+            val remaining = task.remainingRunTime?.invoke()
             if (remaining != null && remaining <= 0) return TaskResult.LimitReached
             throw NetworkWaitExpired(expired.checkpoint.copy(remainingRunMillis = remaining))
         } catch (error: TaskRecords.WriteFailure) {
             throw error
         } catch (_: QuestionExpired) {
             TaskResult.Failed(TaskResult.Failed.Reason.QuestionExpired)
+        } catch (_: SensitiveHandoffExpired) {
+            currentCoroutineContext().ensureActive()
+            TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired)
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)

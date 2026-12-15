@@ -33,14 +33,24 @@ import android.widget.TextView
 import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.TaskHandle
+import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -62,6 +72,213 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [30], manifest = Config.NONE, shadows = [SensitiveHandoffRestartTest.ServiceConnection::class])
 @Suppress("DEPRECATION")
 class SensitiveHandoffRestartTest {
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun handoffDeadlineExpiresWhileWaitingForTheUser() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-sensitive-live-deadline").toFile()
+        val (inquiry, task) = startSensitiveLaunch(host, target, service, records)
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        try {
+            await { task.state.value.result != null }
+        } finally {
+            runBlockingSdk { inquiry.cancel(task.id) }
+        }
+        assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired), task.state.value.result)
+        assertNull(task.state.value.pendingHostUi)
+        assertEquals(checks, shadow.windowQueries)
+        val notifications = host.getSystemService(NotificationManager::class.java)
+        assertTrue(notifications.activeNotifications.isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun handoffDeadlineExpiresAcrossRestartWithoutReadingOrCallingTheModel() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-sensitive-deadline").toFile()
+        val (original, task) = startSensitiveLaunch(host, target, service, records)
+        val restarted = restartRecords(original, task, records)
+        val savedPending = restarted.resolve("${task.id}.json").readText()
+        Thread.sleep(2_100)
+        val modelCalls = AtomicInteger()
+        val recovered = fixtureInquiry(host, target, restarted) { _, _ -> modelCalls.incrementAndGet() }
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await {
+            resumed.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen || resumed.state.value.result != null
+        }
+        try {
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired), resumed.state.value.result)
+        } finally {
+            runBlockingSdk { recovered.cancel(task.id) }
+        }
+        assertEquals(0, modelCalls.get())
+        assertEquals(checks, shadow.windowQueries)
+        assertTrue(overlayWindows().isEmpty())
+        val handoff = Json.parseToJsonElement(savedPending).jsonObject.getValue("checkpoint").jsonObject
+            .getValue("sensitiveHandoff").jsonObject
+        assertTrue(handoff.getValue("deadlineEpochMillis").jsonPrimitive.long <= System.currentTimeMillis())
+        assertFalse(savedPending.contains("old launch preview"))
+        assertFalse(savedPending.contains("secret"))
+        val saved = restarted.resolve("${task.id}.json").readText()
+        assertFalse(saved.contains("old launch preview"))
+        assertFalse(saved.contains("secret"))
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvalBeforeSensitiveSwitchCannotReplayAfterRestart() = withFixture { host, target, service ->
+        val names = setOf("read_fixture", "operate_fixture")
+        val records = Files.createTempDirectory("inquiry-sensitive-action").toFile()
+        val effects = AtomicInteger()
+        val original = fixtureInquiry(host, target, records) { request, emit ->
+            when (request.history.size) {
+                0 -> emit(ModelOutput.Call(ToolCall("old-read", "read_fixture", "{}")))
+                1 -> emit(ModelOutput.Call(typeCall("old-type", "original search query")))
+                else -> error("The model ran during the handoff")
+            }
+        }
+        original.tools.hostUi.attach(host)
+        val task = original.submit(fixtureRequest(target, names))
+        prepareRead(original, host, target, service, grant = true)
+        original.tools.hostUi.attach(host)
+        prepareType(target, service, effects)
+        val approved = overlayButton("Approve once")
+        // Dispatch the approval while the main looper is paused, then change the
+        // window before allowing the continuation to perform its execution check.
+        approved.background = null
+        approved.stateListAnimator = null
+        runBlockingSdk { withContext(Dispatchers.Default) { touch(approved) } }
+        showWindow(service, target, sensitive = true, preserveOverlay = true, effects = effects)
+        original.tools.hostUi.detach(host)
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen || task.state.value.result != null }
+        assertEquals(HostUiKind.SensitiveScreen, task.state.value.pendingHostUi?.kind)
+        assertNull(task.state.value.pendingApproval)
+        assertEquals(0, effects.get())
+        assertFalse(approved.isAttachedToWindow)
+        assertFalse(records.resolve("${task.id}.json").readText().contains("original search query"))
+
+        val restarted = restartRecords(original, task, records)
+        val modelCalls = AtomicInteger()
+        val recovered = fixtureInquiry(host, target, restarted) { request, emit ->
+            val observation = request.history.last().result.value.toString()
+            when (modelCalls.incrementAndGet()) {
+                1 -> {
+                    assertTrue(observation.contains("\"status\":\"handoff_completed\""))
+                    assertTrue(observation.contains("\"tree\":null"))
+                    assertFalse(request.history.toString().contains("original search query"))
+                    emit(ModelOutput.Call(typeCall("unread-type", "fresh search query")))
+                }
+                2 -> {
+                    assertTrue(observation.contains("number_not_in_model_snapshot"))
+                    emit(ModelOutput.Call(ToolCall("new-read", "read_fixture", "{}")))
+                }
+                3 -> {
+                    assertTrue(observation.contains("Search orders"))
+                    emit(ModelOutput.Call(typeCall("new-type", "fresh search query")))
+                }
+                else -> emit(ModelOutput.Text(observation))
+            }
+        }
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await { resumed.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen || resumed.state.value.result != null }
+        assertNull(resumed.state.value.result)
+        assertEquals(0, modelCalls.get())
+        recovered.tools.hostUi.attach(host)
+        showWindow(service, target, effects = effects)
+        click("Sensitive screen", "Continue")
+        prepareType(target, service, effects)
+        await {
+            modelCalls.get() == 2 || resumed.state.value.result != null ||
+                overlayWindows().flatMap(::labels).any { it.text == "Approve once" }
+        }
+        if (modelCalls.get() != 2) {
+            runBlockingSdk { recovered.cancel(task.id) }
+            assertEquals("A guessed number must fail before a new approval can be shown", 2, modelCalls.get())
+        }
+        assertEquals(0, effects.get())
+        prepareRead(recovered, host, target, service, grant = false)
+        recovered.tools.hostUi.attach(host)
+        prepareType(target, service, effects)
+        val fresh = overlayButton("Approve once")
+        assertTrue(overlayWindows().flatMap(::labels).any { it.text.contains("fresh search query") })
+        assertEquals(0, effects.get())
+        touch(fresh)
+        await { resumed.state.value.result != null }
+        assertTrue(resumed.state.value.result is TaskResult.Completed)
+        assertEquals(1, effects.get())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun restartedReadWaitsForContinueAndRequiresFreshReadApproval() = withFixture { host, target, service ->
+        val names = setOf("read_fixture")
+        val records = Files.createTempDirectory("inquiry-sensitive-read").toFile()
+        val original = fixtureInquiry(host, target, records) { request, emit ->
+            check(request.history.isEmpty())
+            emit(ModelOutput.Call(ToolCall("old-read", "read_fixture", """{"explanation":"old read preview"}""")))
+        }
+        original.tools.hostUi.attach(host)
+        val task = original.submit(fixtureRequest(target, names))
+        prepareRead(original, host, target, service, grant = true, sensitive = true)
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
+        val restarted = restartRecords(original, task, records)
+        val modelCalls = AtomicInteger()
+        val recovered = fixtureInquiry(host, target, restarted) { request, emit ->
+            when (modelCalls.incrementAndGet()) {
+                1 -> {
+                    val result = request.history.single().result
+                    val observation = result.value.toString()
+                    if (observation.contains("\"status\":\"handoff_completed\"") &&
+                        observation.contains("\"tree\":null") &&
+                        !request.history.toString().contains("old read preview") && request.images.isEmpty()
+                    ) {
+                        emit(ModelOutput.Call(ToolCall("fresh-read", "read_fixture", "{}")))
+                    } else {
+                        emit(ModelOutput.Text("Unexpected recovery exchange"))
+                    }
+                }
+                else -> emit(ModelOutput.Text(request.history.last().result.value.toString()))
+            }
+        }
+        val shadow = shadowOf(service) as ServiceConnection
+        val checksAtRestart = shadow.windowQueries
+        val parked = requireNotNull(runBlockingSdk { recovered.get(task.id) })
+        assertEquals(HostUiKind.SensitiveScreen, parked.state.value.pendingHostUi?.kind)
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await { resumed.state.value.pendingHostUi != null || resumed.state.value.result != null }
+        assertEquals("Resume must wait for Continue before calling the model", 0, modelCalls.get())
+        assertEquals(HostUiKind.SensitiveScreen, resumed.state.value.pendingHostUi?.kind)
+        assertEquals(checksAtRestart, shadow.windowQueries)
+        assertTrue(overlayWindows().isEmpty())
+
+        recovered.tools.hostUi.attach(host)
+        val firstPrompt = resumed.state.value.pendingHostUi?.id
+        click("Sensitive screen", "Continue")
+        await {
+            resumed.state.value.pendingHostUi?.let { it.kind == HostUiKind.SensitiveScreen && it.id != firstPrompt } == true
+        }
+        assertEquals(0, modelCalls.get())
+        assertTrue(shadow.windowQueries > checksAtRestart)
+
+        showWindow(service, target, sensitive = false)
+        click("Sensitive screen", "Continue")
+        await { resumed.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || resumed.state.value.result != null }
+        assertEquals(1, modelCalls.get())
+        prepareRead(recovered, host, target, service, grant = false, approve = false)
+        assertEquals(1, modelCalls.get())
+        assertNull(resumed.state.value.result)
+        touch(overlayButton("Approve one read"))
+        await { resumed.state.value.result != null }
+        val result = (resumed.state.value.result as TaskResult.Completed).text
+        assertTrue(result.contains("Search orders"))
+        assertFalse(result.contains("secret"))
+    }
 
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
@@ -221,6 +438,111 @@ class SensitiveHandoffRestartTest {
     private fun <T> runBlockingSdk(block: suspend () -> T): T =
         kotlinx.coroutines.runBlocking { block() }
 
+    private fun withFixture(block: (Activity, ComponentName, ScreenObservationService) -> Unit) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                block(host, target, service)
+            } finally {
+                service.onDestroy()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+        }
+    }
+
+    private fun fixtureInquiry(
+        host: Activity,
+        target: ComponentName,
+        records: File,
+        generate: suspend (ModelRequest, suspend (ModelOutput) -> Unit) -> Unit,
+    ): Inquiry = Inquiry(host, mapOf("fixture" to {
+        ToolModelClient { request, emit ->
+            generate(request, emit)
+            TokenUsage(1, 1)
+        }
+    }), recordDirectory = records).also {
+        UiOperation.install(host, it, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+    }
+
+    private fun fixtureRequest(target: ComponentName, names: Set<String>) = TaskRequest(
+        "Use the synthetic orders", "fixture", integrations = names, allowedApps = setOf(target.packageName),
+        targetApps = names.associateWith { target.packageName },
+    )
+
+    private fun startSensitiveLaunch(
+        host: Activity,
+        target: ComponentName,
+        service: ScreenObservationService,
+        records: File,
+    ): Pair<Inquiry, TaskHandle> {
+        val inquiry = fixtureInquiry(host, target, records) { request, emit ->
+            check(request.history.isEmpty())
+            emit(ModelOutput.Call(ToolCall("old-launch", "operate_fixture",
+                """{"action":"open_app","explanation":"old launch preview"}""")))
+        }
+        inquiry.tools.hostUi.attach(host)
+        val task = inquiry.submit(fixtureRequest(target, setOf("operate_fixture")).copy(
+            limits = TaskLimits(sensitiveHandoffTimeoutMillis = 2_000),
+        ))
+        click("Operate Logistics screen", "Prepare action")
+        await { service.serviceInfo.eventTypes != 0 }
+        inquiry.tools.hostUi.detach(host)
+        showWindow(service, target, sensitive = true)
+        await { overlayWindows().isNotEmpty() }
+        exposeOverlayWindows(service)
+        touch(overlayButton("Grant for this task"))
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
+        return inquiry to task
+    }
+
+    private fun restartRecords(
+        inquiry: Inquiry,
+        task: TaskHandle,
+        records: File,
+    ): File {
+        val restarted = Files.createTempDirectory("inquiry-sensitive-restarted").toFile()
+        records.copyRecursively(restarted, overwrite = true)
+        assertTrue(runBlockingSdk { inquiry.cancel(task.id) })
+        assertEquals(TaskResult.Cancelled, runBlockingSdk { task.awaitResult() })
+        return restarted
+    }
+
+    private fun typeCall(id: String, text: String) = ToolCall(
+        id, "operate_fixture", """{"action":"type","number":2,"text":"$text"}""",
+    )
+
+    private fun prepareType(target: ComponentName, service: ScreenObservationService, effects: AtomicInteger) {
+        click("Operate Logistics screen", "Prepare action")
+        await { service.serviceInfo.eventTypes != 0 }
+        showWindow(service, target, effects = effects)
+        await { overlayWindows().isNotEmpty() }
+        exposeOverlayWindows(service)
+    }
+
+    private fun prepareRead(
+        inquiry: Inquiry,
+        host: Activity,
+        target: ComponentName,
+        service: ScreenObservationService,
+        grant: Boolean,
+        sensitive: Boolean = false,
+        approve: Boolean = true,
+    ) {
+        click("Read visible screen", "Prepare read")
+        inquiry.tools.hostUi.detach(host)
+        await { service.serviceInfo.eventTypes != 0 }
+        showWindow(service, target, sensitive)
+        await { overlayWindows().isNotEmpty() }
+        exposeOverlayWindows(service)
+        if (grant) touch(overlayButton("Grant for this task"))
+        touch(overlayButton("Order list"))
+        val approval = overlayButton("Approve one read")
+        if (approve) touch(approval)
+    }
+
     private fun overlayButton(text: String): TextView {
         await { overlayWindows().flatMap(::labels).any { it.text == text } }
         val view = overlayWindows().flatMap(::labels).singleOrNull { it.text == text }
@@ -333,6 +655,8 @@ class SensitiveHandoffRestartTest {
         service: AccessibilityService,
         target: ComponentName,
         sensitive: Boolean = false,
+        preserveOverlay: Boolean = false,
+        effects: AtomicInteger? = null,
     ) {
         val window = AccessibilityWindowInfo.obtain()
         shadowOf(window).apply {
@@ -357,6 +681,15 @@ class SensitiveHandoffRestartTest {
                 isPassword = true
             })
         }
+        shadowOf(root).addChild(node("fixture_search", "android.widget.EditText").apply {
+            hintText = "Search orders"
+            isEditable = true
+            addAction(AccessibilityNodeInfo.ACTION_SET_TEXT)
+            setBoundsInScreen(Rect(20, 64, 230, 115))
+            shadowOf(this).setOnPerformActionListener { action, _ ->
+                action == AccessibilityNodeInfo.ACTION_SET_TEXT && effects?.incrementAndGet() != null
+            }
+        })
         val searchButton = node("fixture_search_button", "android.widget.Button").apply {
             text = "Search"
             isClickable = true
@@ -364,7 +697,9 @@ class SensitiveHandoffRestartTest {
         }
         shadowOf(root).addChild(searchButton)
         shadowOf(window).setRoot(root)
-        shadowOf(service).setWindows(listOf(window))
+        val overlays = if (preserveOverlay) service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
+            .filter { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY } else emptyList()
+        shadowOf(service).setWindows(listOf(window) + overlays)
         service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
             packageName = target.packageName
             className = target.className
@@ -406,12 +741,15 @@ class SensitiveHandoffRestartTest {
     @Implements(AccessibilityService::class)
     class ServiceConnection : ShadowAccessibilityService() {
         private var info = AccessibilityServiceInfo()
+        var windowQueries = 0
+            private set
 
         @Implementation
         fun getServiceInfo(): AccessibilityServiceInfo = info
 
         @Implementation
         override fun getWindowsOnAllDisplays(): SparseArray<List<AccessibilityWindowInfo>> {
+            windowQueries++
             val windows = super.getWindowsOnAllDisplays()
             return SparseArray<List<AccessibilityWindowInfo>>(windows.size()).apply {
                 for (index in 0 until windows.size()) {

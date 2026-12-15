@@ -46,17 +46,68 @@ internal class TargetAppReader(
         val task = call.task
         val request = task.initial.request
         val targetPackage = component.packageName
+        val resumed = call.sensitiveResume
         if (!request.permitsIntegration(name) || request.allowedApps?.contains(targetPackage) == false ||
             request.targetApps[name]?.let { it != targetPackage } == true ||
             ((usesOverlay || screenshot) && (request.allowedApps?.contains(targetPackage) != true ||
                 request.targetApps[name] != targetPackage)) ||
             (usesOverlay && request.integrations?.contains(name) != true)
         ) return status("out_of_scope")
-        if (!available()) return status("unavailable")
+        if (resumed == null && !available()) return status("unavailable")
         val target = installedTarget() ?: return status("unavailable")
+        if (resumed != null && resumed.targetPackage != targetPackage) return status("out_of_scope")
         val host = context.applicationInfo.loadLabel(context.packageManager).toString()
         val consent = TargetAppReadConsent(host, target.label, targetPackage, request.instruction, explanation)
         fun targetIsCurrent() = available() && target.identity == installedTarget()?.identity
+        val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
+
+        suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
+            authorizations.withTargetGrant(target, task.id) {
+                if (targetIsCurrent()) read() else unavailable
+            }
+
+        suspend fun awaitHandoff(code: String?, returnTo: ComponentName?): Boolean {
+            call.userAnswer = null
+            val pause = UiOperationPause.entries.firstOrNull { it.code == code }
+            val reason = SensitiveScreenReason.from(code)
+            val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
+            val notify = {
+                notifyTargetForeground(context, task.id, "Inquiry screen reading is paused. Return to review it.", returnTo)
+            }
+            return call.screenHandoffPrompt(
+                kind, if (usesOverlay) notify else null,
+                category = pause?.code ?: reason.code, targetPackage = targetPackage,
+                resumeInHandoff = pause == null,
+            ) { activity, reply ->
+                if (pause == null) resumeSensitiveScreen(activity, host, target, reason, reply)
+                else resumePausedRead(activity, host, target, pause, reply)
+            }.value != null
+        }
+
+        if (resumed != null) {
+            // The previous approval and read are gone. Only Continue can initiate a
+            // current target/Grant check and the SDK overlay's content-free safety check.
+            var reason: String? = resumed.category
+            while (true) {
+                if (!awaitHandoff(reason, null)) return status("cancelled")
+                if (!targetIsCurrent()) return status("unavailable")
+                if (!authorizations.allowsTargetApp(target, task.id)) return status("rejected")
+                // Readers without the Logistics safety probe re-enter their explicit
+                // read confirmation, which checks the fresh screen before releasing data.
+                if (logistics == null) break
+                val check = logistics.verifySafeAfterHandoff(consent, interaction) { verify ->
+                    underGrant(verify, status("unavailable")) ?: status("rejected")
+                }
+                if (!targetIsCurrent()) return status("unavailable")
+                val result = (check["status"] as? JsonPrimitive)?.content
+                if (result == "rejected") return status("rejected")
+                if (result == "observed" && (check["safe"] as? JsonPrimitive)?.content == "true") {
+                    return handoffCompletedResult(resumed.category, targetPackage)
+                }
+                reason = (check["reason"] as? JsonPrimitive)?.content ?: reason
+            }
+        }
+
         if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) {
             val scope = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, { {} }) { activity, reply ->
@@ -67,11 +118,6 @@ internal class TargetAppReader(
             authorizations.rememberTargetApp(target, scope, task.id, name)
         }
 
-        suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
-            authorizations.withTargetGrant(target, task.id) {
-                if (targetIsCurrent()) read() else unavailable
-            }
-
         while (true) {
             if (!targetIsCurrent()) return status("unavailable")
             if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) return status("rejected")
@@ -81,9 +127,9 @@ internal class TargetAppReader(
             if (confirm.value == null) return status("cancelled")
             if (!targetIsCurrent()) return status("unavailable")
             val observation = if (logistics != null) {
-                logistics.read(
-                    consent, TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent),
-                ) { read -> underGrant(read, status("unavailable")) ?: status("rejected") }
+                logistics.read(consent, interaction) { read ->
+                    underGrant(read, status("unavailable")) ?: status("rejected")
+                }
             } else {
                 val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
                 val screen = underGrant(read, CheckedTargetAppScreen(status("unavailable"))) ?: return status("rejected")
@@ -94,25 +140,9 @@ internal class TargetAppReader(
             }
 
             if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
-            call.userAnswer = null
             val code = (observation["reason"] as? JsonPrimitive)?.content
-            val pause = UiOperationPause.entries.firstOrNull { it.code == code }
-            val kind = if (pause == null) HostUiKind.SensitiveScreen else HostUiKind.UiOperationPaused
-            val returnTo = confirm.screen.activity.componentName
-            val notify = {
-                notifyTargetForeground(context, task.id, "Inquiry screen reading is paused. Return to review it.", returnTo)
-            }
-            val resume = call.screenHandoffPrompt(
-                kind, if (usesOverlay) notify else null,
-                category = if (pause == null) SensitiveScreenReason.from(code).code else pause.code,
-                targetPackage = targetPackage,
-                resumeInHandoff = false,
-            ) { activity, reply ->
-                if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
-                else resumePausedRead(activity, host, target, pause, reply)
-            }
-            if (resume.value == null) return status("cancelled")
-            call.task.clearSensitiveHandoff()
+            if (!awaitHandoff(code, confirm.screen.activity.componentName)) return status("cancelled")
+            if (UiOperationPause.entries.any { it.code == code }) call.task.clearSensitiveHandoff()
         }
     }
 
