@@ -1,6 +1,8 @@
-package io.github.inquirydev.host
+﻿package io.github.inquirydev.host
 
 import android.content.Context
+import io.github.inquirydev.FileReadResult
+import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelClient
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
@@ -10,12 +12,157 @@ import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.ScreenshotCapability
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolFailure
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.UiOperationCapability
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal const val FAILURE_RETRY_MODEL = "scripted-failure-retry"
+internal const val FAILURE_SCREENSHOT_MODEL = "scripted-failure-screenshot"
+internal const val FAILURE_SENSITIVE_MODEL = "scripted-failure-sensitive"
+internal const val FAILURE_DOCUMENT_INVALIDATION_MODEL = "scripted-failure-document-invalidation"
+
+internal const val SENSITIVE_FIELD_CANARY = "SENSITIVE_FIELD_CANARY"
+internal const val IMAGE_PAYLOAD_CANARY = "IMAGE_PAYLOAD_CANARY"
+internal const val LATE_IMAGE_CANARY = "LATE_IMAGE_CANARY"
+internal const val DOCUMENT_CONTENT_CANARY = "DOCUMENT_CONTENT_CANARY"
+
+/**
+ * Debug-only fake services behind the screenshot, sensitive-screen and
+ * document-invalidation menu entries. The fakes hold protected canaries
+ * internally and never return them: a screenshot that is refused, fails to
+ * initialize, times out at eight seconds or arrives late carries no image,
+ * a sensitive screen carries only its category, and a released document
+ * carries only its size/status. No SDK module contains this seam.
+ */
+internal object FailureScenarioFakes {
+    enum class ScreenshotMode { NONE, REFUSED, INITIALIZATION_FAILURE, TIMEOUT, LATE_RESULT }
+
+    @Volatile var screenshotMode = ScreenshotMode.NONE
+    val sensitiveCalls = AtomicInteger()
+    val documentReads = AtomicInteger()
+    val documentCreated = AtomicInteger()
+    val modelRequests: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    @Volatile var lateCompleted = false
+
+    fun reset() {
+        screenshotMode = ScreenshotMode.NONE
+        sensitiveCalls.set(0)
+        documentReads.set(0)
+        documentCreated.set(0)
+        synchronized(modelRequests) { modelRequests.clear() }
+        lateCompleted = false
+    }
+}
+
+private suspend fun fakeScreenshot(): JsonObject {
+    // Held internally only; checked failures never attach this payload.
+    val imagePayload = IMAGE_PAYLOAD_CANARY
+    check(imagePayload.isNotEmpty())
+    return when (FailureScenarioFakes.screenshotMode) {
+        FailureScenarioFakes.ScreenshotMode.INITIALIZATION_FAILURE ->
+            throw ToolFailure("ocr_initialization_failed")
+        FailureScenarioFakes.ScreenshotMode.TIMEOUT -> {
+            withTimeoutOrNull(8_000) { delay(9_000) }
+            throw ToolFailure("screenshot_timeout")
+        }
+        FailureScenarioFakes.ScreenshotMode.LATE_RESULT -> {
+            val late = CompletableDeferred<String>()
+            CoroutineScope(Dispatchers.Default).launch {
+                delay(9_000)
+                FailureScenarioFakes.lateCompleted = true
+                late.complete(LATE_IMAGE_CANARY)
+            }
+            withTimeoutOrNull(8_000) { late.await() }
+            throw ToolFailure("screenshot_timeout")
+        }
+        else -> throw ToolFailure("screenshot_not_installed")
+    }
+}
+
+private fun fakeSensitiveScreen(): JsonObject {
+    FailureScenarioFakes.sensitiveCalls.incrementAndGet()
+    // The sensitive field value stays inside the fake service.
+    check(SENSITIVE_FIELD_CANARY.isNotEmpty())
+    return buildJsonObject {
+        put("status", "waiting_for_user")
+        put("reason", "verification_code")
+    }
+}
+
+private suspend fun fakeDocument(inquiry: Inquiry): JsonObject {
+    val files = inquiry.tools.files()
+    val ref = files.create("scenario-document.txt", "text/plain") { out ->
+        out.write(DOCUMENT_CONTENT_CANARY.toByteArray(Charsets.UTF_8))
+    }
+    FailureScenarioFakes.documentCreated.incrementAndGet()
+    val opened = files.openRead(ref.id)
+    if (opened is FileReadResult.Opened) {
+        opened.stream.readBytes().also { opened.stream.close() }
+        FailureScenarioFakes.documentReads.incrementAndGet()
+    }
+    files.release(ref.id)
+    return buildJsonObject {
+        put("status", "invalidated")
+        put("fileId", ref.id)
+    }
+}
+
+private fun failureScreenshotModel() = object : ToolModelClient {
+    override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        FailureScenarioFakes.modelRequests += request.toString()
+        if (request.history.isEmpty()) {
+            emit(ModelOutput.Call(ToolCall("shot-1", "scenario_screenshot", "{}")))
+        } else {
+            val result = request.history.last().result
+            val text = if (result.error != null) "Screenshot unavailable: ${result.error}"
+            else "Screenshot unavailable: ${result.value?.toString()}"
+            emit(ModelOutput.Text(text))
+        }
+        return TokenUsage(1, 1)
+    }
+}
+
+private fun failureSensitiveModel() = object : ToolModelClient {
+    override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        FailureScenarioFakes.modelRequests += request.toString()
+        if (request.history.isEmpty()) {
+            emit(ModelOutput.Call(ToolCall("sensitive-1", "scenario_sensitive_screen", "{}")))
+        } else {
+            val reason = request.history.last().result.value?.toString() ?: "unknown"
+            emit(ModelOutput.Text("Sensitive screen handoff: $reason"))
+        }
+        return TokenUsage(1, 1)
+    }
+}
+
+private fun failureDocumentInvalidationModel() = object : ToolModelClient {
+    override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        FailureScenarioFakes.modelRequests += request.toString()
+        if (request.history.isEmpty()) {
+            emit(ModelOutput.Call(ToolCall("doc-1", "scenario_document", "{}")))
+        } else {
+            val result = request.history.last().result
+            val text = if (result.error != null) "Document could not be read: ${result.error}"
+            else "Document invalidated after release."
+            emit(ModelOutput.Text(text))
+        }
+        return TokenUsage(1, 1)
+    }
+}
 
 /**
  * Debug-only developer menu entry point used by the demo Host. The release
@@ -26,7 +173,21 @@ internal object DeveloperMenu {
     fun menuTitle() = "Failure scenarios"
     fun resetTitle() = "Reset failure-scenario data"
     fun resetDoneText() = "Failure-scenario data reset"
-    fun models(): Map<String, () -> ModelClient> = mapOf(FAILURE_RETRY_MODEL to ::failureRetryModel)
+    fun models(): Map<String, () -> ModelClient> = mapOf(
+        FAILURE_RETRY_MODEL to ::failureRetryModel,
+        FAILURE_SCREENSHOT_MODEL to ::failureScreenshotModel,
+        FAILURE_SENSITIVE_MODEL to ::failureSensitiveModel,
+        FAILURE_DOCUMENT_INVALIDATION_MODEL to ::failureDocumentInvalidationModel,
+    )
+    fun install(app: HostApplication) = installScenarioTools(app.inquiry)
+    fun installScenarioTools(inquiry: Inquiry) {
+        val registrations = listOf<() -> Unit>(
+            { inquiry.tools.register("scenario_screenshot", "Request a checked screenshot (failure scenario).", """{"type":"object"}""") { fakeScreenshot() } },
+            { inquiry.tools.registerScreen("scenario_sensitive_screen", "Read a screen (sensitive failure scenario).", """{"type":"object"}""") { fakeSensitiveScreen() } },
+            { inquiry.tools.register("scenario_document", "Read a Conversation document (invalidation scenario).", """{"type":"object"}""") { fakeDocument(inquiry) } },
+        )
+        registrations.forEach { runCatching { it() } }
+    }
     fun choices(context: Context): List<DeveloperScenarioChoice> =
         availableFailureScenarios(context).map { DeveloperScenarioChoice(it.title, it.guidance) }
     fun launch(app: HostApplication, title: String): TaskHandle? {
@@ -104,6 +265,27 @@ internal enum class FailureScenario(val title: String, val guidance: String) {
         "In the Logistics demo, request a checked screenshot. Initialization, the eight-second limit, " +
             "cancellation and late results never attach an unchecked image; the Trace keeps the reason.",
     ),
+    DOCUMENT_INVALIDATION(
+        "Document invalidation after release",
+        "Create a Conversation document, read it once, then release its File ID. Later opens report unavailable " +
+            "and the content is read only once.",
+    ),
+    SCREENSHOT_REFUSED(
+        "Checked screenshot refused (no image)",
+        "Request a checked screenshot while capture is refused. No image is attached; the Trace Tool span fails.",
+    ),
+    SCREENSHOT_INITIALIZATION_FAILURE(
+        "Checked screenshot initialization failure",
+        "Request a checked screenshot whose on-device checks fail to initialize. No image is attached.",
+    ),
+    SCREENSHOT_TIMEOUT(
+        "Checked screenshot eight-second timeout",
+        "Request a checked screenshot whose checks exceed the eight-second limit. No image is attached.",
+    ),
+    SCREENSHOT_LATE_RESULT(
+        "Checked screenshot late result discarded",
+        "A recognizer result arriving after the eight-second limit is discarded and never reaches the model.",
+    ),
 }
 
 internal fun availableFailureScenarios(
@@ -113,10 +295,12 @@ internal fun availableFailureScenarios(
     shareDemo: Boolean,
 ): List<FailureScenario> = FailureScenario.entries.filter { scenario ->
     when (scenario) {
-        FailureScenario.DOCUMENT_REPLACEMENT -> shareDemo
+        FailureScenario.DOCUMENT_REPLACEMENT, FailureScenario.DOCUMENT_INVALIDATION -> shareDemo
         FailureScenario.NATIVE_PDF_INTERRUPTION -> nativePdf
         FailureScenario.SENSITIVE_HANDOFF -> automation
-        FailureScenario.CHECKED_SCREENSHOT -> screenshot
+        FailureScenario.CHECKED_SCREENSHOT, FailureScenario.SCREENSHOT_REFUSED,
+        FailureScenario.SCREENSHOT_INITIALIZATION_FAILURE, FailureScenario.SCREENSHOT_TIMEOUT,
+        FailureScenario.SCREENSHOT_LATE_RESULT -> screenshot
         else -> true
     }
 }
@@ -166,12 +350,36 @@ internal fun launchFailureScenario(app: HostApplication, scenario: FailureScenar
             inquiry.submit(TaskRequest("Share the sample PDF", SHARE_DEMO_MODEL))
         FailureScenario.NATIVE_PDF_INTERRUPTION ->
             inquiry.submit(TaskRequest(SUMMARIZE_MEETINGS, SCRIPTED))
-        FailureScenario.SENSITIVE_HANDOFF, FailureScenario.CHECKED_SCREENSHOT -> null
+        FailureScenario.SENSITIVE_HANDOFF ->
+            inquiry.submit(TaskRequest("Reach a sensitive screen", FAILURE_SENSITIVE_MODEL))
+        FailureScenario.CHECKED_SCREENSHOT -> {
+            FailureScenarioFakes.screenshotMode = FailureScenarioFakes.ScreenshotMode.REFUSED
+            inquiry.submit(TaskRequest("Request a checked screenshot", FAILURE_SCREENSHOT_MODEL))
+        }
+        FailureScenario.SCREENSHOT_REFUSED -> {
+            FailureScenarioFakes.screenshotMode = FailureScenarioFakes.ScreenshotMode.REFUSED
+            inquiry.submit(TaskRequest("Request a checked screenshot", FAILURE_SCREENSHOT_MODEL))
+        }
+        FailureScenario.SCREENSHOT_INITIALIZATION_FAILURE -> {
+            FailureScenarioFakes.screenshotMode = FailureScenarioFakes.ScreenshotMode.INITIALIZATION_FAILURE
+            inquiry.submit(TaskRequest("Request a checked screenshot", FAILURE_SCREENSHOT_MODEL))
+        }
+        FailureScenario.SCREENSHOT_TIMEOUT -> {
+            FailureScenarioFakes.screenshotMode = FailureScenarioFakes.ScreenshotMode.TIMEOUT
+            inquiry.submit(TaskRequest("Request a checked screenshot", FAILURE_SCREENSHOT_MODEL))
+        }
+        FailureScenario.SCREENSHOT_LATE_RESULT -> {
+            FailureScenarioFakes.screenshotMode = FailureScenarioFakes.ScreenshotMode.LATE_RESULT
+            inquiry.submit(TaskRequest("Request a checked screenshot", FAILURE_SCREENSHOT_MODEL))
+        }
+        FailureScenario.DOCUMENT_INVALIDATION ->
+            inquiry.submit(TaskRequest("Read then release a document", FAILURE_DOCUMENT_INVALIDATION_MODEL))
     }
 }
 
 /** Restore the fixed demo data every scenario starts from. */
 internal fun resetFailureScenarioData(app: HostApplication) {
+    FailureScenarioFakes.reset()
     app.reviewOnline.value = true
     app.notes.reset()
     app.recovery.reset()

@@ -70,6 +70,7 @@ class HostApplication : Application() {
         notes.register(inquiry)
         recovery.register(this)
         ShareDemo.install(this)
+        DeveloperMenu.install(this)
         inquiry.tools.register("show_preview", "Focus the summary in Inquiry", """{"type":"object"}""") {
             withHostUi { activity ->
                 activity.findViewById<TextView>(R.id.reply).apply {

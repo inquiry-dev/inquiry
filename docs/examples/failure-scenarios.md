@@ -26,9 +26,14 @@ fails. The four Host variants therefore differ:
 | Network loss and restore | yes | yes | yes | yes |
 | Model retry after a partial response | yes | yes | yes | yes |
 | Document replacement before share approval | yes | no | no | no |
+| Document invalidation after release | yes | no | no | no |
 | Native PDF interruption | no | yes | yes | yes |
 | Sensitive screen handoff after restart | no | no | yes | yes |
 | Checked screenshot limits | no | no | no | yes |
+| Checked screenshot refused (no image) | no | no | no | yes |
+| Checked screenshot initialization failure | no | no | no | yes |
+| Checked screenshot eight-second timeout | no | no | no | yes |
+| Checked screenshot late result discarded | no | no | no | yes |
 
 Querying model and module state is part of the Inspector's
 **Capabilities & approvals** view: it lists the Model Clients and demo
@@ -128,6 +133,17 @@ continues saved work).
    again reviews the current file. A replaced document never silently
    rides an old approval to a receiver.
 
+### Document invalidation after release (core variant)
+
+1. Choose **Document invalidation after release**.
+2. The debug fake creates a Conversation document, reads it exactly once,
+   then releases its File ID.
+3. Expected: the model reports the document invalidated, the read happens
+   once with no duplicate side effect, and a later `openRead` on the
+   released File ID reports unavailable. Re-registering (for example after
+   replacing the source) issues a new File ID; the released one is never
+   silently reused.
+
 ### Native PDF interruption (native, automation and full variants)
 
 1. Complete a meeting summary, then create the weekly PDF from the Host.
@@ -163,6 +179,30 @@ continues saved work).
    the SDK may fall back to the screen tree. The Trace span and the tool
    result keep the structured reason (for example `screenshot_timeout`).
 
+The menu also launches each of those branches directly through debug-only
+fake services in the demo Host (no fault-injection API in the SDK):
+
+- **Checked screenshot refused (no image)**: capture is refused; the
+  model receives only `screenshot_not_installed`, and the Trace timeline
+  shows the Tool span failed with `ToolFailure`.
+- **Checked screenshot initialization failure**: the on-device checks
+  fail to initialize; the model receives only
+  `ocr_initialization_failed`, with the same failed Tool span in the
+  Trace.
+- **Checked screenshot eight-second timeout**: the fake checks exceed
+  eight seconds; the Tool span fails after the limit with
+  `screenshot_timeout` and no image is attached.
+- **Checked screenshot late result discarded**: a recognizer result
+  arriving after the eight-second limit completes in the fake but is
+  discarded — it never reaches the model input, the result text or any
+  export.
+
+The sensitive-screen menu entry likewise launches a debug fake screen
+whose field value never leaves the fake: the model and the persisted
+record carry only the `verification_code` category, the Trace keeps the
+Tool span, and reopening a copy of the records by Task ID (simulated
+restart) does not re-run the screen read.
+
 ## Authorization, capability and export checks
 
 The Inspector's other two surfaces are part of the same acceptance:
@@ -185,6 +225,38 @@ history in the core test suites, and the sensitive-screen suites assert
 that saved records, traces, events and model input for a handoff contain
 no field values, trigger words, screen trees or images — only the wait
 state, the decision category and the target app.
+
+With explicit debug detail configuration the failure-scenario suite also
+exports Verbose and Full (a ZIP holding only checked PNGs; the fake
+attaches none) and inspects public TaskEvents, second-step model input
+and the persisted record JSON, using canaries from a sensitive-screen
+field value, a screenshot/image payload, shared document content and
+Host Tool private arguments/results:
+
+- Absent at every export level and from events, model input and the
+  persisted record: the sensitive field value, the image payload and the
+  document content. The fakes hold them internally and return only a
+  category or a size.
+- Absent from Standard, Verbose and Full exports: Host Tool private
+  argument and result fields. The debug reviewer returns only the
+  allowlisted `public` projection, so Verbose/Full may contain the
+  reviewed public values, reviewed model output and checked screenshots
+  — never credentials, raw OCR or sensitive-screen content.
+- Allowed at the Host-trusted boundaries only: a Host Tool call's own
+  arguments appear in public TaskEvents and in the Host-private
+  persisted exchange record (the SDK record contract). Those records
+  are never exported; Standard contains no `details` at all.
+
+A release build rejects Verbose and Full outright — collecting details
+and exporting them both fail even in a debuggable context, and no bytes
+are written (covered by the core release-variant suite, which runs in
+the acceptance set). Exporting Standard in release is unaffected.
+
+From the failure-scenario flow, the Inspector's **Capabilities &
+approvals** tab also lists the packaged Model Clients and demo tools and
+the remembered approvals: revoking a remembered *Always* approval there
+takes effect immediately, and resetting the failure-scenario data clears
+remembered authorizations as well.
 
 ## Simulated failures vs. real-device acceptance
 

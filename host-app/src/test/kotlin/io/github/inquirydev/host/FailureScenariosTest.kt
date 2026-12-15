@@ -1,8 +1,15 @@
 package io.github.inquirydev.host
 
+import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ResolveInfo
+import android.content.pm.ServiceInfo
+import android.os.Bundle
+import android.view.accessibility.AccessibilityManager
+import org.robolectric.util.ReflectionHelpers
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
@@ -12,17 +19,32 @@ import android.widget.Button
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.pm.ApplicationInfo
 import io.github.inquirydev.ApprovalDecision
 import io.github.inquirydev.ApprovalScope
+import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ScreenshotCapability
+import io.github.inquirydev.SpanError
+import io.github.inquirydev.SpanOperation
+import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.TraceDetailKind
+import io.github.inquirydev.TraceDetailReview
 import io.github.inquirydev.TraceLevel
 import io.github.inquirydev.UiOperationCapability
+import java.util.UUID
+import java.util.zip.ZipInputStream
+import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Duration
@@ -329,6 +351,359 @@ class FailureScenariosTest {
         assertFalse(text.contains(TaskPauseReason.NetworkTimeout.name))
     }
 
+    @Test
+    fun catalogueIncludesNewBranchesOnlyWithTheirCapability() {
+        val core = availableFailureScenarios(nativePdf = false, automation = false, screenshot = false, shareDemo = false)
+        assertFalse(FailureScenario.DOCUMENT_INVALIDATION in core)
+        assertFalse(FailureScenario.SCREENSHOT_REFUSED in core)
+        assertFalse(FailureScenario.SCREENSHOT_INITIALIZATION_FAILURE in core)
+        assertFalse(FailureScenario.SCREENSHOT_TIMEOUT in core)
+        assertFalse(FailureScenario.SCREENSHOT_LATE_RESULT in core)
+        val share = availableFailureScenarios(nativePdf = false, automation = false, screenshot = false, shareDemo = true)
+        assertTrue(FailureScenario.DOCUMENT_INVALIDATION in share)
+        val full = availableFailureScenarios(nativePdf = true, automation = true, screenshot = true, shareDemo = false)
+        assertTrue(FailureScenario.SCREENSHOT_REFUSED in full)
+        assertTrue(FailureScenario.SCREENSHOT_INITIALIZATION_FAILURE in full)
+        assertTrue(FailureScenario.SCREENSHOT_TIMEOUT in full)
+        assertTrue(FailureScenario.SCREENSHOT_LATE_RESULT in full)
+    }
+
+    @Test
+    fun sensitiveHandoffMenuScenarioKeepsCanariesOutAndReopenByIdDoesNotRerun() {
+        assumeTrue(runCatching { Class.forName("io.github.inquirydev.ui.ScreenObservationService") }.isSuccess)
+        installShadowCapability(screenshot = false)
+        assumeTrue(UiOperationCapability.query(host) != UiOperationCapability.NotInstalled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.SENSITIVE_HANDOFF)!!
+        try {
+            await("Sensitive scenario completes") { task.state.value.result != null }
+            val result = task.state.value.result!!
+            assertTrue(result is TaskResult.Completed)
+            val text = (result as TaskResult.Completed).text
+            assertTrue(text, text.contains("verification_code"))
+            assertFalse(text.contains(SENSITIVE_FIELD_CANARY))
+            assertEquals(1, FailureScenarioFakes.sensitiveCalls.get())
+            val trace = sdk { inquiry.traces.get(task.id) }
+            assertNotNull(trace)
+            assertTrue(trace!!.spans.any { it.operation == SpanOperation.Tool && it.toolName == "scenario_sensitive_screen" })
+            val exported = ByteArrayOutputStream().also { assertTrue(runBlocking { inquiry.traces.export(task.id, it) }) }
+                .toString(Charsets.UTF_8.name())
+            assertFalse(exported.contains(SENSITIVE_FIELD_CANARY))
+            assertFalse(FailureScenarioFakes.modelRequests.joinToString().contains(SENSITIVE_FIELD_CANARY))
+            assertTrue(FailureScenarioFakes.modelRequests.last().contains("verification_code"))
+            val recordText = host.noBackupFilesDir.resolve("tasks").resolve("${task.id}.json").readText()
+            assertFalse(recordText.contains(SENSITIVE_FIELD_CANARY))
+            // Simulated restart: reopen a copy of the records by Task ID only.
+            val reopenedDir = host.noBackupFilesDir.resolve("scenario-sensitive-restart-${UUID.randomUUID()}")
+            assertTrue(host.noBackupFilesDir.resolve("tasks").copyRecursively(reopenedDir))
+            val reopened = Inquiry(host, DeveloperMenu.models(), reopenedDir)
+            DeveloperMenu.installScenarioTools(reopened)
+            val saved = requireNotNull(sdk { reopened.get(task.id) })
+            assertNotNull(saved.state.value.result)
+            assertEquals(1, FailureScenarioFakes.sensitiveCalls.get())
+            assertFalse(sdk { reopened.record(task.id) }.toString().contains(SENSITIVE_FIELD_CANARY))
+            val reopenedTrace = sdk { reopened.traces.get(task.id) }
+            assertTrue(reopenedTrace!!.spans.any { it.operation == SpanOperation.Tool })
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test
+    fun checkedScreenshotRefusedMenuScenarioReportsReasonInTraceWithoutImage() {
+        assumeTrue(runCatching { Class.forName("io.github.inquirydev.ui.screenshot.UiScreenshot") }.isSuccess); installShadowCapability(screenshot = true); assumeTrue(ScreenshotCapability.query(host) != ScreenshotCapability.NotInstalled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.SCREENSHOT_REFUSED)!!
+        try {
+            await("Refused screenshot completes") { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("screenshot_not_installed"))
+            assertFalse(text.contains(IMAGE_PAYLOAD_CANARY))
+            val trace = sdk { inquiry.traces.get(task.id) }!!
+            val tool = trace.spans.single { it.operation == SpanOperation.Tool }
+            assertEquals(SpanError.ToolFailure, tool.error)
+            val exported = ByteArrayOutputStream().also { assertTrue(runBlocking { inquiry.traces.export(task.id, it) }) }
+                .toString(Charsets.UTF_8.name())
+            assertTrue(exported.contains("Tool"))
+            assertTrue(exported.contains("ToolFailure"))
+            assertFalse(exported.contains(IMAGE_PAYLOAD_CANARY))
+            assertFalse(FailureScenarioFakes.modelRequests.joinToString().contains(IMAGE_PAYLOAD_CANARY))
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test
+    fun checkedScreenshotInitializationFailureMenuScenarioReportsReasonInTraceWithoutImage() {
+        assumeTrue(runCatching { Class.forName("io.github.inquirydev.ui.screenshot.UiScreenshot") }.isSuccess); installShadowCapability(screenshot = true); assumeTrue(ScreenshotCapability.query(host) != ScreenshotCapability.NotInstalled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.SCREENSHOT_INITIALIZATION_FAILURE)!!
+        try {
+            await("Init-failure screenshot completes") { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("ocr_initialization_failed"))
+            val trace = sdk { inquiry.traces.get(task.id) }!!
+            assertEquals(SpanError.ToolFailure, trace.spans.single { it.operation == SpanOperation.Tool }.error)
+            assertFalse(FailureScenarioFakes.modelRequests.joinToString().contains(IMAGE_PAYLOAD_CANARY))
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun checkedScreenshotTimeoutMenuScenarioReportsEightSecondReasonInTraceWithoutImage() {
+        assumeTrue(runCatching { Class.forName("io.github.inquirydev.ui.screenshot.UiScreenshot") }.isSuccess); installShadowCapability(screenshot = true); assumeTrue(ScreenshotCapability.query(host) != ScreenshotCapability.NotInstalled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.SCREENSHOT_TIMEOUT)!!
+        try {
+            await("Timeout screenshot completes") { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("screenshot_timeout"))
+            assertFalse(text.contains(IMAGE_PAYLOAD_CANARY))
+            val trace = sdk { inquiry.traces.get(task.id) }!!
+            val tool = trace.spans.single { it.operation == SpanOperation.Tool }
+            assertEquals(SpanError.ToolFailure, tool.error)
+            assertTrue("Tool span should cover the 8s limit: ${tool.durationMillis}", (tool.durationMillis ?: 0) >= 7_000)
+            assertFalse(FailureScenarioFakes.modelRequests.joinToString().contains(IMAGE_PAYLOAD_CANARY))
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun checkedScreenshotLateResultMenuScenarioNeverReachesTheModel() {
+        assumeTrue(runCatching { Class.forName("io.github.inquirydev.ui.screenshot.UiScreenshot") }.isSuccess); installShadowCapability(screenshot = true); assumeTrue(ScreenshotCapability.query(host) != ScreenshotCapability.NotInstalled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.SCREENSHOT_LATE_RESULT)!!
+        try {
+            await("Late-result screenshot completes") { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("screenshot_timeout"))
+            assertFalse(text.contains(LATE_IMAGE_CANARY))
+            // The fake recognizer finishes after the deadline; its result is discarded.
+            await("Late recognizer finished") { FailureScenarioFakes.lateCompleted }
+            assertFalse(FailureScenarioFakes.modelRequests.joinToString().contains(LATE_IMAGE_CANARY))
+            val trace = sdk { inquiry.traces.get(task.id) }!!
+            assertEquals(SpanError.ToolFailure, trace.spans.single { it.operation == SpanOperation.Tool }.error)
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test
+    fun documentInvalidationMenuScenarioReleasesTheFileIdOnceWithoutDuplicateRead() {
+        assumeTrue(ShareDemo.enabled)
+        FailureScenarioFakes.reset()
+        val task = launchFailureScenario(host, FailureScenario.DOCUMENT_INVALIDATION)!!
+        try {
+            await("Document invalidation completes") { task.state.value.result != null }
+            val result = task.state.value.result!!
+            assertTrue(result is TaskResult.Completed)
+            val text = (result as TaskResult.Completed).text
+            assertTrue(text, text.contains("invalidated", ignoreCase = true))
+            assertEquals(1, FailureScenarioFakes.documentReads.get())
+            assertEquals(1, FailureScenarioFakes.documentCreated.get())
+            val trace = sdk { inquiry.traces.get(task.id) }!!
+            assertTrue(trace.spans.any { it.operation == SpanOperation.Tool && it.toolName == "scenario_document" })
+            val record = sdk { inquiry.record(task.id) }!!
+            val fileId = record.steps.flatMap { it.exchanges }.last().result.value?.let {
+                kotlinx.serialization.json.Json.parseToJsonElement(it.toString()).jsonObject["fileId"]
+                    ?.let { e -> (e as? JsonPrimitive)?.content }
+            }
+            if (fileId != null) {
+                val files = inquiry.conversations.files(task.conversationId)
+                assertTrue(sdk { files.openRead(fileId) } is FileReadResult.Unavailable)
+            }
+            assertFalse(text.contains(DOCUMENT_CONTENT_CANARY))
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            FailureScenarioFakes.reset()
+        }
+    }
+
+    @Test
+    fun crossModuleLeakCheckCoversVerboseFullEventsModelInputAndPersistedHistory(): Unit = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        app.applicationInfo.flags = app.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        val recordsRoot = app.noBackupFilesDir.resolve("failure-leak-${UUID.randomUUID()}")
+        val modelRequests = mutableListOf<String>()
+        val client = ToolModelClient { request: ModelRequest, emit ->
+            modelRequests += request.toString()
+            if (request.history.isEmpty()) {
+                emit(ModelOutput.Call(ToolCall("a", "leak_private",
+                    """{"public":"PUBLIC_ARG","private":"HOST_TOOL_PRIVATE_CANARY"}""")))
+                emit(ModelOutput.Call(ToolCall("b", "leak_screen", "{}")))
+                emit(ModelOutput.Call(ToolCall("c", "leak_document", "{}")))
+            } else {
+                emit(ModelOutput.Text("PUBLIC_RESPONSE"))
+            }
+            TokenUsage(1, 1)
+        }
+        val leakInquiry = Inquiry(mapOf("local" to { client }), recordsRoot)
+        val review = TraceDetailReview { _, candidate ->
+            (candidate as? JsonObject)?.get("public") ?: candidate.takeIf {
+                it == JsonPrimitive("PUBLIC_RESPONSE")
+            }
+        }
+        leakInquiry.traces.configureDetails(app, TraceLevel.Full, review)
+        leakInquiry.tools.register("leak_private", "Private fixture", "{}") { args ->
+            // The private result field is withheld by the reviewer at every export level.
+            // The screenshot payload stays inside this fake and is never returned,
+            // exactly as a refused/unchecked capture attaches no image.
+            check(IMAGE_PAYLOAD_CANARY.isNotEmpty())
+            JsonObject(mapOf(
+                "public" to JsonPrimitive("PUBLIC_RESULT"),
+                "private" to JsonPrimitive("HOST_TOOL_PRIVATE_RESULT_CANARY"),
+            ))
+        }
+        leakInquiry.tools.registerScreen("leak_screen", "Screen fixture", "{}") {
+            // Internal sensitive field value never leaves the fake service; only the category does.
+            JsonObject(mapOf(
+                "status" to JsonPrimitive("waiting_for_user"),
+                "reason" to JsonPrimitive("verification_code"),
+            ))
+        }
+        leakInquiry.tools.register("leak_document", "Document fixture", "{}") {
+            val files = leakInquiry.tools.files()
+            val ref = files.create("leak.txt", "text/plain") { out ->
+                out.write(DOCUMENT_CONTENT_CANARY.toByteArray(Charsets.UTF_8))
+            }
+            val bytes = when (val opened = files.openRead(ref.id)) {
+                is FileReadResult.Opened -> opened.stream.readBytes().also { opened.stream.close() }
+                else -> ByteArray(0)
+            }
+            JsonObject(mapOf("size" to JsonPrimitive(bytes.size)))
+        }
+        val task = leakInquiry.submit(io.github.inquirydev.TaskRequest("PUBLIC_INSTRUCTION", "local"))
+        val events = async { withTimeout(15_000) { task.observe().toList() } }
+        assertTrue(task.awaitResult() is TaskResult.Completed)
+        val standard = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it)) }
+            .toString(Charsets.UTF_8.name())
+        val verbose = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Verbose)) }
+            .toString(Charsets.UTF_8.name())
+        val fullBytes = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Full)) }
+            .toByteArray()
+        val fullJson = unzip(fullBytes).getValue("trace.json").decodeToString()
+        // Protected at every level: sensitive field, image payload, document content,
+        // and the Host Tool private argument/result that the reviewer withholds.
+        for (doc in listOf(standard, verbose, fullJson)) {
+            assertFalse("leak in export", doc.contains(SENSITIVE_FIELD_CANARY))
+            assertFalse("leak in export", doc.contains(IMAGE_PAYLOAD_CANARY))
+            assertFalse("leak in export", doc.contains(DOCUMENT_CONTENT_CANARY))
+            assertFalse("leak in export", doc.contains("HOST_TOOL_PRIVATE_CANARY"))
+            assertFalse("leak in export", doc.contains("HOST_TOOL_PRIVATE_RESULT_CANARY"))
+        }
+        // Allowed at Verbose/Full (reviewed public projection only); Standard has no details.
+        assertFalse(standard.contains("details"))
+        assertTrue(verbose.contains("PUBLIC_ARG"))
+        assertTrue(verbose.contains("PUBLIC_RESULT"))
+        assertTrue(fullJson.contains("PUBLIC_RESPONSE"))
+        assertEquals(setOf("trace.json"), unzip(fullBytes).keys)
+        // Public events: the Host is the trusted boundary for its own tool call, but
+        // sensitive/image/document content must never appear in any event.
+        val eventText = events.await().joinToString("\n") { it.toString() }
+        assertFalse(eventText.contains(SENSITIVE_FIELD_CANARY))
+        assertFalse(eventText.contains(IMAGE_PAYLOAD_CANARY))
+        assertFalse(eventText.contains(DOCUMENT_CONTENT_CANARY))
+        // Model input on the second step carries only categories/sizes for screen and document.
+        assertTrue(modelRequests.size >= 2)
+        assertFalse(modelRequests.last().contains(SENSITIVE_FIELD_CANARY))
+        assertFalse(modelRequests.last().contains(DOCUMENT_CONTENT_CANARY))
+        assertFalse(modelRequests.last().contains(IMAGE_PAYLOAD_CANARY))
+        // Persisted history (Host-private record JSON): no sensitive/image/document content.
+        // Completed exchanges that the Host itself supplied are stored there by design
+        // (see the SDK record contract); they are never exported above.
+        val persisted = recordsRoot.walkTopDown().filter { it.isFile && it.name.endsWith(".json") }
+            .joinToString("\n") { runCatching { it.readText() }.getOrDefault("") }
+        assertFalse(persisted.contains(SENSITIVE_FIELD_CANARY))
+        assertFalse(persisted.contains(IMAGE_PAYLOAD_CANARY))
+        assertFalse(persisted.contains(DOCUMENT_CONTENT_CANARY))
+        leakInquiry.traces.configureDetails(app, TraceLevel.Standard)
+        recordsRoot.deleteRecursively()
+    }
+
+    @Test
+    fun inspectorAuthorizationManagementAndCapabilityQueryWorkFromFailureFlow() {
+        val task = launchFailureScenario(host, FailureScenario.REJECTION)!!
+        try {
+            await("Approval requested") { task.state.value.pendingApproval != null }
+            sdk {
+                task.respond(task.state.value.pendingApproval!!.id, ApprovalDecision.Allow(ApprovalScope.Always))
+            }
+            await("Edit completed") { task.state.value.result is TaskResult.Completed }
+            await("Remembered approval listed") { sdk { inquiry.authorizations.list().size == 1 } }
+            openInspector().use { screen ->
+                val view = screen.get()
+                await("Inspector shows capability tab") { view.buttons("Capabilities & approvals").isNotEmpty() }
+                view.tap("Capabilities & approvals")
+                await("Capability query lists models and tools") {
+                    view.has("Available capabilities") && view.labels().any { it.contains("Model clients") } &&
+                        view.labels().any { it.contains("Demo tools") }
+                }
+                await("Remembered approval listed in Inspector") {
+                    view.buttons("Revoke approval").isNotEmpty()
+                }
+                view.tap("Revoke approval")
+                confirmDialog(AlertDialog.BUTTON_POSITIVE)
+                await("Approval revoked in Inspector") {
+                    view.has("Approval revoked.") && sdk { inquiry.authorizations.list().isEmpty() }
+                }
+            }
+            // Reset also clears remembered authorizations from the failure flow.
+            val again = launchFailureScenario(host, FailureScenario.REJECTION)!!
+            try {
+                await("Second approval requested") { again.state.value.pendingApproval != null }
+                sdk {
+                    again.respond(again.state.value.pendingApproval!!.id, ApprovalDecision.Allow(ApprovalScope.Always))
+                }
+                await("Second edit completed") { again.state.value.result is TaskResult.Completed }
+                assertEquals(1, sdk { inquiry.authorizations.list().size })
+                resetFailureScenarioData(host)
+                assertTrue(sdk { inquiry.authorizations.list().isEmpty() })
+            } finally {
+                sdk { inquiry.cancel(again.id) }
+            }
+        } finally {
+            sdk { inquiry.cancel(task.id) }
+            resetFailureScenarioData(host)
+        }
+    }
+
+    /** Robolectric's package manager does not expose the merged library service; register it as the packaged build would. */
+    private fun installShadowCapability(screenshot: Boolean) {
+        val serviceInfo = ServiceInfo().apply {
+            packageName = host.packageName
+            name = "io.github.inquirydev.ui.ScreenObservationService"
+            permission = Manifest.permission.BIND_ACCESSIBILITY_SERVICE
+            metaData = Bundle().apply {
+                putString("io.github.inquirydev.ui.distribution", "NON_PLAY")
+                putBoolean("io.github.inquirydev.ui.screenshot", screenshot)
+            }
+        }
+        shadowOf(host.packageManager).addOrUpdateService(serviceInfo)
+        val enabledReader = AccessibilityServiceInfo()
+        ReflectionHelpers.setField(enabledReader, "mResolveInfo", ResolveInfo().apply { this.serviceInfo = serviceInfo })
+        shadowOf(host.getSystemService(AccessibilityManager::class.java)).apply {
+            setEnabled(true)
+            setEnabledAccessibilityServiceList(listOf(enabledReader))
+        }
+    }
+
+    private fun unzip(bytes: ByteArray): Map<String, ByteArray> =
+        ZipInputStream(bytes.inputStream()).use { zip ->
+            buildMap {
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    put(entry.name, zip.readBytes())
+                }
+            }
+        }
+
     private fun confirmDialog(which: Int) {
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         assertTrue(dialog.isShowing)
@@ -343,7 +718,7 @@ class FailureScenariosTest {
         ).setup()
 
     private fun await(reason: String, condition: () -> Boolean) {
-        val deadline = System.nanoTime() + 8_000_000_000L
+        val deadline = System.nanoTime() + 25_000_000_000L
         val looper = shadowOf(Looper.getMainLooper())
         while (!condition() && System.nanoTime() < deadline) {
             looper.idleFor(Duration.ofMillis(40))

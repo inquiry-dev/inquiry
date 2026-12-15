@@ -1,6 +1,7 @@
 package io.github.inquirydev.host
 
 import android.content.Context
+import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelClient
 import io.github.inquirydev.TaskHandle
 
@@ -18,4 +19,6 @@ internal object DeveloperMenu {
     fun launch(app: HostApplication, title: String): TaskHandle? =
         throw IllegalStateException("Developer menu is not available in release builds")
     fun reset(app: HostApplication) = Unit
+    fun install(app: HostApplication) = Unit
+    fun installScenarioTools(inquiry: Inquiry) = Unit
 }
