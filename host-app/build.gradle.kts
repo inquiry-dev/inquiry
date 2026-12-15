@@ -50,6 +50,12 @@ android {
     }
 
     testOptions.unitTests.all {
+        it.systemProperty("inquiryTestVariant", when {
+            it.name.contains("Full") -> "full"
+            it.name.contains("Automation") -> "automation"
+            it.name.contains("Native") -> "native"
+            else -> "core"
+        })
         providers.gradleProperty("fixtureNativeLibraryPath").orNull?.let { path ->
             it.systemProperty("java.library.path", path)
             it.systemProperty("weeklyPdfNativeFixture", "true")

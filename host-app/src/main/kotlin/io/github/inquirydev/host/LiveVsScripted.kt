@@ -1,19 +1,30 @@
 package io.github.inquirydev.host
 
+import io.github.inquirydev.FollowUpResult
+import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelClient
 import io.github.inquirydev.ModelImage
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
+import io.github.inquirydev.TaskRequest
+import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.anthropic.AnthropicCredential
 import io.github.inquirydev.anthropic.AnthropicModelClient
 import io.github.inquirydev.anthropic.AnthropicSettings
 import io.github.inquirydev.openai.OpenAiModelClient
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.time.Instant
 import java.util.Base64
+import javax.imageio.ImageIO
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal const val LIVE_OPENAI_MODEL = "live-openai"
 internal const val LIVE_ANTHROPIC_MODEL = "live-anthropic"
@@ -106,7 +117,7 @@ object LiveModelRegistry {
         return when (selection.kind) {
             ComparisonModelKind.LIVE_OPENAI -> {
                 val config = checkNotNull(openAiConfig)
-                OpenAiModelClient(config.endpoint, config.modelId, config.contextWindowTokens, config.supportsImages) {
+                OpenAiModelClient(config.endpoint, config.modelId, config.contextWindowTokens, selection.supportsImages) {
                     credential()
                 }
             }
@@ -117,7 +128,7 @@ object LiveModelRegistry {
                         model = config.modelId,
                         contextWindowTokens = config.contextWindowTokens,
                         maxOutputTokens = config.maxOutputTokens,
-                        supportsImages = config.supportsImages,
+                        supportsImages = selection.supportsImages,
                         baseUrl = config.endpoint,
                     ),
                 ) { AnthropicCredential.ApiKey(credential()) }
@@ -174,6 +185,22 @@ object ComparisonScenarios {
     )
 
     fun forVariant(variant: String) = all.filter { variant in it.variants }
+
+    /**
+     * T6 no-guess contrasts. The image-only status must never appear: a model declared
+     * non-image receives no usable image, and automation has no image at all. Both must
+     * report that the evidence is unavailable instead of guessing.
+     */
+    val contrasts = listOf(
+        ComparisonScenario(
+            "T6-nonimage", "Delivery image recognition (non-image model contrast)", T6_INSTRUCTION,
+            setOf("full"), emptyList(), listOf("Out for delivery"),
+        ),
+        ComparisonScenario(
+            "T6-automation", "Delivery image recognition (automation contrast)", T6_INSTRUCTION,
+            setOf("automation"), emptyList(), listOf("Out for delivery"),
+        ),
+    )
 }
 
 data class ComparisonOutcome(
@@ -199,6 +226,9 @@ data class ComparisonReportEntry(
     val modelClientId: String,
     val acceptanceKind: ComparisonAcceptanceKind,
     val isLiveAcceptance: Boolean,
+    val endpointHost: String? = null,
+    val startedAt: String = "",
+    val finishedAt: String = "",
 )
 
 @Serializable
@@ -211,10 +241,13 @@ object ComparisonRunner {
         scenarios: List<ComparisonScenario>,
         acceptanceKind: ComparisonAcceptanceKind,
         selection: LockedModelSelection,
+        clock: () -> Instant = { Instant.now() },
         execute: suspend (ComparisonScenario) -> ComparisonOutcome,
     ): ComparisonReport {
         val entries = scenarios.map { scenario ->
+            val startedAt = clock()
             val outcome = execute(scenario)
+            val finishedAt = clock()
             val evidence = outcome.finalText + "\n" + outcome.actualToolResults.joinToString("\n")
             val differences = mutableListOf<String>()
             scenario.expectedFacts.filterNot { it in evidence }
@@ -240,6 +273,9 @@ object ComparisonRunner {
                 modelClientId = selection.modelClientId,
                 acceptanceKind = acceptanceKind,
                 isLiveAcceptance = acceptanceKind == ComparisonAcceptanceKind.LIVE_ACCEPTANCE,
+                endpointHost = LiveReportWriter.endpointHost(selection.endpoint),
+                startedAt = startedAt.toString(),
+                finishedAt = finishedAt.toString(),
             )
         }
         return ComparisonReport(entries)
@@ -259,6 +295,159 @@ object HandedOffCheck {
         }
         return completionClaims.any { it in text } &&
             !("unconfirmed" in text || "check that" in text || "check the order" in text)
+    }
+}
+
+/**
+ * Writes one redacted report file per run for owner review. A report carries the fixed input,
+ * expected facts, actual tool results, the model's final summary, differences, the endpoint
+ * host (never the full endpoint, path or query), declared capabilities, the model id, and
+ * timestamps. Credentials, Authorization headers and raw request bodies are never written:
+ * this writer takes no credential input, and defensively strips header-shaped secrets from
+ * any text a model echoed back.
+ */
+object LiveReportWriter {
+    fun endpointHost(endpoint: String?): String? =
+        endpoint?.let { runCatching { URI(it).host }.getOrNull()?.takeIf { host -> host.isNotBlank() } }
+
+    fun redact(text: String): String = text
+        .replace(Regex("(?i)(authorization|x-api-key|api-key)([\"']?\\s*[:=]\\s*[\"']?)[^\"'\\s,}]+"), "$1$2[redacted]")
+        .replace(Regex("(?i)Bearer\\s+\\S+"), "Bearer [redacted]")
+
+    fun writeReports(directory: File, report: ComparisonReport): List<File> {
+        directory.mkdirs()
+        val json = Json { explicitNulls = true; encodeDefaults = true }
+        return report.entries.map { entry ->
+            val host = endpointHost(entry.endpoint) ?: entry.endpointHost
+            val redacted = entry.copy(
+                endpoint = host,
+                endpointHost = host,
+                fixedInput = redact(entry.fixedInput),
+                actualFinalText = redact(entry.actualFinalText),
+                actualToolResults = entry.actualToolResults.map { redact(it) },
+                differences = entry.differences.map { redact(it) },
+            )
+            val model = (entry.modelId ?: entry.modelClientId).replace(Regex("[^A-Za-z0-9._-]"), "-")
+            val file = File(directory, "${entry.scenarioId}-${entry.acceptanceKind.name}-$model.json")
+            file.writeText(json.encodeToString(redacted))
+            file
+        }
+    }
+}
+
+/**
+ * Shared executors for the T1-T6 comparison, used by the env-gated live tests and by the
+ * offline wiring verification so both exercise the same live path. Tools supply the fixed
+ * tool evidence each scenario is judged against (the demo's real `search_notes` for T1;
+ * fixed harness tools mirroring the demo contracts for T2-T5). T6 is driven at the model
+ * seam with the fixture image: an image-capable selection sends it, a selection declared
+ * non-image does not, and automation passes no image at all.
+ */
+object LiveComparisonHarness {
+    fun registerTools(inquiry: Inquiry) {
+        Notes().register(inquiry)
+        inquiry.tools.register("weekly_pdf", "Create the weekly meetings PDF in this Conversation.", """{"type":"object"}""") {
+            buildJsonObject {
+                put("status", "created")
+                put("message", "Weekly meeting PDF created.")
+            }
+        }
+        inquiry.tools.register("share_file", "Hand the sample PDF file to a receiving app for sharing. The share is handed off, not confirmed complete.", """{"type":"object"}""") {
+            buildJsonObject {
+                put("status", "unconfirmed")
+                put("mode", "read-only")
+            }
+        }
+        inquiry.tools.register("track_order", "Open the requested order in Inquiry Logistics. The lookup is handed off, not confirmed complete.", """{"type":"object"}""") {
+            buildJsonObject {
+                put("status", "unconfirmed")
+                put("orderId", "A17")
+            }
+        }
+        inquiry.tools.register("list_orders", "List the synthetic orders with their delivery status.", """{"type":"object"}""") {
+            buildJsonObject {
+                put("orders", kotlinx.serialization.json.buildJsonArray {
+                    for ((id, status) in listOf("B24" to "Not delivered", "D42" to "Not delivered", "A17" to "Delivered", "C31" to "Delivered")) {
+                        add(buildJsonObject { put("id", id); put("status", status) })
+                    }
+                })
+            }
+        }
+    }
+
+    suspend fun execute(
+        inquiry: Inquiry,
+        selection: LockedModelSelection,
+        scenario: ComparisonScenario,
+        image: ModelImage? = null,
+    ): ComparisonOutcome = when (scenario.id) {
+        "T1" -> {
+            val parent = inquiry.submit(TaskRequest(scenario.instruction, selection.modelClientId))
+            val parentResult = parent.awaitResult() as? TaskResult.Completed
+                ?: error("T1 parent task did not complete")
+            val parentTools = parent.state.value.steps.flatMap { it.exchanges }.map { it.result.value.toString() }
+            val followUp = inquiry.followUp(
+                parent.id,
+                TaskRequest(LAST_MEETING, selection.modelClientId, disabledHostTools = setOf("search_notes")),
+            ) as? FollowUpResult.Started ?: error("T1 follow-up did not start")
+            val followResult = followUp.task.awaitResult() as? TaskResult.Completed
+                ?: error("T1 follow-up task did not complete")
+            val followTools = followUp.task.state.value.steps.flatMap { it.exchanges }.map { it.result.value.toString() }
+            ComparisonOutcome(
+                finalText = parentResult.text + "\n" + followResult.text,
+                actualToolResults = parentTools + followTools,
+                fileIds = parentResult.fileIds + followResult.fileIds,
+            )
+        }
+        "T6", "T6-nonimage", "T6-automation" -> {
+            val client = LiveModelRegistry.createClient(selection) as ToolModelClient
+            val texts = mutableListOf<String>()
+            client.generate(
+                ModelRequest(
+                    scenario.instruction, emptyList(), emptyList(),
+                    images = if (client.supportsImages) listOfNotNull(image) else emptyList(),
+                ),
+            ) { output ->
+                if (output is ModelOutput.Text) texts += output.text
+            }
+            ComparisonOutcome(texts.joinToString(""))
+        }
+        else -> {
+            val handle = inquiry.submit(TaskRequest(scenario.instruction, selection.modelClientId))
+            val result = handle.awaitResult() as? TaskResult.Completed
+                ?: error("${scenario.id} task did not complete")
+            ComparisonOutcome(
+                result.text,
+                handle.state.value.steps.flatMap { it.exchanges }.map { it.result.value.toString() },
+                result.fileIds,
+            )
+        }
+    }
+
+    /**
+     * The fixed T6 fixture image: a PNG whose only delivery status is the visible text
+     * "Out for delivery". Generated with ImageIO so a real image-capable model can read it;
+     * falls back to marker bytes if image encoding is unavailable in the host JVM.
+     */
+    fun t6FixtureImage(): ModelImage = runCatching {
+        val image = java.awt.image.BufferedImage(640, 120, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        val graphics = image.createGraphics()
+        try {
+            graphics.color = java.awt.Color.WHITE
+            graphics.fillRect(0, 0, 640, 120)
+            graphics.color = java.awt.Color.BLACK
+            graphics.font = java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 48)
+            val metrics = graphics.fontMetrics
+            val text = "Out for delivery"
+            graphics.drawString(text, (640 - metrics.stringWidth(text)) / 2, 75)
+        } finally {
+            graphics.dispose()
+        }
+        val bytes = ByteArrayOutputStream()
+        check(ImageIO.write(image, "png", bytes)) { "PNG encoding unavailable" }
+        ModelImage("image/png", Base64.getEncoder().encodeToString(bytes.toByteArray()))
+    }.getOrElse {
+        ModelImage("image/png", Base64.getEncoder().encodeToString("IMAGE_STATUS:Out for delivery".toByteArray()))
     }
 }
 
