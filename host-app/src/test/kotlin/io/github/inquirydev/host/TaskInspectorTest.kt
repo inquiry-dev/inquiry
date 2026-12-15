@@ -63,6 +63,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -273,8 +274,11 @@ class TaskInspectorTest {
         val testInquiry = Inquiry(host, models, recorded)
         val ui = Class.forName("io.github.inquirydev.ui.UiOperation")
         val trusted = { host.packageManager.checkSignatures(host.packageName, target.packageName) == PackageManager.SIGNATURE_MATCH }
-        ui.getMethod("install", Context::class.java, Inquiry::class.java, String::class.java, ComponentName::class.java,
-            Function0::class.java).invoke(ui.getField("INSTANCE").get(null), host, testInquiry, fixture, target, trusted)
+        fun installReader(inquiry: Inquiry) {
+            ui.getMethod("install", Context::class.java, Inquiry::class.java, String::class.java, ComponentName::class.java,
+                Function0::class.java).invoke(ui.getField("INSTANCE").get(null), host, inquiry, fixture, target, trusted)
+        }
+        installReader(testInquiry)
         host.inquiry = testInquiry
         val task = testInquiry.submit(TaskRequest("Check order A17", fixture, integrations = setOf(fixture),
             allowedApps = setOf(target.packageName), targetApps = mapOf(fixture to target.packageName)))
@@ -436,6 +440,7 @@ class TaskInspectorTest {
                     val recoveryRecords = host.noBackupFilesDir.resolve("inspector-recovery")
                     assertTrue(recorded.copyRecursively(recoveryRecords))
                     val restored = Inquiry(host, models, recoveryRecords)
+                    installReader(restored)
                     val saved = checkNotNull(sdk { restored.get(task.id) })
                     assertTrue(saved.state.value.isInterrupted)
                     assertEquals(HostUiKind.SensitiveScreen, saved.state.value.pendingHostUi?.kind)
@@ -448,14 +453,22 @@ class TaskInspectorTest {
                     assertEquals(listOf("First queued", "Second queued"), ran.toList())
                     ran.clear()
                     val resumed = checkNotNull(sdk { restored.resume(task.id) })
-                    await("Explicit recovery continued past the interrupted call") {
-                        resumed.state.value.result is TaskResult.Completed
+                    try {
+                        await("Explicit recovery re-enters the sensitive handoff") {
+                            resumed.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen ||
+                                resumed.state.value.result != null
+                        }
+                        assertEquals(HostUiKind.SensitiveScreen, resumed.state.value.pendingHostUi?.kind)
+                        assertNotEquals(saved.state.value.pendingHostUi?.id, resumed.state.value.pendingHostUi?.id)
+                        assertNull(resumed.state.value.result)
+                        assertTrue(resumed.state.value.steps.flatMap { it.exchanges }.isEmpty())
+                        assertFalse(resumed.state.value.toString().contains(privateScreen))
+                        assertTrue(ran.isEmpty())
+                        assertEquals(0, service.serviceInfo.eventTypes)
+                    } finally {
+                        sdk { restored.cancel(task.id) }
                     }
-                    val prior = resumed.state.value.steps.flatMap { it.exchanges }.single { it.call.id == "read" }
-                    assertTrue(prior.result.interrupted)
-                    assertNull(resumed.state.value.pendingHostUi)
-                    assertFalse(resumed.state.value.toString().contains(privateScreen))
-                    assertEquals(0, service.serviceInfo.eventTypes)
+                    assertEquals(TaskResult.Cancelled, sdk { resumed.awaitResult() })
 
                 }
             }
