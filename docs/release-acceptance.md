@@ -11,6 +11,10 @@ evaluate the local candidate. It is not ready for public distribution:
 3. Physical-device OCR and 16 KiB runtime checks have not run. They gate the
    Screenshot module and every claim of 16 KiB support.
 
+The full source unit test run is also unstable on the same code (see
+[Unit test stability](#unit-test-stability)). Find the cause before relying on
+one passing run.
+
 A successful build is not store approval. Nothing was published.
 
 **Owner gate:** does this evidence suffice to enter a release stage?
@@ -77,7 +81,7 @@ comparison harness.
 
 | Item | Result | Environment and scope |
 | --- | --- | --- |
-| Source unit tests | Pass: 852 tests, 0 failures, 66 skipped. One other run hung | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. The skips are credential-gated live tests. A second run of the same code did not finish: in the Automation variant `BackgroundReviewTest.fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines` failed with `Tool timed out`, then `HostAppTest.scriptedSearchUsesTheRegisteredToolAndOnlyMatchingNotesFromTheDemoWeek` waited on its Task with no CPU use until it was stopped after more than an hour. The cause is unknown. |
+| Source unit tests | **Unstable**: 852 tests passed in one full run, not in two others | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. 66 skips are credential-gated live tests. See [Unit test stability](#unit-test-stability). |
 | Host tests against published AARs | Pass on isolated rerun | Robolectric. First run, in parallel with other load: 530 tests, 7 failures, all in Full, most of them wait timeouts. Full rerun alone: 126 tests, 0 failures, 12 skipped. Treat these tests as sensitive to load. |
 | Online and offline intake | Pass | Fresh consumer projects, BOM and explicit versions, over loopback HTTP and from the extracted ZIP with Gradle offline and a warm third-party cache. Remote HTTPS delivery: unverified. |
 | Packaging matrix | Pass | Real AARs: 3 positive builds, 14 expected failures (Play violations, undeclared NON_PLAY, mixed versions, low minSdk, unsupported or missing ABI filters, missing manifest placeholder). Synthetic policy fixtures: 9 cases. |
@@ -97,6 +101,20 @@ comparison harness.
 | Maven Central readiness | **Fail** | See [Publication](#publication-and-versioning). |
 | Published binaries free of build-machine data | **Fail** | The Native AAR's Prefab libraries carry debug information with absolute local paths. |
 | Play review, Data safety | Unverified | External review. |
+
+### Unit test stability
+
+Three full runs of the same code on one machine:
+
+| Run | Result |
+| --- | --- |
+| 1 | 852 tests, 0 failures, 66 skipped. |
+| 2 | Did not finish. In the Automation variant `BackgroundReviewTest.fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines` failed with `Tool timed out`, then `HostAppTest.scriptedSearchUsesTheRegisteredToolAndOnlyMatchingNotesFromTheDemoWeek` waited on its Task with no CPU use until it was stopped after more than an hour. |
+| 3 | 852 tests, 7 failures, all in the Automation variant: four in `TaskInspectorTest`, three in `UrlOpenTest`, all waits that timed out. Two were `TaskQueue.cancel` not returning within 5 s. |
+
+The Automation variant run alone afterwards passed: 148 tests, 0 failures, 18
+skipped. The cause is unknown. Load on the machine is one possibility; a real
+defect in Task completion or cancellation is not ruled out.
 
 ### Share expiry and grant revocation
 
