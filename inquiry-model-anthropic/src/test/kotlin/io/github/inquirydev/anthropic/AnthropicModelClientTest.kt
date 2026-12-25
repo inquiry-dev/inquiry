@@ -241,6 +241,31 @@ class AnthropicModelClientTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun toolSchemasWithoutARootTypeAreSentAsObjects() = runBlocking {
+        Endpoint().use { endpoint ->
+            // The API rejects the whole request when any tool schema has no root type.
+            endpoint.enqueue { exchange ->
+                val tools = endpoint.request().body.getValue("tools").jsonArray.map { it.jsonObject }
+                val missing = tools.indexOfFirst { "type" !in it.getValue("input_schema").jsonObject }
+                if (missing >= 0) exchange.status(400, body =
+                    """{"type":"error","error":{"type":"invalid_request_error","message":"tools.$missing.custom.input_schema.type: Field required"}}""")
+                else {
+                    assertEquals(json("""{"type":"object"}"""), tools[0]["input_schema"])
+                    assertEquals(json("""{"properties":{"a":{"type":"string"}},"type":"object"}"""), tools[1]["input_schema"])
+                    exchange.stream(textResponse("OK"))
+                }
+            }
+            val tools = listOf(
+                ToolDefinition("empty", "No arguments", "{}"),
+                ToolDefinition("untyped", "One argument", """{"properties":{"a":{"type":"string"}}}"""),
+            )
+            val output = mutableListOf<ModelOutput>()
+            endpoint.client().generate(ModelRequest("Go", tools, emptyList())) { output += it }
+            assertEquals(listOf(ModelOutput.Text("OK")), output)
+        }
+    }
+
     @Test
     fun thinkingAndSignaturesAreDiscardedBeforeTextAndTools() = runBlocking {
         Endpoint().use { endpoint ->

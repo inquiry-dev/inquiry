@@ -114,7 +114,9 @@ from the checked screenshot. The contrasts must instead report that the evidence
 a model declared non-image (`T6-nonimage`, run for you by the full-variant command) is not
 offered the capture tool, and automation (`T6-automation`, run for you by the automation
 command) has no screenshot module at all. A guessed status in either contrast is a failed
-difference in its report.
+difference in its report. If a contrast model asks
+a question (for example, for the image), the harness replies with a fixed "No image is
+available" answer, records both under `scriptedAnswers`, and judges the final reply.
 
 The model for each Task stays the one named by the corresponding
 `INQUIRY_LIVE_<provider>_MODEL` environment variable, locked into the Task at submit; a follow-up

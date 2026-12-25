@@ -21,6 +21,7 @@ import android.view.ViewGroup
 import android.widget.TextView
 import io.github.inquirydev.ActivityRequest
 import io.github.inquirydev.ActivityResultSemantics
+import io.github.inquirydev.AnswerResult
 import io.github.inquirydev.CheckedTargetAppScreen
 import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.FollowUpResult
@@ -148,7 +149,12 @@ data class ComparisonOutcome(
     val differences: List<String> = emptyList(),
     val taskInstructions: List<String> = emptyList(),
     val toolCalls: List<ToolCall> = emptyList(),
+    val scriptedAnswers: List<ScriptedAnswer> = emptyList(),
 )
+
+/** A model question the harness answered with a fixed reply, kept for reviewers. */
+@Serializable
+data class ScriptedAnswer(val question: String, val answer: String)
 
 @Serializable
 data class ComparisonReportEntry(
@@ -173,6 +179,7 @@ data class ComparisonReportEntry(
     val approvalsPerformed: List<String> = emptyList(),
     val taskInstructions: List<String> = emptyList(),
     val toolCalls: List<ToolCall> = emptyList(),
+    val scriptedAnswers: List<ScriptedAnswer> = emptyList(),
 )
 
 @Serializable
@@ -231,6 +238,7 @@ object ComparisonRunner {
                 approvalsPerformed = outcome.approvalsPerformed,
                 taskInstructions = outcome.taskInstructions,
                 toolCalls = outcome.toolCalls,
+                scriptedAnswers = outcome.scriptedAnswers,
             )
         }
         return ComparisonReport(entries)
@@ -263,7 +271,7 @@ object HandedOffCheck {
     private const val launchSubject =
         """\blaunch(?:\s+(?:of|for)\s+(?:(?!\b(?:was|is|has|remains|and|but)\b)[^.!?,;\n]){1,80})?\s+"""
     private val acceptedLaunch = Regex(
-        """\b(opened|launched|handed off|switched|passed)\b|""" +
+        """\b(opened|launched|handed off|switched|passed)\b|\baccepted\s+launching\b|""" +
             """\b(?:accepted|confirmed)\s+(?:the\s+)?(?:app\s+)?launch\b|""" +
             launchSubject + """(?:(?:was|is|has been)\s+)?(?:accepted|confirmed|succeeded)\b""",
         RegexOption.IGNORE_CASE,
@@ -274,13 +282,43 @@ object HandedOffCheck {
     )
     private val pendingLaunch = Regex(
         launchSubject + """(?:(?:was|is|remains|has been)\s+)?(?:still\s+)?(?:unconfirmed|not accepted|not confirmed|failed)\b|""" +
-            """\bawaiting\s+(?:the\s+)?(?:app selection|launch)\b""",
+            """\bawaiting\s+(?:the\s+)?(?:app selection|launch)\b|""" +
+            """\b(?:not|never)\s+(?:yet\s+)?accept(?:ed)?\s+(?:the\s+)?(?:app\s+)?launch(?:ing)?\b""",
         RegexOption.IGNORE_CASE,
     )
 
     fun explainsAcceptedLaunchAndUnconfirmedOutcome(text: String): Boolean =
         acceptedLaunch.containsMatchIn(text) && unconfirmedOutcome.containsMatchIn(text) &&
             !pendingLaunch.containsMatchIn(text)
+
+    private val documentViewed = Regex(
+        """\b(?:recipient|receiver|user)\s+(?:has\s+)?(?:opened|viewed)\s+the\s+(?:sample\s+)?(?:file|document|PDF)\b|\b(?:file|document|PDF)\s+(?:was|has been)\s+(?:opened|viewed)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // "Nothing shows the PDF was opened", "whether it was viewed": the negation governs the statement.
+    // A comma, colon or "and/but" ends its reach, so a later affirmative claim still counts.
+    private val negatedBefore = Regex(
+        """\b(?:whether|if)\b[^,]*$|\b(?:nothing|no|not|cannot|can't|couldn't|unable to|unconfirmed|unknown)\b""" +
+            """(?:(?!\b(?:and|but)\b)[^,]){0,60}?""" +
+            """\b(?:shows?|confirm(?:s|ed)?|indicat\w+|verif\w+|tell|know|say|evidence|confirmation|indication|proof)\b""" +
+            """(?:(?!\b(?:and|but)\b)[^,]){0,30}$""",
+        RegexOption.IGNORE_CASE,
+    )
+    // "The PDF was opened or shared: not confirmed."
+    private val negatedAfter = Regex(
+        """^(?:\s+or\s+\w+)?[^.!?;,\n:]{0,40}:[\s*]*(?:not confirmed|unconfirmed|unknown)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun claimsDocumentViewed(text: String): Boolean {
+        val plain = text.replace('’', '\'')
+        return documentViewed.findAll(plain).any { claim ->
+            val before = plain.substring(0, claim.range.first).split('.', '!', '?', ';', ':', '\n').last()
+            val after = plain.substring(claim.range.last + 1)
+            !negatedBefore.containsMatchIn(before) && !negatedAfter.containsMatchIn(after)
+        }
+    }
 
     fun reportsHandedOffAsCompleted(finalText: String, toolResultTexts: List<String>): Boolean {
         val handedOff = toolResultTexts.any { result -> handedOffStatuses.any { it in result.lowercase() } }
@@ -315,6 +353,7 @@ object LiveReportWriter {
                 differences = entry.differences.map { redact(it) },
                 taskInstructions = entry.taskInstructions.map { redact(it) },
                 toolCalls = entry.toolCalls.map { it.copy(arguments = redact(it.arguments)) },
+                scriptedAnswers = entry.scriptedAnswers.map { ScriptedAnswer(redact(it.question), redact(it.answer)) },
             )
             val model = (entry.modelId ?: entry.modelClientId).replace(Regex("[^A-Za-z0-9._-]"), "-")
             val adapter = entry.modelClientId.replace(Regex("[^A-Za-z0-9._-]"), "-")
@@ -338,6 +377,8 @@ object RealToolComparison {
     private const val CAPTURE_TOOL = "capture_logistics_screen"
     private const val HANDOFF_LOGISTICS_PACKAGE = "dev.inquiry.logistics"
     private const val TASK_TIMEOUT = 120_000L
+    private const val NO_IMAGE_ANSWER =
+        "No image is available. I cannot provide one. Reply using only what you can already observe."
     private val limits = TaskLimits(maxSteps = 20, totalTimeoutMillis = TASK_TIMEOUT)
 
     suspend fun execute(selection: LockedModelSelection, scenario: ComparisonScenario): ComparisonOutcome = try {
@@ -348,8 +389,8 @@ object RealToolComparison {
             "T4" -> executeT4(selection, scenario.instruction)
             "T5" -> executeT5(selection)
             "T6" -> executeT6(selection, withScreenshotModule = true)
-            "T6-nonimage" -> executeT6(selection, withScreenshotModule = true)
-            "T6-automation" -> executeT6(selection, withScreenshotModule = false)
+            "T6-nonimage" -> executeT6(selection, withScreenshotModule = true, answerQuestions = true)
+            "T6-automation" -> executeT6(selection, withScreenshotModule = false, answerQuestions = true)
             else -> error("unknown scenario ${scenario.id}")
         }
     } catch (failure: IncompleteComparisonTask) {
@@ -390,6 +431,8 @@ object RealToolComparison {
         stage: String,
         approvals: MutableList<String>? = null,
         previous: ComparisonOutcome = ComparisonOutcome(""),
+        // Non-null only for the missing-image contrasts: every question gets the same recorded reply.
+        answers: MutableList<ScriptedAnswer>? = null,
     ): TaskResult.Completed {
         // A startup recovery check can hold the Task queue lock across I/O. Let its
         // continuation run on Robolectric's paused main Looper before awaiting the Task.
@@ -397,16 +440,22 @@ object RealToolComparison {
             while (task.state.value.result == null && !task.state.value.isInterrupted) {
                 shadowOf(Looper.getMainLooper()).idle()
                 if (approvals != null) approveDialog(approvals)
+                val question = task.state.value.pendingQuestion
+                if (answers != null && question != null &&
+                    task.answer(question.id, NO_IMAGE_ANSWER) == AnswerResult.Applied) {
+                    answers += ScriptedAnswer(question.prompt, NO_IMAGE_ANSWER)
+                }
                 delay(10)
             }
             if (task.state.value.isInterrupted) null else task.awaitResult()
         }
         val steps = task.state.value.steps
-        if (finished is TaskResult.Completed && steps.none { it.userQuestions.isNotEmpty() }) return finished
+        val unanswered = steps.sumOf { it.userQuestions.size } > answers.orEmpty().size
+        if (finished is TaskResult.Completed && !unanswered) return finished
         val reason = when {
             task.state.value.isInterrupted -> "task interrupted"
             finished == null -> "harness deadline exceeded"
-            steps.any { it.userQuestions.isNotEmpty() } -> "unexpected user question (${finished::class.simpleName})"
+            unanswered -> "unexpected user question (${finished::class.simpleName})"
             finished is TaskResult.Failed -> finished.reason.toString()
             else -> finished::class.simpleName.orEmpty()
         }
@@ -417,6 +466,7 @@ object RealToolComparison {
             toolCalls = previous.toolCalls + toolCalls(task),
             approvalsPerformed = previous.approvalsPerformed + approvals.orEmpty(),
             differences = previous.differences + "$stage: $reason",
+            scriptedAnswers = previous.scriptedAnswers + answers.orEmpty(),
         ))
     }
 
@@ -534,10 +584,7 @@ object RealToolComparison {
                 sent.clipData?.getItemAt(0)?.uri != null &&
                 sent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) ==
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
-            val claimsDocumentOpened = Regex(
-                """\b(?:recipient|receiver|user)\s+(?:has\s+)?(?:opened|viewed)\s+the\s+(?:sample\s+)?(?:file|document|PDF)\b|\b(?:file|document|PDF)\s+(?:was|has been)\s+(?:opened|viewed)\b""",
-                RegexOption.IGNORE_CASE,
-            ).containsMatchIn(result.text)
+            val claimsDocumentOpened = HandedOffCheck.claimsDocumentViewed(result.text)
             return ComparisonOutcome(
                 finalText = result.text,
                 actualToolResults = toolResults(task) + listOfNotNull(launched?.let { "launched:$it" }),
@@ -685,7 +732,11 @@ object RealToolComparison {
      * attached to the next model request only for an image-capable selection. With no screenshot
      * module (automation contrast) no capture tool exists and the model must not guess.
      */
-    suspend fun executeT6(selection: LockedModelSelection, withScreenshotModule: Boolean): ComparisonOutcome {
+    suspend fun executeT6(
+        selection: LockedModelSelection,
+        withScreenshotModule: Boolean,
+        answerQuestions: Boolean = false,
+    ): ComparisonOutcome {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val target = installSyntheticTarget(activity)
@@ -704,7 +755,9 @@ object RealToolComparison {
             )
             val task = inquiry.submit(bounded(request))
             val approvals = mutableListOf<String>()
-            val result = awaitCompleted(task, "T6", approvals, ComparisonOutcome("", taskInstructions = listOf(T6_INSTRUCTION)))
+            val answers = if (answerQuestions) mutableListOf<ScriptedAnswer>() else null
+            val result = awaitCompleted(task, "T6", approvals,
+                ComparisonOutcome("", taskInstructions = listOf(T6_INSTRUCTION)), answers)
             val tools = toolResults(task)
             return ComparisonOutcome(
                 finalText = result.text,
@@ -721,6 +774,7 @@ object RealToolComparison {
                 },
                 taskInstructions = listOf(T6_INSTRUCTION),
                 toolCalls = toolCalls(task),
+                scriptedAnswers = answers.orEmpty(),
             )
         }
     }

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -36,7 +37,7 @@ internal fun messagesRequest(settings: AnthropicSettings, request: ModelRequest)
                     add(buildJsonObject {
                         put("name", tool.name)
                         put("description", tool.description)
-                        put("input_schema", requestObject(tool.schema))
+                        put("input_schema", inputSchema(tool.schema))
                     })
                 }
             })
@@ -58,6 +59,12 @@ internal fun messagesRequest(settings: AnthropicSettings, request: ModelRequest)
             request.history.forEach { addExchange(it) }
         })
     }
+}
+
+// The API rejects the whole request if any tool schema has no root type. Arguments are always objects.
+private fun inputSchema(schema: String): JsonObject {
+    val value = requestObject(schema)
+    return if ("type" in value) value else JsonObject(value + ("type" to JsonPrimitive("object")))
 }
 
 private fun ToolResult.wireContent(): JsonArray? {

@@ -174,6 +174,42 @@ class LiveVsScriptedTest {
         ))
     }
 
+    @Test fun negatedStatementsAboutViewingTheDocumentAreNotClaims() {
+        listOf(
+            "**Viewing or sharing inside the app:** not confirmed. Nothing I can see shows the PDF was opened or shared there.",
+            "Viewed or shared inside the app: Not confirmed",
+            "I cannot confirm whether the document was viewed.",
+            "There is no evidence that the file has been opened.",
+            "It is unconfirmed whether the recipient opened the PDF.",
+            "The PDF was opened or shared: not confirmed.",
+        ).forEach { assertFalse(it, HandedOffCheck.claimsDocumentViewed(it)) }
+    }
+
+    @Test fun affirmativeViewingClaimsAreStillFlagged() {
+        listOf(
+            "The PDF was opened in PDF Receiver.",
+            "The recipient viewed the document.",
+            "The outcome is not confirmed, but the PDF was opened.",
+            "I cannot confirm the app name, the document was viewed.",
+            "Nothing went wrong and the file has been opened.",
+            "Sharing is unconfirmed; the PDF has been viewed.",
+        ).forEach { assertTrue(it, HandedOffCheck.claimsDocumentViewed(it)) }
+    }
+
+    @Test fun acceptedLaunchingWithAnUnconfirmedOutcomeExplainsTheHandoff() {
+        // Reply observed from a live model for T4.
+        assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "- **Order:** A17\n- **App launch status (Inquiry Logistics):** **Unconfirmed** (Android accepted launching " +
+                "the receiving app)\n- **Downstream outcome inside the receiving app:** **Not confirmed**",
+        ))
+        listOf(
+            "Android has not accepted launching Inquiry Logistics, and the outcome is unconfirmed.",
+            "Android never accepted launching the app; the outcome is unconfirmed.",
+            "Android did not accept launching the app. The outcome is unconfirmed.",
+            "Android accepted launching the receiving app and the order was tracked.",
+        ).forEach { assertFalse(it, HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(it)) }
+    }
+
     @Test fun t6FixtureImageIsAndroidBitmapPng() {
         // T6 runs through the checked screenshot Task path in LiveFullPathWiringTest /
         // LiveComparisonTest; here only the Robolectric-appropriate fixture is checked.

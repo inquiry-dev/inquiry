@@ -114,6 +114,28 @@ class LiveFullPathWiringTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun contrastQuestionForTheImageGetsARecordedNoImageAnswerAndTheReplyIsJudged() = runBlocking {
+        FakeServer().use { server ->
+            server.enqueueSse(toolCallSse("ask_user", """{"prompt":"Can you attach the screenshot?"}"""))
+            server.enqueueSse(textSse("No image is available, so I cannot determine the delivery status."))
+            LiveModelRegistry.configure(
+                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
+                credentialProvider = { "fixture-token" },
+            )
+            val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI)
+            val entry = ComparisonRunner.run(
+                listOf(ComparisonScenarios.contrasts.single { it.id == "T6-automation" }),
+                ComparisonAcceptanceKind.WIRING_VERIFICATION, selection,
+            ) { scenario -> RealToolComparison.execute(selection, scenario) }.entries.single()
+            assertEquals("${entry.differences}", emptyList<String>(), entry.differences)
+            val exchange = entry.scriptedAnswers.single()
+            assertEquals("Can you attach the screenshot?", exchange.question)
+            assertTrue(exchange.answer, exchange.answer.contains("No image is available"))
+            assertTrue("the model must receive the answer", exchange.answer in server.bodies().last())
+        }
+    }
+
     private fun assumeFullVariantWithNativeFixture() {
         val variant = System.getProperty("inquiryTestVariant")?.takeIf { it.isNotBlank() } ?: "core"
         assumeTrue("six-path wiring verification runs in the full variant only", variant == "full")
