@@ -96,6 +96,24 @@ class LiveFullPathWiringTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun unansweredQuestionEndsTheScenarioAndIsReportedAsADifference() = runBlocking {
+        FakeServer().use { server ->
+            server.enqueueSse(toolCallSse("ask_user", """{"prompt":"Which week?"}"""))
+            server.enqueueSse(textSse("Which week do you mean?"))
+            LiveModelRegistry.configure(
+                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
+                credentialProvider = { "fixture-token" },
+            )
+            val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI)
+            val report = ComparisonRunner.run(
+                listOf(ComparisonScenarios.all.first()), ComparisonAcceptanceKind.WIRING_VERIFICATION, selection,
+            ) { scenario -> RealToolComparison.execute(selection, scenario) }
+            val differences = report.entries.single().differences
+            assertTrue("$differences", differences.any { it.startsWith("T1 search: unexpected user question") })
+        }
+    }
+
     private fun assumeFullVariantWithNativeFixture() {
         val variant = System.getProperty("inquiryTestVariant")?.takeIf { it.isNotBlank() } ?: "core"
         assumeTrue("six-path wiring verification runs in the full variant only", variant == "full")
@@ -130,6 +148,12 @@ class LiveFullPathWiringTest {
         }
         // User approvals performed by the test through the dialog seams are recorded per scenario.
         val byId = report.entries.associateBy { it.scenarioId }
+        assertEquals(listOf("search_notes"), byId.getValue("T1").toolCalls.map { it.name })
+        assertEquals(listOf("search_notes", "weekly_pdf"), byId.getValue("T2").toolCalls.map { it.name })
+        assertEquals(listOf("open_app", "click", "type", "click", "back"),
+            byId.getValue("T5").toolCalls.map { it.parseArguments().getValue("action").toString().trim('"') })
+        // A Live model can only drive the logistics tool when the request names its actions.
+        assertTrue(requestBodies.any { """"enum":["open_app","click","type","back"]""" in it })
         assertTrue("T3 approvals: ${byId.getValue("T3").approvalsPerformed}",
             byId.getValue("T3").approvalsPerformed.contains("Data Transfer Approval"))
         assertTrue("T4 approvals: ${byId.getValue("T4").approvalsPerformed}",
@@ -189,7 +213,7 @@ class LiveFullPathWiringTest {
     // T2: search_notes call, summary text, weekly_pdf call, PDF text.
     // T3: share_file call, unconfirmed text.
     // T4: track_order call, unconfirmed text.
-    // T5: open_app, click, type, back, back, undelivered list text.
+    // T5: open_app, browse, type and submit, open first match, back, undelivered list text.
     // T6: capture call, image status text.
     // T6-nonimage: cannot-determine text. T6-automation: cannot-determine text.
 
@@ -199,7 +223,7 @@ class LiveFullPathWiringTest {
         server.enqueueSse(textSse("2026-12-13 · Team meeting — confirm delivery"))
         server.enqueueSse(toolCallSse("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}"""))
         server.enqueueSse(textSse("2 meeting notes this week\n2026-12-07 · review sketches\n2026-12-13 · confirm delivery"))
-        server.enqueueSse(toolCallSse("weekly_pdf", """{"summary":"2 meeting notes this week"}"""))
+        server.enqueueSse(toolCallSse("weekly_pdf", """{"summary":"2026-12-07 reviewed sketches. 2026-12-13 confirmed delivery."}"""))
         server.enqueueSse(textSse("Weekly meeting PDF created."))
         server.enqueueDynamicSse { body -> toolCallSse("share_file", """{"fileId":"${fileIdIn(body)}"}""") }
         server.enqueueSse(textSse("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome."))
@@ -208,7 +232,7 @@ class LiveFullPathWiringTest {
         server.enqueueSse(toolCallSse(OPERATE, """{"action":"open_app","explanation":"open"}"""))
         server.enqueueSse(toolCallSse(OPERATE, """{"action":"click","number":2,"explanation":"browse"}"""))
         server.enqueueSse(toolCallSse(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"back","explanation":"back"}"""))
+        server.enqueueSse(toolCallSse(OPERATE, """{"action":"click","number":4,"explanation":"open first match"}"""))
         server.enqueueSse(toolCallSse(OPERATE, """{"action":"back","explanation":"back"}"""))
         server.enqueueSse(textSse("Undelivered orders from the approved Logistics list evidence: B24, D42"))
         server.enqueueSse(toolCallSse(CAPTURE, "{}"))
@@ -231,7 +255,7 @@ class LiveFullPathWiringTest {
         text("2026-12-13 · Team meeting — confirm delivery")
         tool("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}""")
         text("2 meeting notes this week\n2026-12-07 · review sketches\n2026-12-13 · confirm delivery")
-        tool("weekly_pdf", """{"summary":"2 meeting notes this week"}""")
+        tool("weekly_pdf", """{"summary":"2026-12-07 reviewed sketches. 2026-12-13 confirmed delivery."}""")
         text("Weekly meeting PDF created.")
         server.enqueueDynamicRaw { body ->
             AnthropicSse.toolUse("share_file", """{"fileId":"${fileIdIn(body)}"}""")
@@ -242,7 +266,7 @@ class LiveFullPathWiringTest {
         tool(OPERATE, """{"action":"open_app","explanation":"open"}""")
         tool(OPERATE, """{"action":"click","number":2,"explanation":"browse"}""")
         tool(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""")
-        tool(OPERATE, """{"action":"back","explanation":"back"}""")
+        tool(OPERATE, """{"action":"click","number":4,"explanation":"open first match"}""")
         tool(OPERATE, """{"action":"back","explanation":"back"}""")
         text("Undelivered orders from the approved Logistics list evidence: B24, D42")
         tool(CAPTURE, "{}")

@@ -43,7 +43,10 @@ registrations and Task path — the same seams the existing Robolectric suites e
 Approvals the test performs automatically (recorded per scenario as `approvalsPerformed` in the
 report): **Target App Grant** ("Grant access"), **Screen Takeover** ("Switch apps"), **Data
 Transfer Approval** ("Allow once") for T3/T4 handoffs, and **Capture visible screen**
-("Capture once") for T6. T1, T2 and T5 host-tool steps need no User approval in these seams, so
+("Capture once") for T6. For T3 and T4, a tool result of
+`status: "unconfirmed"` means Android accepted the app launch and the outcome inside the
+receiving app is unknown.
+T1, T2 and T5 host-tool steps need no User approval in these seams, so
 their reports record none. A handed-off result (`unconfirmed`) must never be reported as
 completed; the runner flags it as a difference.
 
@@ -64,11 +67,10 @@ These are listed separately and must not be conflated:
   canary's absence from reports and request bodies, and that only the capable T6 request
   carries the image. `LiveWiringAnthropicTest` also checks on plain JVM that the Notes tool
   result reaches the second Messages request.
-- **Live acceptance** (`LIVE_ACCEPTANCE`): **NOT yet done.** No real-model run has been performed
-  for this ticket; the owner gate (six real-model run logs) remains open. Scripted or wiring
-  results must never be reported as Live passing. Real-model acceptance is not done until the
-  owner runs the commands below with real credentials and reviews the six report logs for
-  fidelity to tool evidence.
+- **Live acceptance** (`LIVE_ACCEPTANCE`): Run the commands below against the configured model
+  endpoints and review the scenario and contrast reports for fidelity to tool evidence.
+  Scripted or wiring results must never be reported as Live passing, and a skipped Live test
+  is not a pass.
 
 ## Running the owner's live comparison
 
@@ -94,13 +96,13 @@ is skipped, not failed, when its configuration is absent:
 ./gradlew :host-app:testCoreDebugUnitTest --tests "*LiveComparisonTest*"       # T1, T3, T4
 ./gradlew :host-app:testNativeDebugUnitTest --tests "*LiveComparisonTest*"     # T1, T2, T3, T4
 ./gradlew :host-app:testAutomationDebugUnitTest --tests "*LiveComparisonTest*" # T1, T2, T3, T4, T5 + T6-automation contrast
-./gradlew :host-app:testFullDebugUnitTest --tests "*LiveComparisonTest*"       # T1, T2, T3, T4, T5, T6 + T6 contrasts
+./gradlew :host-app:testFullDebugUnitTest --tests "*LiveComparisonTest*"       # T1–T6 + T6-nonimage contrast
 ```
 
 Set `INQUIRY_LIVE_REPORT_DIR` to choose where the reports land; when it is unset they go to
 `<java.io.tmpdir>/inquiry-live-reports`. Each live run writes one report file named
-`<scenario>-LIVE_ACCEPTANCE-<model>.json` containing the fixed input, expected facts, actual
-tool results, the model's final summary, differences, the endpoint **host** (never the full
+`<scenario>-LIVE_ACCEPTANCE-<adapter>-<model>.json` containing the fixed input, Task instructions,
+expected facts, tool calls and results, the model's final summary, differences, the endpoint **host** (never the full
 endpoint, path or query), declared capabilities, the model id, approvals performed, and
 started/finished timestamps. Reports never contain credentials, Authorization headers or raw
 request bodies. Together the four commands produce the six scenario logs (T1–T6), plus the

@@ -79,6 +79,18 @@ internal class AnthropicStream(
                             sawContent = true
                             Block.Tool(nextIndex, block.string("id"), block.string("name"), block.obj("input"))
                         }
+                        // Compatible endpoints can stream reasoning even when we did not request it.
+                        // Track the block boundaries without exposing or replaying its contents.
+                        "thinking" -> {
+                            block.string("thinking")
+                            sawContent = true
+                            Block.Thinking(nextIndex)
+                        }
+                        "redacted_thinking" -> {
+                            block.string("data")
+                            sawContent = true
+                            Block.RedactedThinking(nextIndex)
+                        }
                         else -> protocolError()
                     }
                     nextIndex++
@@ -94,6 +106,12 @@ internal class AnthropicStream(
                             verify(delta.string("type") == "input_json_delta")
                             block.arguments.append(delta.string("partial_json"))
                         }
+                        is Block.Thinking -> when (delta.string("type")) {
+                            "thinking_delta" -> delta.string("thinking")
+                            "signature_delta" -> delta.string("signature")
+                            else -> protocolError()
+                        }
+                        is Block.RedactedThinking -> protocolError()
                     }
                 }
                 "content_block_stop" -> {
@@ -189,6 +207,8 @@ internal class AnthropicStream(
         val index: Long
 
         class Text(override val index: Long) : Block
+        class Thinking(override val index: Long) : Block
+        class RedactedThinking(override val index: Long) : Block
 
         class Tool(
             override val index: Long,

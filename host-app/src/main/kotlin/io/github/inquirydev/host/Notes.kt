@@ -4,6 +4,9 @@ import io.github.inquirydev.Approval
 import io.github.inquirydev.ApprovalScope
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ToolFailure
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.Serializable
@@ -61,11 +64,22 @@ class Notes {
         }
         inquiry.tools.register<Search, List<Note>>(
             "search_notes",
-            "Find notes containing query from an inclusive ISO date until an exclusive ISO date.",
+            "Find notes containing query from an inclusive calendar date until an exclusive calendar date. " +
+                "Use YYYY-MM-DD. An ISO date-time is interpreted as its stated calendar date.",
         ) { search ->
+            val from = calendarDate(search.from)
+            val until = calendarDate(search.until)
             all().filter {
-                it.date >= search.from && it.date < search.until && it.text.contains(search.query, ignoreCase = true)
+                it.date >= from && it.date < until && it.text.contains(search.query, ignoreCase = true)
             }.sortedBy { it.date }
         }
+    }
+
+    private fun calendarDate(value: String): String = try {
+        val date = if ('T' in value) LocalDate.from(DateTimeFormatter.ISO_DATE_TIME.parse(value))
+            else LocalDate.parse(value)
+        date.toString()
+    } catch (_: DateTimeParseException) {
+        throw ToolFailure("Search bounds must be ISO calendar dates or ISO date-times")
     }
 }

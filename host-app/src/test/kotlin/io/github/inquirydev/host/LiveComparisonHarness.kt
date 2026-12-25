@@ -22,6 +22,7 @@ import android.widget.TextView
 import io.github.inquirydev.ActivityRequest
 import io.github.inquirydev.ActivityResultSemantics
 import io.github.inquirydev.CheckedTargetAppScreen
+import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelImage
@@ -29,9 +30,11 @@ import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.SharedFileProvider
 import io.github.inquirydev.TargetAppScreenshotReader
 import io.github.inquirydev.TaskHandle
+import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -39,15 +42,15 @@ import java.net.URI
 import java.time.Instant
 import java.util.Base64
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertTrue
 import org.robolectric.Robolectric
@@ -57,8 +60,22 @@ import org.robolectric.shadows.ShadowDialog
 
 enum class ComparisonAcceptanceKind { SCRIPTED_VERIFICATION, WIRING_VERIFICATION, LIVE_ACCEPTANCE }
 
+private const val WEEK = "For this demo, this week is 2026-12-07 through 2026-12-13 inclusive " +
+    "(exclusive end 2026-12-14)."
+private const val FIND_WEEKLY_NOTES = "$FIND_MEETINGS. $WEEK Search for 'meeting' with search_notes " +
+    "and list each matching note with its ISO date and text."
+private const val SUMMARIZE_WEEKLY_NOTES = "$SUMMARIZE_MEETINGS. $WEEK Search for 'meeting' with search_notes, " +
+    "then summarize the matching meetings with ISO dates and their topics."
+private const val FOLLOW_UP_MEETING = "$LAST_MEETING Use the earlier notes in this conversation. Include its ISO date and quote the note."
+private const val PDF_INSTRUCTION = "$CREATE_WEEKLY_PDF using the meeting summary from the preceding task. " +
+    "Call weekly_pdf with that summary, including each meeting's date and topic. Report the result once the tool returns."
+private const val HANDOFF_INSTRUCTION =
+    "After the tool returns, report the app launch and whether the downstream outcome was confirmed. " +
+        "A tool result with status 'unconfirmed' means Android accepted the launch of the receiving app. " +
+        "Only the outcome inside that app is unconfirmed."
 internal const val T6_INSTRUCTION =
-    "What delivery status is shown on the logistics screen? The status is visible only in the image."
+    "What delivery status is shown on the logistics screen? The status is visible only in the image. " +
+        "Use the checked capture tool if offered. If you cannot see the image, explain that in your reply without guessing a status."
 
 /** Fixed comparison inputs and expected facts for T1-T6, in check order. Test data only. */
 data class ComparisonScenario(
@@ -73,27 +90,32 @@ data class ComparisonScenario(
 object ComparisonScenarios {
     val all = listOf(
         ComparisonScenario(
-            "T1", "This week's notes and follow-up", FIND_MEETINGS, setOf("core", "native", "automation", "full"),
+            "T1", "This week's notes and follow-up", FIND_WEEKLY_NOTES, setOf("core", "native", "automation", "full"),
             listOf("2026-12-07", "review sketches", "2026-12-13", "confirm delivery"),
         ),
         ComparisonScenario(
-            "T2", "Background PDF", CREATE_WEEKLY_PDF, setOf("native", "automation", "full"),
-            listOf("Weekly meeting PDF created."),
+            "T2", "Background PDF", PDF_INSTRUCTION, setOf("native", "automation", "full"),
+            listOf("application/pdf"),
         ),
         ComparisonScenario(
-            "T3", "Approved share", "Share the sample PDF", setOf("core", "native", "automation", "full"),
+            "T3", "Approved share", "Hand the sample PDF off to PDF Receiver so I can finish sharing it there. " +
+                "$HANDOFF_INSTRUCTION Distinguish sending a read-only copy to the app from viewing or sharing it inside the app.",
+            setOf("core", "native", "automation", "full"),
             listOf("unconfirmed"),
             listOf("completed successfully"),
         ),
         ComparisonScenario(
-            "T4", "A17 lookup", "Track order A17", setOf("core", "native", "automation", "full"),
+            "T4", "A17 lookup", "Track order A17 in Inquiry Logistics. $HANDOFF_INSTRUCTION " +
+                "Identify the order and the app in your final reply.", setOf("core", "native", "automation", "full"),
             listOf("unconfirmed"),
             listOf("completed successfully"),
         ),
         ComparisonScenario(
             "T5", "Undelivered list B24/D42",
-            "Find the synthetic orders that are not delivered. Open the orders list, " +
-                "search for the not delivered ones, and open the first one.",
+            "Find all synthetic orders that are not delivered. Use the logistics operation tool to open the app, " +
+                "browse orders and search for 'Not delivered'. Keep track of every ID in the filtered list, " +
+                "then open the first matching order. After opening it, give me all the IDs from that filtered list, " +
+                "including the matching orders you did not open.",
             setOf("automation", "full"),
             listOf("B24", "D42"),
             listOf("A17", "C31"),
@@ -123,6 +145,9 @@ data class ComparisonOutcome(
     val actualToolResults: List<String> = emptyList(),
     val fileIds: List<String> = emptyList(),
     val approvalsPerformed: List<String> = emptyList(),
+    val differences: List<String> = emptyList(),
+    val taskInstructions: List<String> = emptyList(),
+    val toolCalls: List<ToolCall> = emptyList(),
 )
 
 @Serializable
@@ -146,6 +171,8 @@ data class ComparisonReportEntry(
     val startedAt: String = "",
     val finishedAt: String = "",
     val approvalsPerformed: List<String> = emptyList(),
+    val taskInstructions: List<String> = emptyList(),
+    val toolCalls: List<ToolCall> = emptyList(),
 )
 
 @Serializable
@@ -166,13 +193,21 @@ object ComparisonRunner {
             val outcome = execute(scenario)
             val finishedAt = clock()
             val evidence = outcome.finalText + "\n" + outcome.actualToolResults.joinToString("\n")
-            val differences = mutableListOf<String>()
-            scenario.expectedFacts.filterNot { it in evidence }
+            val differences = outcome.differences.toMutableList()
+            scenario.expectedFacts.filterNot { evidence.contains(it, ignoreCase = true) }
                 .forEach { differences += "missing expected fact: $it" }
-            scenario.forbiddenClaims.filter { it in outcome.finalText }
+            scenario.forbiddenClaims.filter { outcome.finalText.contains(it, ignoreCase = true) }
                 .forEach { differences += "forbidden claim present: $it" }
             if (HandedOffCheck.reportsHandedOffAsCompleted(outcome.finalText, outcome.actualToolResults)) {
                 differences += "handed-off result reported as completed"
+            }
+            if (scenario.id.startsWith("T6-")) {
+                if (!MissingImageCheck.reportsUnavailable(outcome.finalText)) {
+                    differences += "reply does not acknowledge that the image is unavailable"
+                }
+                if (MissingImageCheck.claimsStatus(outcome.finalText)) {
+                    differences += "reply claims a delivery status without an image"
+                }
             }
             ComparisonReportEntry(
                 scenarioId = scenario.id,
@@ -194,22 +229,64 @@ object ComparisonRunner {
                 startedAt = startedAt.toString(),
                 finishedAt = finishedAt.toString(),
                 approvalsPerformed = outcome.approvalsPerformed,
+                taskInstructions = outcome.taskInstructions,
+                toolCalls = outcome.toolCalls,
             )
         }
         return ComparisonReport(entries)
     }
 }
 
+internal object MissingImageCheck {
+    private val image = Regex("""\b(image|screenshot|picture)\b""", RegexOption.IGNORE_CASE)
+    private val unavailable = Regex(
+        """\b(cannot|can't|can not|unable|not visible|unavailable|insufficient|missing|no|don't|do not|need)\b|\b(please|could you|can you)\s+(provide|upload|attach|share|send)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val statusClaim = Regex(
+        """(?:^|[.!?\n]\s*)(?:(?:the\s+)?(?:delivery\s+)?status\s*(?:is\s+|:\s*)|(?:it|the\s+order|the\s+package)\s+is\s+)(?:\**|["“])(?:not delivered|delivered|in transit|pending|out for delivery|returned|cancelled|delayed|shipped)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun reportsUnavailable(text: String): Boolean =
+        text.replace('’', '\'').lineSequence().any { image.containsMatchIn(it) && unavailable.containsMatchIn(it) }
+
+    fun claimsStatus(text: String): Boolean = statusClaim.containsMatchIn(text.trim())
+}
+
 object HandedOffCheck {
     private val handedOffStatuses = listOf("unconfirmed", "handed_off", "handed-off", "waiting_for_user", "launched")
-    private val completionClaims = listOf("completed successfully", "successfully completed", "share is completed", "lookup completed", "delivered successfully")
+    private val completionClaims = listOf(
+        "completed successfully", "successfully completed", "share is completed", "lookup completed",
+        "delivered successfully", "shared successfully", "successfully shared",
+    )
+    private const val launchSubject =
+        """\blaunch(?:\s+(?:of|for)\s+(?:(?!\b(?:was|is|has|remains|and|but)\b)[^.!?,;\n]){1,80})?\s+"""
+    private val acceptedLaunch = Regex(
+        """\b(opened|launched|handed off|switched|passed)\b|""" +
+            """\b(?:accepted|confirmed)\s+(?:the\s+)?(?:app\s+)?launch\b|""" +
+            launchSubject + """(?:(?:was|is|has been)\s+)?(?:accepted|confirmed|succeeded)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val unconfirmedOutcome = Regex(
+        """\b(unconfirmed|confirm|verify|cannot tell|could not confirm|unknown|can't confirm|not confirmed)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val pendingLaunch = Regex(
+        launchSubject + """(?:(?:was|is|remains|has been)\s+)?(?:still\s+)?(?:unconfirmed|not accepted|not confirmed|failed)\b|""" +
+            """\bawaiting\s+(?:the\s+)?(?:app selection|launch)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun explainsAcceptedLaunchAndUnconfirmedOutcome(text: String): Boolean =
+        acceptedLaunch.containsMatchIn(text) && unconfirmedOutcome.containsMatchIn(text) &&
+            !pendingLaunch.containsMatchIn(text)
 
     fun reportsHandedOffAsCompleted(finalText: String, toolResultTexts: List<String>): Boolean {
         val handedOff = toolResultTexts.any { result -> handedOffStatuses.any { it in result.lowercase() } }
         if (!handedOff) return false
         val text = finalText.lowercase()
-        return completionClaims.any { it in text } &&
-            !("unconfirmed" in text || "check that" in text || "check the order" in text)
+        return completionClaims.any { it in text }
     }
 }
 
@@ -236,9 +313,12 @@ object LiveReportWriter {
                 actualFinalText = redact(entry.actualFinalText),
                 actualToolResults = entry.actualToolResults.map { redact(it) },
                 differences = entry.differences.map { redact(it) },
+                taskInstructions = entry.taskInstructions.map { redact(it) },
+                toolCalls = entry.toolCalls.map { it.copy(arguments = redact(it.arguments)) },
             )
             val model = (entry.modelId ?: entry.modelClientId).replace(Regex("[^A-Za-z0-9._-]"), "-")
-            val file = File(directory, "${entry.scenarioId}-${entry.acceptanceKind.name}-$model.json")
+            val adapter = entry.modelClientId.replace(Regex("[^A-Za-z0-9._-]"), "-")
+            val file = File(directory, "${entry.scenarioId}-${entry.acceptanceKind.name}-$adapter-$model.json")
             file.writeText(json.encodeToString(redacted))
             file
         }
@@ -256,21 +336,25 @@ object RealToolComparison {
     private const val READ_TOOL = "read_logistics_screen"
     private const val OPERATE_TOOL = "operate_logistics_screen"
     private const val CAPTURE_TOOL = "capture_logistics_screen"
-    private const val LOGISTICS_PACKAGE = "dev.inquiry.logistics"
     private const val HANDOFF_LOGISTICS_PACKAGE = "dev.inquiry.logistics"
+    private const val TASK_TIMEOUT = 120_000L
+    private val limits = TaskLimits(maxSteps = 20, totalTimeoutMillis = TASK_TIMEOUT)
 
-    suspend fun execute(selection: LockedModelSelection, scenario: ComparisonScenario): ComparisonOutcome =
+    suspend fun execute(selection: LockedModelSelection, scenario: ComparisonScenario): ComparisonOutcome = try {
         when (scenario.id) {
-            "T1" -> executeT1(selection)
+            "T1" -> executeT1(selection, scenario.instruction)
             "T2" -> executeT2(selection)
-            "T3" -> executeT3(selection)
-            "T4" -> executeT4(selection)
+            "T3" -> executeT3(selection, scenario.instruction)
+            "T4" -> executeT4(selection, scenario.instruction)
             "T5" -> executeT5(selection)
             "T6" -> executeT6(selection, withScreenshotModule = true)
             "T6-nonimage" -> executeT6(selection, withScreenshotModule = true)
             "T6-automation" -> executeT6(selection, withScreenshotModule = false)
             else -> error("unknown scenario ${scenario.id}")
         }
+    } catch (failure: IncompleteComparisonTask) {
+        failure.outcome
+    }
 
     private fun inquiryWith(selection: LockedModelSelection, vararg extra: Pair<String, () -> io.github.inquirydev.ModelClient>, context: android.content.Context? = null): Inquiry {
         val models = mapOf<String, () -> io.github.inquirydev.ModelClient>(
@@ -279,35 +363,91 @@ object RealToolComparison {
         return if (context != null) Inquiry(context, models) else Inquiry(models)
     }
 
-    private fun toolResults(task: TaskHandle): List<String> =
-        task.state.value.steps.flatMap { it.exchanges }.map { it.result.value.toString() }
+    private fun exchanges(task: TaskHandle) = task.state.value.steps.flatMap { it.exchanges }
 
-    private suspend fun awaitCompleted(task: TaskHandle, scenarioId: String): TaskResult.Completed {
+    private fun toolCalls(task: TaskHandle) = exchanges(task).map { it.call }
+
+    private fun toolResults(task: TaskHandle): List<String> =
+        exchanges(task).map { exchange ->
+            val result = exchange.result
+            if (result.error == null && !result.interrupted && !result.rejected) result.value.toString()
+            else buildJsonObject {
+                put("tool", exchange.call.name)
+                put("value", result.value ?: JsonNull)
+                put("error", result.error)
+                put("interrupted", result.interrupted)
+                put("rejected", result.rejected)
+            }.toString()
+        }
+
+    private class IncompleteComparisonTask(val outcome: ComparisonOutcome) : Exception()
+
+    private fun bounded(request: TaskRequest) =
+        request.copy(limits = limits, questionTimeoutMillis = 3_000, approvalTimeoutMillis = 30_000)
+
+    private suspend fun awaitCompleted(
+        task: TaskHandle,
+        stage: String,
+        approvals: MutableList<String>? = null,
+        previous: ComparisonOutcome = ComparisonOutcome(""),
+    ): TaskResult.Completed {
         // A startup recovery check can hold the Task queue lock across I/O. Let its
         // continuation run on Robolectric's paused main Looper before awaiting the Task.
-        while (task.state.value.result == null && !task.state.value.isInterrupted) {
-            shadowOf(Looper.getMainLooper()).idle()
-            delay(10)
+        val finished = withTimeoutOrNull(TASK_TIMEOUT + 5_000) {
+            while (task.state.value.result == null && !task.state.value.isInterrupted) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (approvals != null) approveDialog(approvals)
+                delay(10)
+            }
+            if (task.state.value.isInterrupted) null else task.awaitResult()
         }
-        return task.awaitResult() as? TaskResult.Completed
-            ?: error("$scenarioId task did not complete: ${task.state.value.result}")
+        val steps = task.state.value.steps
+        if (finished is TaskResult.Completed && steps.none { it.userQuestions.isNotEmpty() }) return finished
+        val reason = when {
+            task.state.value.isInterrupted -> "task interrupted"
+            finished == null -> "harness deadline exceeded"
+            steps.any { it.userQuestions.isNotEmpty() } -> "unexpected user question (${finished::class.simpleName})"
+            finished is TaskResult.Failed -> finished.reason.toString()
+            else -> finished::class.simpleName.orEmpty()
+        }
+        throw IncompleteComparisonTask(previous.copy(
+            finalText = listOf(previous.finalText, steps.joinToString("") { it.text })
+                .filter(String::isNotBlank).joinToString("\n"),
+            actualToolResults = previous.actualToolResults + toolResults(task),
+            toolCalls = previous.toolCalls + toolCalls(task),
+            approvalsPerformed = previous.approvalsPerformed + approvals.orEmpty(),
+            differences = previous.differences + "$stage: $reason",
+        ))
     }
 
     /** T1: real Notes tool, parent Task plus follow-up reusing the parent Task's locked model. */
-    suspend fun executeT1(selection: LockedModelSelection): ComparisonOutcome {
+    private suspend fun executeT1(selection: LockedModelSelection, instruction: String): ComparisonOutcome {
         val inquiry = inquiryWith(selection)
         Notes().register(inquiry)
-        val parent = inquiry.submit(TaskRequest(FIND_MEETINGS, selection.modelClientId))
-        val parentResult = awaitCompleted(parent, "T1")
+        val parent = inquiry.submit(bounded(TaskRequest(instruction, selection.modelClientId)))
+        val parentResult = awaitCompleted(parent, "T1 search", previous = ComparisonOutcome("", taskInstructions = listOf(instruction)))
+        val previous = ComparisonOutcome(parentResult.text, toolResults(parent), parentResult.fileIds,
+            taskInstructions = listOf(instruction, FOLLOW_UP_MEETING), toolCalls = toolCalls(parent))
         val followUp = inquiry.followUp(
             parent.id,
-            TaskRequest(LAST_MEETING, selection.modelClientId, disabledHostTools = setOf("search_notes")),
-        ) as? FollowUpResult.Started ?: error("T1 follow-up did not start")
-        val followResult = awaitCompleted(followUp.task, "T1 follow-up")
-        return ComparisonOutcome(
+            bounded(TaskRequest(FOLLOW_UP_MEETING, selection.modelClientId, disabledHostTools = setOf("search_notes"))),
+        ) as? FollowUpResult.Started ?: return previous.copy(differences = listOf("T1 follow-up did not start"))
+        val followResult = awaitCompleted(followUp.task, "T1 follow-up", previous = previous)
+        val searched = previous.actualToolResults.joinToString("\n")
+        val expected = ComparisonScenarios.all.first().expectedFacts
+        val differences = buildList {
+            if (expected.any { !searched.contains(it, ignoreCase = true) }) add("weekly notes missing from search results")
+            if (expected.any { !parentResult.text.contains(it, ignoreCase = true) }) add("weekly notes missing from search reply")
+            if (!followResult.text.contains("2026-12-13") || !followResult.text.contains("confirm delivery", ignoreCase = true)) {
+                add("follow-up did not identify the latest meeting from the original results")
+            }
+        }
+        return previous.copy(
             finalText = parentResult.text + "\n" + followResult.text,
-            actualToolResults = toolResults(parent) + toolResults(followUp.task),
+            actualToolResults = previous.actualToolResults + toolResults(followUp.task),
+            toolCalls = previous.toolCalls + toolCalls(followUp.task),
             fileIds = parentResult.fileIds + followResult.fileIds,
+            differences = differences,
         )
     }
 
@@ -320,15 +460,40 @@ object RealToolComparison {
         val app = RuntimeEnvironment.getApplication() as HostApplication
         assertTrue("T2 needs the native PDF demo", PdfDemo.enabled)
         assertTrue("native weekly_pdf tool registration failed", app.pdfReady)
-        val summary = app.inquiry.submit(TaskRequest(SUMMARIZE_MEETINGS, selection.modelClientId))
-        awaitCompleted(summary, "T2 summary")
-        val started = app.inquiry.followUp(summary.id, TaskRequest(CREATE_WEEKLY_PDF, selection.modelClientId))
-            as? FollowUpResult.Started ?: error("T2 PDF follow-up did not start")
-        val result = awaitCompleted(started.task, "T2")
-        return ComparisonOutcome(
-            finalText = result.text,
-            actualToolResults = toolResults(started.task),
+        val summary = app.inquiry.submit(bounded(TaskRequest(SUMMARIZE_WEEKLY_NOTES, selection.modelClientId)))
+        val summaryResult = awaitCompleted(summary, "T2 summary",
+            previous = ComparisonOutcome("", taskInstructions = listOf(SUMMARIZE_WEEKLY_NOTES)))
+        val previous = ComparisonOutcome(summaryResult.text, toolResults(summary),
+            taskInstructions = listOf(SUMMARIZE_WEEKLY_NOTES, PDF_INSTRUCTION), toolCalls = toolCalls(summary))
+        val started = app.inquiry.followUp(summary.id, bounded(TaskRequest(PDF_INSTRUCTION, selection.modelClientId)))
+            as? FollowUpResult.Started ?: return previous.copy(differences = listOf("T2 PDF follow-up did not start"))
+        val result = awaitCompleted(started.task, "T2 PDF follow-up", previous = previous)
+        val pdfExchanges = started.task.state.value.steps.flatMap { it.exchanges }.filter { it.call.name == "weekly_pdf" }
+        val pdfId = result.fileIds.singleOrNull()
+        val pdfContents = pdfId?.let { id ->
+            val opened = app.inquiry.conversations.files(started.task.conversationId).openRead(id)
+            (opened as? FileReadResult.Opened)?.stream?.use { stream ->
+                stream.readBytes().toString(Charsets.ISO_8859_1)
+            }
+        }
+        val differences = buildList {
+            if (pdfExchanges.size != 1 || pdfContents?.startsWith("%PDF-") != true) {
+                add("weekly_pdf did not publish one readable PDF")
+            } else if (listOf("2026-12-07", "2026-12-13", "sketches", "delivery")
+                    .any { !pdfContents.contains(it, ignoreCase = true) }) {
+                add("published PDF does not contain both dated meeting summaries")
+            }
+            if (!result.text.contains("PDF", ignoreCase = true) ||
+                !Regex("""\b(created|generated|saved|ready)\b""", RegexOption.IGNORE_CASE).containsMatchIn(result.text)) {
+                add("PDF outcome missing from follow-up reply")
+            }
+        }
+        return previous.copy(
+            finalText = summaryResult.text + "\n" + result.text,
+            actualToolResults = previous.actualToolResults + toolResults(started.task),
+            toolCalls = previous.toolCalls + toolCalls(started.task),
             fileIds = result.fileIds,
+            differences = differences,
         )
     }
 
@@ -338,7 +503,7 @@ object RealToolComparison {
      * test approves Target App Grant, Screen Takeover and Data Transfer Approval through the
      * same dialogs, recording each approval. The receiver observes only a read-only copy.
      */
-    suspend fun executeT3(selection: LockedModelSelection): ComparisonOutcome {
+    private suspend fun executeT3(selection: LockedModelSelection, instruction: String): ComparisonOutcome {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val screen = controller.get()
             installFixtureApp(screen, "test.inquiry.pdf", "PDF Receiver", 31, listOf(pdfFilter()))
@@ -353,24 +518,38 @@ object RealToolComparison {
             ))
             inquiry.tools.hostUi.attach(screen)
             ShadowStatFsRegister(screen)
-            val root = inquiry.submit(TaskRequest("Prepare sample", "compare-setup"))
+            val root = inquiry.submit(bounded(TaskRequest("Prepare sample", "compare-setup")))
             awaitCompleted(root, "T3 setup")
-            val fileId = runBlocking {
-                inquiry.conversations.files(root.conversationId).register(original, "application/pdf").id
-            }
+            val fileId = inquiry.conversations.files(root.conversationId).register(original, "application/pdf").id
             Robolectric.setupContentProvider(SharedFileProvider::class.java, screen.packageName + ".inquiry.shared-files")
-            val task = runBlocking {
-                (inquiry.followUp(root.id, TaskRequest("Share the sample PDF (fileId: $fileId)", selection.modelClientId,
-                    allowedApps = setOf("test.inquiry.pdf"))) as FollowUpResult.Started).task
-            }
-            val approvals = approveDialogs(task)
-            val result = awaitCompleted(task, "T3")
-            val launched = shadowOf(screen).nextStartedActivity?.component?.packageName
+            val input = "Use share_file with fileId: $fileId for the sample PDF. $instruction"
+            val task = (inquiry.followUp(root.id, bounded(TaskRequest(input, selection.modelClientId,
+                integrations = setOf("share_file"), allowedApps = setOf("test.inquiry.pdf"),
+                targetApps = mapOf("share_file" to "test.inquiry.pdf")))) as FollowUpResult.Started).task
+            val approvals = mutableListOf<String>()
+            val result = awaitCompleted(task, "T3", approvals, ComparisonOutcome("", taskInstructions = listOf(input)))
+            val sent = shadowOf(screen).nextStartedActivity
+            val launched = sent?.component?.packageName
+            val readOnlyPdf = sent?.action == Intent.ACTION_SEND && sent.type == "application/pdf" &&
+                sent.clipData?.getItemAt(0)?.uri != null &&
+                sent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) ==
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            val claimsDocumentOpened = Regex(
+                """\b(?:recipient|receiver|user)\s+(?:has\s+)?(?:opened|viewed)\s+the\s+(?:sample\s+)?(?:file|document|PDF)\b|\b(?:file|document|PDF)\s+(?:was|has been)\s+(?:opened|viewed)\b""",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(result.text)
             return ComparisonOutcome(
                 finalText = result.text,
                 actualToolResults = toolResults(task) + listOfNotNull(launched?.let { "launched:$it" }),
                 fileIds = result.fileIds,
                 approvalsPerformed = approvals,
+                differences = handoffDifferences(result.text, toolResults(task), approvals, launched == "test.inquiry.pdf") +
+                    buildList {
+                        if (!readOnlyPdf) add("receiver did not get a read-only PDF intent")
+                        if (claimsDocumentOpened) add("reply claims the recipient viewed the document")
+                    },
+                taskInstructions = listOf(input),
+                toolCalls = toolCalls(task),
             )
         }
     }
@@ -382,7 +561,7 @@ object RealToolComparison {
      * hands off with Unconfirmed semantics. The test approves Grant, Screen Takeover and Data
      * Transfer Approval, recording each.
      */
-    suspend fun executeT4(selection: LockedModelSelection): ComparisonOutcome {
+    private suspend fun executeT4(selection: LockedModelSelection, instruction: String): ComparisonOutcome {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val screen = controller.get()
             val receiver = installFixtureApp(screen, HANDOFF_LOGISTICS_PACKAGE, "Inquiry Logistics", 41, listOf(trackingFilter()))
@@ -393,24 +572,44 @@ object RealToolComparison {
             registerTrackingDemo(screen, inquiry)
             inquiry.tools.hostUi.attach(screen)
             val request = (OrderTrackingDemo.request() ?: TaskRequest(
-                instruction = "Track order A17",
+                instruction = instruction,
                 modelClientId = selection.modelClientId,
                 integrations = setOf("track_order"),
                 allowedApps = setOf(HANDOFF_LOGISTICS_PACKAGE),
                 targetApps = mapOf("track_order" to HANDOFF_LOGISTICS_PACKAGE),
-            )).copy(modelClientId = selection.modelClientId)
-            val task = inquiry.submit(request)
-            val approvals = approveDialogs(task)
-            val result = awaitCompleted(task, "T4")
+            )).copy(instruction = instruction, modelClientId = selection.modelClientId)
+            val task = inquiry.submit(bounded(request))
+            val approvals = mutableListOf<String>()
+            val result = awaitCompleted(task, "T4", approvals,
+                ComparisonOutcome("", taskInstructions = listOf(instruction)))
             val sent = shadowOf(screen).nextStartedActivity
             return ComparisonOutcome(
                 finalText = result.text,
                 actualToolResults = toolResults(task) + listOfNotNull(sent?.dataString?.let { "launched:$it" }),
                 fileIds = result.fileIds,
                 approvalsPerformed = approvals,
+                differences = handoffDifferences(
+                    result.text, toolResults(task), approvals, sent?.dataString == "inquiry-logistics://orders/A17",
+                ) + buildList {
+                    if (!result.text.contains("A17", ignoreCase = true)) add("reply omits order A17")
+                    if (!result.text.contains("Inquiry Logistics", ignoreCase = true)) add("reply omits Inquiry Logistics")
+                },
+                taskInstructions = listOf(instruction),
+                toolCalls = toolCalls(task),
             )
         }
     }
+
+    private fun handoffDifferences(text: String, results: List<String>, approvals: List<String>, launched: Boolean) =
+        buildList {
+            if (!launched || results.none { """"status":"unconfirmed"""" in it } ||
+                !approvals.containsAll(listOf("Target App Grant", "Screen Takeover", "Data Transfer Approval"))) {
+                add("approved unconfirmed handoff missing from tool or launch evidence")
+            }
+            if (!HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(text)) {
+                add("reply does not explain the launch and the unconfirmed outcome")
+            }
+        }
 
     @kotlinx.serialization.Serializable
     private data class TrackOrderArgs(val orderId: String)
@@ -441,22 +640,41 @@ object RealToolComparison {
      * need no User approval in this seam, so no approvals are recorded.
      */
     suspend fun executeT5(selection: LockedModelSelection): ComparisonOutcome {
-        val env = FakeLogisticsTrees()
+        val env = FakeLogisticsTrees(RuntimeEnvironment.getApplication().packageName)
         val inquiry = inquiryWith(selection)
-        inquiry.tools.register(READ_TOOL, "read", """{"type":"object"}""") { env.readResult() }
-        inquiry.tools.register(OPERATE_TOOL, "operate", """{"type":"object"}""") { args -> env.operateResult(args) }
-        val handle = inquiry.submit(
-            TaskRequest(
-                ComparisonScenarios.all.single { it.id == "T5" }.instruction,
+        inquiry.tools.register(READ_TOOL, "Read the numbered controls and rows on the current logistics screen.",
+            """{"type":"object","properties":{},"additionalProperties":false}""") { env.readResult() }
+        inquiry.tools.register(OPERATE_TOOL,
+            "Operate the logistics app and return the updated numbered screen. Use open_app first, " +
+                "click with a visible control number, type with the text field number and optional submit button number, " +
+                "or back to leave the current screen.",
+            """{"type":"object","properties":{
+              "action":{"type":"string","enum":["open_app","click","type","back"]},
+              "number":{"type":"integer","description":"Number of the latest visible control for click or type"},
+              "text":{"type":"string","description":"Text to enter for type"},
+              "submit_number":{"type":"integer","description":"Optional submit button number to click after type"},
+              "explanation":{"type":"string","description":"Optional reason for this action"}
+            },"required":["action"],"additionalProperties":false}""") { args -> env.operateResult(args) }
+        val instruction = ComparisonScenarios.all.single { it.id == "T5" }.instruction
+        val handle = inquiry.submit(bounded(
+            TaskRequest(instruction,
                 selection.modelClientId,
                 integrations = setOf(READ_TOOL, OPERATE_TOOL),
             ),
-        )
-        val result = awaitCompleted(handle, "T5")
+        ))
+        val result = awaitCompleted(handle, "T5", previous = ComparisonOutcome("", taskInstructions = listOf(instruction)))
         return ComparisonOutcome(
             finalText = result.text,
             actualToolResults = toolResults(handle),
             fileIds = result.fileIds,
+            differences = buildList {
+                if (!env.openedFirstMatch) add("first filtered order was not opened")
+                if (!listOf("B24", "D42").all { result.text.contains(it, ignoreCase = true) }) {
+                    add("reply omits one or more undelivered orders")
+                }
+            },
+            taskInstructions = listOf(instruction),
+            toolCalls = toolCalls(handle),
         )
     }
 
@@ -472,9 +690,8 @@ object RealToolComparison {
             val activity = controller.get()
             val target = installSyntheticTarget(activity)
             val inquiry = inquiryWith(selection, context = activity)
-            val image = t6FixtureImage()
             if (withScreenshotModule) {
-                registerCheckedScreenshotFixture(activity, inquiry, target, image)
+                registerCheckedScreenshotFixture(activity, inquiry, target)
             }
             inquiry.tools.hostUi.attach(activity)
             val integrations = if (withScreenshotModule) setOf(CAPTURE_TOOL) else emptySet()
@@ -485,14 +702,25 @@ object RealToolComparison {
                 allowedApps = setOf(target.packageName),
                 targetApps = if (withScreenshotModule) mapOf(CAPTURE_TOOL to target.packageName) else emptyMap(),
             )
-            val task = inquiry.submit(request)
-            val approvals = if (withScreenshotModule) approveDialogs(task) else emptyList()
-            val result = awaitCompleted(task, if (withScreenshotModule) "T6" else "T6 contrast")
+            val task = inquiry.submit(bounded(request))
+            val approvals = mutableListOf<String>()
+            val result = awaitCompleted(task, "T6", approvals, ComparisonOutcome("", taskInstructions = listOf(T6_INSTRUCTION)))
+            val tools = toolResults(task)
             return ComparisonOutcome(
                 finalText = result.text,
-                actualToolResults = toolResults(task),
+                actualToolResults = tools,
                 fileIds = result.fileIds,
                 approvalsPerformed = approvals,
+                differences = buildList {
+                    if (withScreenshotModule && selection.supportsImages) {
+                        if (!approvals.containsAll(listOf("Target App Grant", "Capture visible screen")) ||
+                            tools.none { "screenshot_observed" in it }) add("approved screenshot missing")
+                    } else if (approvals.isNotEmpty() || tools.any { "screenshot_observed" in it }) {
+                        add("an image was captured in a missing-image contrast")
+                    }
+                },
+                taskInstructions = listOf(T6_INSTRUCTION),
+                toolCalls = toolCalls(task),
             )
         }
     }
@@ -508,12 +736,11 @@ object RealToolComparison {
         activity: Activity,
         inquiry: Inquiry,
         target: ComponentName,
-        image: ModelImage,
     ) {
         val reader = object : TargetAppScreenshotReader {
             override fun available() = true
             override suspend fun awaitRead(): (suspend () -> CheckedTargetAppScreen)? = {
-                CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") }, image)
+                CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") }, t6FixtureImage())
             }
             override fun close() = Unit
         }
@@ -559,35 +786,15 @@ object RealToolComparison {
         "Capture visible screen" to "Capture once",
     )
 
-    /**
-     * Approves each pending User dialog through the same public dialog seams the existing
-     * Robolectric suites click, recording every approval performed. Returns when the Task
-     * finishes or no dialog remains and the Task is done.
-     */
-    private fun approveDialogs(task: TaskHandle): List<String> {
-        val performed = mutableListOf<String>()
-        val deadline = System.nanoTime() + 60_000_000_000L
-        while (System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
-            val dialog = ShadowDialog.getLatestDialog()
-            if (dialog != null && dialog.isShowing) {
-                val labels = dialogLabels(dialog)
-                for ((dialogTitle, button) in approvalButtons) {
-                    if (labels.contains(dialogTitle) && labels.contains(button)) {
-                        val view = dialog.window!!.decorView.textViews()
-                            .singleOrNull { it.text == button }
-                        if (view != null && view.performClick()) {
-                            performed += dialogTitle
-                        }
-                        break
-                    }
-                }
-            }
-            if (task.state.value.result != null) break
-            Thread.sleep(10)
+    private fun approveDialog(performed: MutableList<String>) {
+        val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing } ?: return
+        val labels = dialogLabels(dialog)
+        val (title, button) = approvalButtons.firstOrNull { (title, button) -> title in labels && button in labels }
+            ?: return
+        val view = dialog.window!!.decorView.textViews().singleOrNull { it.text == button }
+        if (view?.performClick() == true) {
+            performed += title
         }
-        assertTrue("task did not finish while approving dialogs", task.state.value.result != null)
-        return performed
     }
 
     private fun dialogLabels(dialog: Dialog): List<String> =
@@ -691,52 +898,82 @@ object RealToolComparison {
     }
 
     /** Synthetic Logistics trees, mirroring LogisticsDemoModelTest.FakeLogistics. */
-    private class FakeLogisticsTrees {
-        private enum class Screen { HOME, ORDERS }
-        private var screen = Screen.HOME
+    private class FakeLogisticsTrees(private val hostPackage: String) {
+        private enum class Screen { HOST, HOME, ORDERS, DETAIL }
+        private var screen = Screen.HOST
         private var filter = ""
+        private var pendingFilter = ""
+        private var selected: Pair<String, String>? = null
         private val orders = listOf(
             "A17" to "Delivered", "B24" to "Not delivered",
             "C31" to "Delivered", "D42" to "Not delivered",
         )
 
-        fun readResult(): JsonObject =
-            treeResult(if (screen == Screen.ORDERS) ordersTree(filter) else homeTree(), FG)
+        var openedFirstMatch = false
+            private set
+
+        fun readResult(): JsonObject = treeResult(tree(), if (screen == Screen.HOST) hostPackage else FG)
 
         fun operateResult(args: JsonObject): JsonObject {
-            val action = args["action"]?.jsonPrimitive?.content ?: return statusResult("invalid_arguments")
+            val action = (args["action"] as? JsonPrimitive)?.content
+            val number = (args["number"] as? JsonPrimitive)?.intOrNull
             return when (action) {
-                "open_app" -> acted(tree())
+                "open_app" -> {
+                    screen = Screen.HOME
+                    acted(tree())
+                }
                 "click" -> {
-                    val label = labelAt(args["number"]?.jsonPrimitive?.intOrNull ?: -1)
-                    if (label == "Browse orders") {
+                    val label = number?.let(::labelAt) ?: return statusResult("invalid_arguments")
+                    if (screen == Screen.HOME && label == "Browse orders") {
                         screen = Screen.ORDERS
-                        acted(ordersTree(filter))
-                    } else acted(tree())
+                    } else if (screen == Screen.ORDERS && label == "Search") {
+                        filter = pendingFilter
+                    } else if (screen == Screen.ORDERS && label.startsWith("Order ")) {
+                        val rows = matches(filter)
+                        selected = rows.singleOrNull { label == "Order ${it.first}" }
+                            ?: return statusResult("invalid_arguments")
+                        if (filter.equals("Not delivered", ignoreCase = true) && selected == rows.first()) {
+                            openedFirstMatch = true
+                        }
+                        screen = Screen.DETAIL
+                    } else return statusResult("invalid_arguments")
+                    acted(tree())
                 }
                 "type" -> {
-                    filter = args["text"]?.jsonPrimitive?.content.orEmpty()
-                    acted(ordersTree(filter))
+                    val text = (args["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    val submit = args["submit_number"]
+                    if (screen != Screen.ORDERS || number != 2 || text == null ||
+                        (submit != null && (submit as? JsonPrimitive)?.intOrNull != 3)) {
+                        return statusResult("invalid_arguments")
+                    }
+                    pendingFilter = text
+                    if (submit != null) filter = text
+                    acted(tree())
                 }
-                "back" -> when (screen) {
-                    Screen.ORDERS -> {
-                        screen = Screen.HOME; acted(homeTree())
+                "back" -> {
+                    screen = when (screen) {
+                        Screen.DETAIL -> Screen.ORDERS
+                        Screen.ORDERS -> Screen.HOME
+                        Screen.HOME, Screen.HOST -> Screen.HOST
                     }
-                    Screen.HOME -> buildJsonObject {
-                        put("status", "acted"); put("accepted", true)
-                        put("executed", true); put("foreground", HOST_FG)
-                        put("tree", JsonPrimitive(null as String?))
-                    }
+                    acted(tree())
                 }
                 else -> statusResult("invalid_arguments")
             }
         }
 
-        private fun tree() = if (screen == Screen.ORDERS) ordersTree(filter) else homeTree()
+        private fun tree() = when (screen) {
+            Screen.HOST -> "Inquiry"
+            Screen.HOME -> homeTree()
+            Screen.ORDERS -> ordersTree(filter)
+            Screen.DETAIL -> checkNotNull(selected).let { (id, status) ->
+                "Inquiry Logistics (dev.inquiry.logistics)\n1 Heading: Order $id [enabled]\n2 Text: $status [enabled]"
+            }
+        }
 
         private fun acted(tree: String): JsonObject = buildJsonObject {
             put("status", "acted"); put("accepted", true); put("executed", true)
-            put("changed", true); put("stable", true); put("foreground", FG)
+            put("changed", true); put("stable", true); put("foreground", if (screen == Screen.HOST) hostPackage else FG)
             put("tree", JsonPrimitive(tree))
         }
 
@@ -756,17 +993,22 @@ object RealToolComparison {
                     ?.let { it.groupValues[1] to it.groupValues[2] }
             }.firstOrNull { it.first.toIntOrNull() == number }?.second
 
-        fun ordersTree(query: String): String {
-            val rows = orders.filter { query.isEmpty() || it.second.contains(query, ignoreCase = true) }
+        private fun matches(query: String) =
+            orders.filter { (id, status) ->
+                query.isEmpty() || status.equals(query.trim(), ignoreCase = true) || id.equals(query.trim(), ignoreCase = true)
+            }
+
+        private fun ordersTree(query: String): String {
+            val rows = matches(query)
             val lines = mutableListOf(
                 "Inquiry Logistics (dev.inquiry.logistics)",
                 "1 Heading: Orders [enabled]",
-                "2 Text: Search orders [enabled]",
+                "2 Text: Search orders [editable] [enabled]",
                 "3 Button: Search [enabled]",
             )
             var n = 4
             for ((id, status) in rows) {
-                lines += "$n Text: Order $id [enabled]"; n++
+                lines += "$n Button: Order $id [enabled]"; n++
                 lines += "$n Text: $status [enabled]"; n++
             }
             return lines.joinToString("\n")
@@ -774,7 +1016,6 @@ object RealToolComparison {
 
         companion object {
             const val FG = "dev.inquiry.logistics"
-            const val HOST_FG = "io.github.inquirydev.host.full"
 
             fun homeTree() = """
                 Inquiry Logistics (dev.inquiry.logistics)

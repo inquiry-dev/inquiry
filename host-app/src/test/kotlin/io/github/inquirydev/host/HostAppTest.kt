@@ -6,9 +6,12 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TokenUsage
+import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -186,6 +189,46 @@ class HostAppTest {
         ]"""
         assertEquals(Json.parseToJsonElement(matches), search.result.value)
         assertTrue((result as TaskResult.Completed).text.contains("review sketches"))
+    }
+
+    @Test
+    fun notesSearchUsesCalendarDatesAtBothTimestampBoundaries() = runBlocking {
+        val model = ToolModelClient { request, emit ->
+            if (request.history.isEmpty()) {
+                emit(ModelOutput.Call(ToolCall("search", "search_notes",
+                    """{"from":"2026-12-07T00:00:00Z","until":"2026-12-14T00:00:00Z","query":"meeting"}""")))
+            } else {
+                emit(ModelOutput.Text(request.history.single().result.value.toString()))
+            }
+            TokenUsage(0, 0)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        Notes().register(inquiry)
+        val result = inquiry.submit(TaskRequest("Search the demo week", "fixture")).awaitResult()
+        val matches = """[
+            {"date":"2026-12-07","text":"Planning meeting — review sketches"},
+            {"date":"2026-12-13","text":"Team meeting — confirm delivery"}
+        ]"""
+        assertEquals(Json.parseToJsonElement(matches),
+            Json.parseToJsonElement((result as TaskResult.Completed).text))
+    }
+
+    @Test
+    fun notesSearchRejectsABoundThatIsNotACalendarDate() = runBlocking {
+        val model = ToolModelClient { request, emit ->
+            if (request.history.isEmpty()) {
+                emit(ModelOutput.Call(ToolCall("search", "search_notes",
+                    """{"from":"last Monday","until":"2026-12-14","query":"meeting"}""")))
+            } else {
+                emit(ModelOutput.Text(request.history.single().result.error.orEmpty()))
+            }
+            TokenUsage(0, 0)
+        }
+        val inquiry = Inquiry(mapOf("fixture" to { model }))
+        Notes().register(inquiry)
+        val result = inquiry.submit(TaskRequest("Search the demo week", "fixture")).awaitResult()
+        assertEquals("Search bounds must be ISO calendar dates or ISO date-times",
+            (result as TaskResult.Completed).text)
     }
 
     @Test

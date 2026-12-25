@@ -24,8 +24,8 @@ import org.robolectric.annotation.GraphicsMode
  * ([RealToolComparison]); only the Model Client is Live. Where a step needs User approval the
  * test performs it through the same dialog seams as the existing Robolectric suites and records
  * it in the report (`approvalsPerformed`). The model is explicit and locked per Task; a
- * follow-up Task reuses the parent Task's model. Real-model acceptance is NOT done until the
- * owner runs these tests with real credentials and reviews the six reports.
+ * follow-up Task reuses the parent Task's model. Acceptance includes reviewing each adapter's
+ * scenario and contrast reports against the tool evidence.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
@@ -95,42 +95,32 @@ class LiveComparisonTest {
             variant != "native" && variant != "automation" && variant != "full" ||
                 java.lang.Boolean.getBoolean("weeklyPdfNativeFixture"),
         )
-        val scenarios = ComparisonScenarios.forVariant(variant)
-            .filter { it.id != "T6" || selection.supportsImages }
+        // The dedicated T6 methods use native graphics to render the bitmap's text.
+        val scenarios = ComparisonScenarios.forVariant(variant).filterNot { it.id == "T6" }
         assumeTrue("no applicable scenarios for variant $variant", scenarios.isNotEmpty())
-        val report = ComparisonRunner.run(scenarios, ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { scenario ->
-            RealToolComparison.execute(selection, scenario)
-        }
-        val files = LiveReportWriter.writeReports(reportDirectory(), report)
-        assertTrue("live differences: ${report.entries.flatMap { it.differences }}", report.entries.all { it.differences.isEmpty() })
-        assertTrue("live reports not written", files.size == report.entries.size && files.all { it.exists() })
+        val entries = scenarios.map { runScenario(selection, it) }
+        val differences = entries.filter { it.differences.isNotEmpty() }.associate { it.scenarioId to it.differences }
+        assertTrue("live differences: $differences", differences.isEmpty())
     }
 
-    private suspend fun runSingle(selection: LockedModelSelection, scenario: ComparisonScenario) {
+    private suspend fun runScenario(selection: LockedModelSelection, scenario: ComparisonScenario): ComparisonReportEntry {
         val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { s ->
             RealToolComparison.execute(selection, s)
         }
-        LiveReportWriter.writeReports(reportDirectory(), report)
-        val entry = report.entries.single()
+        val file = LiveReportWriter.writeReports(reportDirectory(), report).single()
+        assertTrue("live report not written: $file", file.isFile)
+        return report.entries.single()
+    }
+
+    private suspend fun runSingle(selection: LockedModelSelection, scenario: ComparisonScenario) {
+        val entry = runScenario(selection, scenario)
         assertTrue(entry.isLiveAcceptance)
         assertTrue("live differences for ${scenario.id}: ${entry.differences}", entry.differences.isEmpty())
-        assertTrue("T6 approvals must be recorded: ${entry.approvalsPerformed}", entry.approvalsPerformed.isNotEmpty())
     }
 
     private suspend fun runContrast(selection: LockedModelSelection, scenarioId: String) {
         val scenario = ComparisonScenarios.contrasts.single { it.id == scenarioId }
-        val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) { s ->
-            RealToolComparison.execute(selection, s)
-        }
-        LiveReportWriter.writeReports(reportDirectory(), report)
-        val entry = report.entries.single()
-        assertTrue(entry.isLiveAcceptance)
-        assertTrue("contrast differences for $scenarioId: ${entry.differences}", entry.differences.isEmpty())
-        val cannotDetermine = listOf("cannot", "can't", "can not", "unable", "not visible", "no image", "unavailable", "insufficient evidence")
-        assertTrue(
-            "contrast $scenarioId must report that evidence is unavailable, was: ${entry.actualFinalText}",
-            cannotDetermine.any { it in entry.actualFinalText.lowercase() },
-        )
+        runSingle(selection, scenario)
     }
 
     private fun currentVariant(): String =

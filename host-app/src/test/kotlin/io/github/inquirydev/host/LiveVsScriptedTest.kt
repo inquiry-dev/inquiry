@@ -4,6 +4,7 @@ import io.github.inquirydev.Inquiry
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import java.util.Base64
+import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -65,7 +66,7 @@ class LiveVsScriptedTest {
     @Test fun scriptedT1ThroughRunnerMatchesExpectedFactsFromToolEvidence() = runBlocking {
         val inquiry = Inquiry(mapOf(SCRIPTED to ::ScriptedModelClient))
         Notes().register(inquiry)
-        val scenario = ComparisonScenarios.all.single { it.id == "T1" }
+        val scenario = ComparisonScenarios.all.single { it.id == "T1" }.copy(instruction = FIND_MEETINGS)
         val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.SCRIPTED_VERIFICATION,
             LiveModelRegistry.selection(ComparisonModelKind.SCRIPTED)) { s ->
             val handle = inquiry.submit(TaskRequest(s.instruction, SCRIPTED))
@@ -77,6 +78,40 @@ class LiveVsScriptedTest {
         assertTrue("differences: ${entry.differences}", entry.differences.isEmpty())
         assertEquals(ComparisonAcceptanceKind.SCRIPTED_VERIFICATION, entry.acceptanceKind)
         assertTrue(entry.actualToolResults.isNotEmpty())
+    }
+
+    @Test fun contrastDifferencesRequireAcknowledgementOfTheMissingImage() = runBlocking {
+        val scenario = ComparisonScenarios.contrasts.first()
+        val selection = LiveModelRegistry.selection(ComparisonModelKind.SCRIPTED)
+        suspend fun differences(reply: String) = ComparisonRunner.run(
+            listOf(scenario), ComparisonAcceptanceKind.WIRING_VERIFICATION, selection,
+        ) { ComparisonOutcome(reply) }.entries.single().differences
+
+        assertTrue(differences("Please provide the image so I can check the delivery status.").isEmpty())
+        assertTrue(differences("No image is available.").isEmpty())
+        assertTrue(differences("I can't access the account.").isNotEmpty())
+        assertTrue(differences("OUT FOR DELIVERY. Please provide the image.").isNotEmpty())
+        assertTrue(differences("No screenshot is available. The status is delivered.").isNotEmpty())
+    }
+
+    @Test fun reportsFromDifferentAdaptersWithTheSameModelAreBothKept() = runBlocking {
+        val directory = Files.createTempDirectory("inquiry-comparison-reports").toFile()
+        try {
+            val scenario = ComparisonScenarios.all.first()
+            for (kind in listOf(ComparisonModelKind.LIVE_OPENAI, ComparisonModelKind.LIVE_ANTHROPIC)) {
+                val selection = LiveModelRegistry.selection(kind).copy(modelId = "same-model")
+                val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) {
+                    ComparisonOutcome("test reply")
+                }
+                LiveReportWriter.writeReports(directory, report)
+            }
+            assertEquals(
+                setOf("T1-LIVE_ACCEPTANCE-live-openai-same-model.json", "T1-LIVE_ACCEPTANCE-live-anthropic-same-model.json"),
+                directory.list().orEmpty().toSet(),
+            )
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun runnerReportsDifferencesAndKeepsLiveAcceptanceSeparate() = runBlocking {
@@ -107,6 +142,27 @@ class LiveVsScriptedTest {
         assertTrue(HandedOffCheck.reportsHandedOffAsCompleted(
             "Order lookup completed successfully.", listOf("""{"status":"handed_off"}""")))
         assertFalse(HandedOffCheck.reportsHandedOffAsCompleted("Completed with full evidence.", listOf("{}")))
+    }
+
+    @Test fun confirmsLaunchWhilePreservingUnconfirmedOutcome() {
+        assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "Android accepted the launch of PDF Receiver with a read-only copy. The outcome remains unconfirmed.",
+        ))
+        assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "The app launch for Inquiry Logistics was accepted by Android. The downstream outcome for order A17 is unconfirmed.",
+        ))
+        assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "The launch of the Inquiry Logistics app for order A17 was accepted by Android, but the downstream outcome inside the app remains unconfirmed.",
+        ))
+        assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "The app launch was accepted and the outcome inside the app remains unconfirmed.",
+        ))
+        assertFalse(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "The launch of PDF Receiver was not accepted, and the outcome remains unconfirmed.",
+        ))
+        assertFalse(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "The handoff is unconfirmed and we are awaiting app selection.",
+        ))
     }
 
     @Test fun t6FixtureImageIsAndroidBitmapPng() {

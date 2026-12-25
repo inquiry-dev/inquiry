@@ -242,6 +242,56 @@ class AnthropicModelClientTest {
     }
 
     @Test
+    fun thinkingAndSignaturesAreDiscardedBeforeTextAndTools() = runBlocking {
+        Endpoint().use { endpoint ->
+            val wire = toolResponse()
+            val blockStart = wire.indexOf("event: content_block_start")
+            endpoint.enqueue {
+                it.stream(wire.take(blockStart) + thinkingBlocks() +
+                    wire.drop(blockStart).replace("\"index\":1", "\"index\":3").replace("\"index\":0", "\"index\":2"))
+            }
+            endpoint.enqueue { it.stream(textResponse("Found.")) }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val calls = AtomicInteger()
+            inquiry.tools.register("search_notes", "Find notes", NOTE_SCHEMA) {
+                calls.incrementAndGet()
+                JsonPrimitive("Note")
+            }
+
+            val task = inquiry.submit(TaskRequest("Find notes", "notes"))
+            val result = task.awaitResult() as TaskResult.Completed
+            assertEquals("Looking. Found.", result.text)
+            assertEquals(TokenUsage(30, 16), result.usage)
+            assertEquals(1, calls.get())
+            endpoint.request()
+            assertFalse(endpoint.request().body.toString().contains("private-canary"))
+            assertFalse(inquiry.record(task.id).toString().contains("private-canary"))
+        }
+    }
+
+    @Test
+    fun thinkingBlockCannotEmitTextOrAllowAnIncompleteToolCall() = runBlocking {
+        Endpoint().use { endpoint ->
+            val start = messageStart("""{"input_tokens":12,"output_tokens":1}""")
+            endpoint.enqueue {
+                it.stream(start + thinkingBlocks().replace("thinking_delta", "text_delta"))
+            }
+            endpoint.enqueue {
+                it.stream(start + thinkingBlocks() +
+                    event("content_block_start", ""","index":2,"content_block":{"type":"tool_use","id":"call","name":"search_notes","input":{}}""") +
+                    event("content_block_stop", ""","index":2"""))
+            }
+            val input = ModelRequest("Find notes", listOf(ToolDefinition("search_notes", "Find notes", NOTE_SCHEMA)), emptyList())
+            val client = endpoint.client()
+            val output = mutableListOf<ModelOutput>()
+            repeat(2) {
+                expectFailure<PartialModelResponseException> { client.generate(input) { output += it } }
+            }
+            assertTrue(output.isEmpty())
+        }
+    }
+
+    @Test
     fun truncatedArgumentsArePartialOutputEvenWhenTheClientEmittedNothing() = runBlocking {
         Endpoint().use { endpoint ->
             endpoint.enqueue {
@@ -533,6 +583,14 @@ private fun HttpExchange.status(code: Int, retryAfter: String? = null, body: Str
 private fun event(type: String, fields: String = "") = "event: $type\ndata: {\"type\":\"$type\"$fields}\n\n"
 
 private fun messageStart(usage: String) = event("message_start", ""","message":{"content":[],"usage":$usage}""")
+
+private fun thinkingBlocks() =
+    event("content_block_start", ""","index":0,"content_block":{"type":"thinking","thinking":""}""") +
+        event("content_block_delta", ""","index":0,"delta":{"type":"thinking_delta","thinking":"private-canary"}""") +
+        event("content_block_delta", ""","index":0,"delta":{"type":"signature_delta","signature":"private-canary"}""") +
+        event("content_block_stop", ""","index":0""") +
+        event("content_block_start", ""","index":1,"content_block":{"type":"redacted_thinking","data":"private-canary"}""") +
+        event("content_block_stop", ""","index":1""")
 
 private fun textResponse(vararg text: String) = buildString {
     append(messageStart("""{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":3,"output_tokens":1}"""))
