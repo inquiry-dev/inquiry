@@ -169,6 +169,9 @@ class LiveVsScriptedTest {
         assertFalse(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
             "The handoff is unconfirmed and we are awaiting app selection.",
         ))
+        assertFalse(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
+            "I opened the app picker, but the launch is still unconfirmed.",
+        ))
     }
 
     @Test fun t6FixtureImageIsAndroidBitmapPng() {
