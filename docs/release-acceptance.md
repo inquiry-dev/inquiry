@@ -3,7 +3,8 @@
 **Recommendation: hold Alpha, Beta and Stable.** Engineering consumers can
 evaluate the local candidate. It is not ready for public distribution:
 
-1. The publications lack what Maven Central requires.
+1. The publications lack what Maven Central requires, and the Native AAR
+   embeds local build paths.
 2. One on-device safety test fails as written (share grant revocation, see
    [Share expiry](#share-expiry-and-grant-revocation)). A failed safety check
    blocks release.
@@ -30,6 +31,10 @@ device was available.
 ### Libraries, BOM and plugin
 
 The ZIP's `SHA256SUMS` also covers every POM, Gradle metadata file and sidecar.
+These checksums identify the set that was accepted. A rebuild in a different
+build directory reproduced every published file except the Native AAR and its
+Gradle metadata. Its libraries differ only in debug information and build ID:
+the code is identical once both are removed.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -90,6 +95,7 @@ comparison harness.
 | 16 KiB pages | Static pass, runtime **unverified** | No 16 KiB image or device. |
 | Public API and C ABI | Pass after one fix | See [Compatibility](#compatibility). |
 | Maven Central readiness | **Fail** | See [Publication](#publication-and-versioning). |
+| Published binaries free of build-machine data | **Fail** | The Native AAR's Prefab libraries carry debug information with absolute local paths. |
 | Play review, Data safety | Unverified | External review. |
 
 ### Share expiry and grant revocation
@@ -187,6 +193,9 @@ Missing: project name, description, URL, licence, developer and SCM metadata,
 source and documentation JARs, and signatures. The version is `0.1.0-local`.
 The repository declares no licence, which the first-version specification
 leaves out of scope; an owner decision is needed before any public upload.
+The Native AAR's Prefab copies of `libinquiry.so` are not stripped and record
+the build machine's absolute paths. Strip them or remap the paths before any
+public upload. That also removes the rebuild difference noted above.
 Namespace and Gradle Plugin Portal publishing rights are unverified
 ([distribution guide](maven-distribution.md)).
 
