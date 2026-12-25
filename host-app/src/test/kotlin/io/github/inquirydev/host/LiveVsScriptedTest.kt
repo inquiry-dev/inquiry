@@ -144,6 +144,12 @@ class LiveVsScriptedTest {
         assertFalse(HandedOffCheck.reportsHandedOffAsCompleted("Completed with full evidence.", listOf("{}")))
     }
 
+    @Test fun aCompletionClaimIsFlaggedEvenWhenTheReplyAlsoSaysUnconfirmed() {
+        assertTrue(HandedOffCheck.reportsHandedOffAsCompleted(
+            "Shared successfully, though the outcome is unconfirmed.", listOf("""{"status":"unconfirmed"}"""),
+        ))
+    }
+
     @Test fun confirmsLaunchWhilePreservingUnconfirmedOutcome() {
         assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
             "Android accepted the launch of PDF Receiver with a read-only copy. The outcome remains unconfirmed.",
