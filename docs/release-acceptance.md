@@ -77,7 +77,7 @@ comparison harness.
 
 | Item | Result | Environment and scope |
 | --- | --- | --- |
-| Source unit tests | Pass: 852 tests, 0 failures, 66 skipped | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. The skips are credential-gated live tests. |
+| Source unit tests | Pass: 852 tests, 0 failures, 66 skipped. One other run hung | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. The skips are credential-gated live tests. A second run of the same code did not finish: in the Automation variant `BackgroundReviewTest.fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines` failed with `Tool timed out`, then `HostAppTest.scriptedSearchUsesTheRegisteredToolAndOnlyMatchingNotesFromTheDemoWeek` waited on its Task with no CPU use until it was stopped after more than an hour. The cause is unknown. |
 | Host tests against published AARs | Pass on isolated rerun | Robolectric. First run, in parallel with other load: 530 tests, 7 failures, all in Full, most of them wait timeouts. Full rerun alone: 126 tests, 0 failures, 12 skipped. Treat these tests as sensitive to load. |
 | Online and offline intake | Pass | Fresh consumer projects, BOM and explicit versions, over loopback HTTP and from the extracted ZIP with Gradle offline and a warm third-party cache. Remote HTTPS delivery: unverified. |
 | Packaging matrix | Pass | Real AARs: 3 positive builds, 14 expected failures (Play violations, undeclared NON_PLAY, mixed versions, low minSdk, unsupported or missing ABI filters, missing manifest placeholder). Synthetic policy fixtures: 9 cases. |
