@@ -197,16 +197,41 @@ class LiveVsScriptedTest {
     }
 
     @Test fun acceptedLaunchingWithAnUnconfirmedOutcomeExplainsTheHandoff() {
-        // Reply observed from a live model for T4.
         assertTrue(HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(
-            "- **Order:** A17\n- **App launch status (Inquiry Logistics):** **Unconfirmed** (Android accepted launching " +
-                "the receiving app)\n- **Downstream outcome inside the receiving app:** **Not confirmed**",
+            "Android accepted launching the receiving app. The downstream outcome is not confirmed.",
         ))
         listOf(
             "Android has not accepted launching Inquiry Logistics, and the outcome is unconfirmed.",
             "Android never accepted launching the app; the outcome is unconfirmed.",
             "Android did not accept launching the app. The outcome is unconfirmed.",
             "Android accepted launching the receiving app and the order was tracked.",
+        ).forEach { assertFalse(it, HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(it)) }
+    }
+
+    @Test fun anAcceptedLaunchStatedAsALabelExplainsTheHandoff() {
+        listOf(
+            // Replies observed from live models for T3.
+            "- App launch: accepted by Android\n- Downstream outcome: unconfirmed",
+            "- **App launch:** Accepted (tool result status: **unconfirmed**)\n- **Downstream outcome:** **No**",
+            "Launch: accepted. Downstream outcome: unconfirmed.",
+            "App launch: **accepted**\nDownstream outcome: unconfirmed",
+            "**App launch**: **Accepted by Android**\nDownstream outcome: unconfirmed",
+            "App launch status (Inquiry Logistics): accepted\nDownstream outcome: unconfirmed",
+            "The request was accepted by Android; the downstream outcome is unconfirmed.",
+            "App launch: accepted\nOutcome after the app launch: unconfirmed",
+        ).forEach { assertTrue(it, HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(it)) }
+    }
+
+    @Test fun aLabelCallingTheLaunchItselfPendingIsRejected() {
+        listOf(
+            // Reply observed from a live model for T4. It passed before label forms were checked.
+            "- **Order:** A17\n- **App launch status (Inquiry Logistics):** **Unconfirmed** (Android accepted launching " +
+                "the receiving app)\n- **Downstream outcome inside the receiving app:** **Not confirmed**",
+            "App launch: Unconfirmed (accepted by Android). Downstream outcome: unconfirmed.",
+            "I opened the picker. Launch: not accepted. The outcome is unconfirmed.",
+            "I handed off the file.\n**App launch**: **Not confirmed**\nOutcome: unconfirmed",
+            "The request was not accepted by Android, and the outcome is unconfirmed.",
+            "It is unknown whether it was accepted by Android; the outcome is unconfirmed.",
         ).forEach { assertFalse(it, HandedOffCheck.explainsAcceptedLaunchAndUnconfirmedOutcome(it)) }
     }
 

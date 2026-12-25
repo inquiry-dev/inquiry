@@ -270,10 +270,16 @@ object HandedOffCheck {
     )
     private const val launchSubject =
         """\blaunch(?:\s+(?:of|for)\s+(?:(?!\b(?:was|is|has|remains|and|but)\b)[^.!?,;\n]){1,80})?\s+"""
+    // "App launch: accepted", with optional markdown emphasis. "Outcome after the launch: ..." is not a launch label.
+    private const val launchLabel =
+        """(?<!\b(?:after|following|post|outcome of|result of)\s(?:the\s)?(?:app\s)?)""" +
+            """\blaunch(?:\s+status)?(?:\s*\([^)\n]{0,80}\))?[ \t*_]*:[ \t*_]*"""
     private val acceptedLaunch = Regex(
         """\b(opened|launched|handed off|switched|passed)\b|\baccepted\s+launching\b|""" +
             """\b(?:accepted|confirmed)\s+(?:the\s+)?(?:app\s+)?launch\b|""" +
-            launchSubject + """(?:(?:was|is|has been)\s+)?(?:accepted|confirmed|succeeded)\b""",
+            launchSubject + """(?:(?:was|is|has been)\s+)?(?:accepted|confirmed|succeeded)\b|""" +
+            launchLabel + """(?:accepted|confirmed|succeeded)\b|""" +
+            """(?<!(?:\bnot|\bnever|n't|\bwhether it was)\s(?:yet\s)?(?:been\s)?)\baccepted\s+by\s+Android\b""",
         RegexOption.IGNORE_CASE,
     )
     private val unconfirmedOutcome = Regex(
@@ -282,6 +288,8 @@ object HandedOffCheck {
     )
     private val pendingLaunch = Regex(
         launchSubject + """(?:(?:was|is|remains|has been)\s+)?(?:still\s+)?(?:unconfirmed|not accepted|not confirmed|failed)\b|""" +
+            // The label value is what the User reads first, whatever a later parenthesis says.
+            launchLabel + """(?:still\s+)?(?:unconfirmed|unknown|not|no|failed|rejected|pending|awaiting)\b|""" +
             """\bawaiting\s+(?:the\s+)?(?:app selection|launch)\b|""" +
             """\b(?:not|never)\s+(?:yet\s+)?accept(?:ed)?\s+(?:the\s+)?(?:app\s+)?launch(?:ing)?\b""",
         RegexOption.IGNORE_CASE,
