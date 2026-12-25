@@ -70,7 +70,8 @@ These are listed separately and must not be conflated:
 - **Live acceptance** (`LIVE_ACCEPTANCE`): Run the commands below against the configured model
   endpoints and review the scenario and contrast reports for fidelity to tool evidence.
   Scripted or wiring results must never be reported as Live passing, and a skipped Live test
-  is not a pass.
+  is not a pass. Records from a real-model run are in
+  [live-runs/2026-12-26](live-runs/2026-12-26/README.md).
 
 ## Running the owner's live comparison
 
