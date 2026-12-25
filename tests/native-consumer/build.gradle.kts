@@ -15,6 +15,7 @@ android {
         minSdk = 26
         targetSdk = 37
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     externalNativeBuild.cmake {
@@ -26,9 +27,15 @@ android {
     }
 
     buildFeatures { prefab = true }
+    sourceSets {
+        getByName("test").kotlin.srcDir("src/fixture/kotlin")
+        getByName("androidTest").kotlin.srcDir("src/fixture/kotlin")
+    }
     testOptions.unitTests.all {
         providers.gradleProperty("fixtureNativeLibraryPath").orNull?.let { path ->
             it.systemProperty("java.library.path", path)
+            // The desktop JNI fixture keeps process-wide state across Robolectric sandboxes.
+            it.forkEvery = 1
         }
     }
 }
@@ -40,4 +47,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("junit:junit:4.13.2")
 }

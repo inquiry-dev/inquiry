@@ -34,7 +34,15 @@ data class HostUiRequest(
     val targetPackage: String? = null,
 ) {
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(id: String, toolCallId: String, kind: HostUiKind = HostUiKind.Foreground) :
+        this(id, toolCallId, kind, null, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(id: String, toolCallId: String) : this(id, toolCallId, HostUiKind.Foreground)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(id: String = this.id, toolCallId: String = this.toolCallId, kind: HostUiKind = this.kind) =
+        HostUiRequest(id, toolCallId, kind, category, targetPackage)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     fun copy(id: String = this.id, toolCallId: String = this.toolCallId) =

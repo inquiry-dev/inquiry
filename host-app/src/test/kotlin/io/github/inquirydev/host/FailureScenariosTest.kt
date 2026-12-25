@@ -550,7 +550,15 @@ class FailureScenariosTest {
                 it == JsonPrimitive("PUBLIC_RESPONSE")
             }
         }
-        leakInquiry.traces.configureDetails(app, TraceLevel.Full, review)
+        val releaseAars = java.lang.Boolean.getBoolean("inquiryTestReleaseAars")
+        if (releaseAars) {
+            val failure = runCatching {
+                leakInquiry.traces.configureDetails(app, TraceLevel.Full, review)
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+        } else {
+            leakInquiry.traces.configureDetails(app, TraceLevel.Full, review)
+        }
         leakInquiry.tools.register("leak_private", "Private fixture", "{}") { args ->
             // The private result field is withheld by the reviewer at every export level.
             // The screenshot payload stays inside this fake and is never returned,
@@ -584,26 +592,39 @@ class FailureScenariosTest {
         assertTrue(task.awaitResult() is TaskResult.Completed)
         val standard = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it)) }
             .toString(Charsets.UTF_8.name())
-        val verbose = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Verbose)) }
-            .toString(Charsets.UTF_8.name())
-        val fullBytes = ByteArrayOutputStream().also { assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Full)) }
-            .toByteArray()
-        val fullJson = unzip(fullBytes).getValue("trace.json").decodeToString()
+        val exports = mutableListOf(standard)
+        if (releaseAars) {
+            for (level in listOf(TraceLevel.Verbose, TraceLevel.Full)) {
+                val failure = runCatching {
+                    leakInquiry.traces.export(task.id, ByteArrayOutputStream(), level)
+                }.exceptionOrNull()
+                assertTrue(failure is IllegalStateException)
+            }
+        } else {
+            val verbose = ByteArrayOutputStream().also {
+                assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Verbose))
+            }.toString(Charsets.UTF_8.name())
+            val full = ByteArrayOutputStream().also {
+                assertTrue(leakInquiry.traces.export(task.id, it, TraceLevel.Full))
+            }.toByteArray()
+            val entries = unzip(full)
+            val fullJson = entries.getValue("trace.json").decodeToString()
+            assertTrue(verbose.contains("PUBLIC_ARG"))
+            assertTrue(verbose.contains("PUBLIC_RESULT"))
+            assertTrue(fullJson.contains("PUBLIC_RESPONSE"))
+            assertEquals(setOf("trace.json"), entries.keys)
+            exports += listOf(verbose, fullJson)
+        }
         // Protected at every level: sensitive field, image payload, document content,
         // and the Host Tool private argument/result that the reviewer withholds.
-        for (doc in listOf(standard, verbose, fullJson)) {
+        for (doc in exports) {
             assertFalse("leak in export", doc.contains(SENSITIVE_FIELD_CANARY))
             assertFalse("leak in export", doc.contains(IMAGE_PAYLOAD_CANARY))
             assertFalse("leak in export", doc.contains(DOCUMENT_CONTENT_CANARY))
             assertFalse("leak in export", doc.contains("HOST_TOOL_PRIVATE_CANARY"))
             assertFalse("leak in export", doc.contains("HOST_TOOL_PRIVATE_RESULT_CANARY"))
         }
-        // Allowed at Verbose/Full (reviewed public projection only); Standard has no details.
         assertFalse(standard.contains("details"))
-        assertTrue(verbose.contains("PUBLIC_ARG"))
-        assertTrue(verbose.contains("PUBLIC_RESULT"))
-        assertTrue(fullJson.contains("PUBLIC_RESPONSE"))
-        assertEquals(setOf("trace.json"), unzip(fullBytes).keys)
         // Public events: the Host is the trusted boundary for its own tool call, but
         // sensitive/image/document content must never appear in any event.
         val eventText = events.await().joinToString("\n") { it.toString() }

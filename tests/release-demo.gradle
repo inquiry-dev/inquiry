@@ -1,0 +1,49 @@
+// Build and test the demo against a previously published local candidate.
+def candidate = gradle.startParameter.projectProperties
+def group = "io.github.inquiry-dev"
+def repository = candidate.get("inquiryMavenRepository")
+def version = candidate.get("inquiryVersion")
+if (!repository || !version) {
+    throw new GradleException("Supply inquiryMavenRepository and inquiryVersion for the release demo")
+}
+
+gradle.settingsEvaluated { settings ->
+    def repositories = settings.dependencyResolutionManagement.repositories
+    repositories.exclusiveContent {
+        forRepository {
+            repositories.maven { url = new File(repository).toURI() }
+        }
+        filter { includeGroup(group) }
+    }
+}
+
+def modules = [
+    ":inquiry-core": "inquiry-core",
+    ":inquiry-model-openai": "inquiry-model-openai",
+    ":inquiry-model-anthropic": "inquiry-model-anthropic",
+    ":inquiry": "inquiry-native",
+    ":inquiry-ui-operation": "inquiry-ui-operation",
+    ":inquiry-ui-screenshot": "inquiry-ui-screenshot",
+]
+gradle.beforeProject { currentProject ->
+    if (currentProject.path in [":host-app", ":host-app:native-pdf"]) {
+        currentProject.configurations.configureEach {
+            resolutionStrategy.dependencySubstitution {
+                modules.each { path, artifact ->
+                    substitute project(path) using module("${group}:${artifact}:${version}")
+                }
+            }
+        }
+    }
+    if (currentProject.path == ":host-app") {
+        currentProject.tasks.withType(Test).configureEach {
+            systemProperty "inquiryTestReleaseAars", "true"
+        }
+    }
+    if (currentProject.path == ":host-app:native-pdf") {
+        currentProject.plugins.withId("com.android.library") {
+            // Use Prefab for linking. The app gets the runtime library from the bridge AAR.
+            currentProject.android.packaging.jniLibs.excludes.add("**/libinquiry.so")
+        }
+    }
+}

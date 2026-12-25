@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import io.github.inquirydev.FileReadResult
 import io.github.inquirydev.HostUiKind
+import io.github.inquirydev.HostUiRequest
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
@@ -42,6 +43,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -480,7 +482,7 @@ class NativeTasksTest {
                         val event = generateSequence { observer.until("hostUiRequested") }
                             .first { it.getValue("request").jsonObject.text("kind") == kind.name }
                         assertMessage(event, "hostUiRequested", id)
-                        assertEquals(Json.encodeToJsonElement(pending), event.getValue("request"))
+                        assertEquals(pending, Json.decodeFromJsonElement<HostUiRequest>(event.getValue("request")))
                         assertMessage(native.reply(Command.Approval, id, pending.id, allow("Once")), "noLongerPending", id)
                         assertEquals(pending, task.state.value.pendingHostUi)
                         val launch = shadowOf(screen.get()).nextStartedActivity
@@ -593,26 +595,4 @@ class NativeTasksTest {
             assertEquals(taskId, message.text("taskId"))
         }
     }
-}
-
-private class TaskConsumer {
-    init {
-        System.loadLibrary("inquiry_consumer")
-    }
-
-    external fun registerTool(registry: NativeHostTools): Boolean
-    external fun registerImport(registry: NativeHostTools, path: ByteArray): Boolean
-    external fun importedFile(): String?
-    external fun finishImport(): Boolean
-    external fun toolCalls(): Int
-    external fun open(adapter: NativeTasks): Long
-    external fun close(session: Long)
-    external fun launch(
-        session: Long, command: Int, task: ByteArray?, request: ByteArray?, input: ByteArray?, stopInCallback: Boolean,
-    ): Long
-    external fun take(handle: Long): ByteArray?
-    external fun releases(handle: Long): Int
-    external fun stoppedInCallback(handle: Long): Boolean
-    external fun stop(handle: Long): Boolean
-    external fun dispose(handle: Long)
 }

@@ -172,7 +172,7 @@ def publish_all_libraries(work, gradle_options):
     publish_libraries(work, gradle_options, publishers + ["inquiry-bom", "inquiry-gradle-plugin"])
 
 
-def verify_real_aars(work, gradle_options):
+def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
     from aar_packaging import (
         ABI_32, ABI_64, BASE_MODULES, BRIDGE, OPERATION, SCREENSHOT,
         check, digest, inspect_apk, inspect_graph, inspect_publications, save_json,
@@ -185,7 +185,8 @@ def verify_real_aars(work, gradle_options):
 
     publish_libraries(work, gradle_options, ["inquiry-core", "inquiry-model-openai"],
                       name="publish-older", version=older)
-    publish_all_libraries(work, gradle_options)
+    if not reuse_candidate:
+        publish_all_libraries(work, gradle_options)
     inspect_publications(work, VERSION, older)
 
     def consumer(case, tasks, *options):
@@ -322,6 +323,8 @@ def main():
     parser.add_argument("work", type=Path, help="New output directory outside the source tree")
     parser.add_argument("--offline", action="store_true", help="Use a warmed third-party Gradle cache")
     parser.add_argument("--rerun-tasks", action="store_true")
+    parser.add_argument("--candidate-repository", type=Path,
+                        help="Consume a copy of a prebuilt repository in distribution or real-AAR mode")
     parser.add_argument("--case", choices=["bom", "explicit", *NEGATIVE_CASES])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--real-aars", action="store_true", help="Publish and verify all six actual SDK AARs")
@@ -330,19 +333,26 @@ def main():
     args = parser.parse_args()
     if (args.real_aars or args.distribution) and args.case:
         parser.error("--case applies to the synthetic policy fixtures")
+    if args.candidate_repository and not (args.distribution or args.real_aars):
+        parser.error("--candidate-repository requires --distribution or --real-aars")
+    if args.candidate_repository and not args.candidate_repository.is_dir():
+        parser.error("--candidate-repository must be a Maven repository directory")
     work = args.work.resolve()
     if work.is_relative_to(ROOT):
         parser.error("choose an output directory outside the source tree")
     work.mkdir(parents=True)
+    if args.candidate_repository:
+        shutil.copytree(args.candidate_repository, work / "repository")
     gradle_options = {"offline": args.offline, "rerun": args.rerun_tasks}
     if args.distribution:
         from maven_distribution import verify_distribution
 
-        publish_all_libraries(work, gradle_options)
+        if not args.candidate_repository:
+            publish_all_libraries(work, gradle_options)
         verify_distribution(work, VERSION, run_gradle, require_success, args.rerun_tasks)
         return
     if args.real_aars:
-        verify_real_aars(work, gradle_options)
+        verify_real_aars(work, gradle_options, reuse_candidate=bool(args.candidate_repository))
         return
     project = work / "consumer"
     shutil.copytree(ROOT / "tests/maven-consumer", project)
