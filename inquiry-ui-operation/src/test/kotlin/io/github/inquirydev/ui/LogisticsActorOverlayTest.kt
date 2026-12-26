@@ -535,9 +535,19 @@ class LogisticsActorOverlayTest {
                 await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
                 inquiry.tools.hostUi.attach(host)
                 showWindow(service, target, sensitive = true)
+                val firstRequest = task.state.value.pendingHostUi!!
+                val firstPrompt = dialog("Sensitive screen")
                 click("Sensitive screen", "Continue")
                 // Still sensitive: a fresh handoff prompt, no polling-driven continuation, no relaunch.
-                await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen && task.state.value.result == null }
+                // The first request and dialog can outlive the click, so only a new pair proves the
+                // sensitive screen was checked again before the fixture is allowed to change.
+                await {
+                    val request = task.state.value.pendingHostUi
+                    val prompt = ShadowDialog.getLatestDialog()
+                    request?.kind == HostUiKind.SensitiveScreen && request.id != firstRequest.id &&
+                        prompt !== firstPrompt && prompt.isShowing && task.state.value.result == null
+                }
+                assertEquals(firstRequest.category, task.state.value.pendingHostUi?.category)
                 assertEquals(1, launches())
                 // Leaving the sensitive screen and continuing once more recovers safely, still
                 // without replaying the launch or leaking the sensitive content.
