@@ -7,7 +7,6 @@ import java.nio.file.Files
 import java.util.concurrent.LinkedBlockingQueue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
@@ -70,26 +69,20 @@ class LiveFullPathWiringTest {
     }
 
     @Test(timeout = 60_000)
-    fun detailIdentifiesItsReturnListWithoutReturningTheOtherOrders() = runBlocking {
+    fun theModelsOwnClickExplanationSurvivesScreenOmissionButDoesNotExcuseInventedIds() = runBlocking {
         FakeServer().use { server ->
-            // Browse without searching, inspect a row, go back, then run the filtered search.
-            val unfiltered = orderActions.take(2) + orderActions.takeLast(2)
-            for (action in unfiltered + orderActions.drop(2)) {
-                server.enqueueSse(toolCallSse(OPERATE, action))
-            }
-            server.enqueueSse(textSse("B24 and D42"))
-            val results = runT5(server).actualToolResults.map { Json.parseToJsonElement(it).jsonObject }
-            assertEquals("order_detail", results[2].getValue("view").jsonPrimitive.content)
-            assertEquals(4, results[2].getValue("back").jsonObject.getValue("rowCount").jsonPrimitive.int)
-            assertEquals("orders", results[4].getValue("view").jsonPrimitive.content)
-            val detail = results[5]
+            orderActions.take(3).forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
+            val note = "Filtered IDs B24 and D42. Opening the first."
+            server.enqueueSse(toolCallSse(OPERATE, orderActions[3].replace("open first match", note)))
+            server.enqueueSse(textSse("The matching orders are B24, D42 and B27."))
+            val outcome = runT5(server)
+            val detail = Json.parseToJsonElement(outcome.actualToolResults.last()).jsonObject
             assertEquals("order_detail", detail.getValue("view").jsonPrimitive.content)
-            val back = detail.getValue("back").jsonObject
-            assertEquals("orders", back.getValue("view").jsonPrimitive.content)
-            assertEquals(2, back.getValue("rowCount").jsonPrimitive.int)
             assertFalse("D42" in detail.toString())
-            assertTrue("D42" in results[6].getValue("tree").jsonPrimitive.content)
-            assertFalse("back" in results[6])
+            val request = server.bodies().last()
+            assertTrue("ScreenOmitted" in request && note in request)
+            assertFalse("Order D42" in request)
+            assertEquals(listOf("reply includes an unexpected order ID: B27"), outcome.differences)
         }
     }
 

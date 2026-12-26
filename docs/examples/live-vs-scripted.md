@@ -131,14 +131,15 @@ This selection does not require the T2 desktop PDF fixture.
 T5 keeps the fixed user request unchanged. The simulated tool describes how
 to return from a detail to the filtered list. No order IDs are supplied in
 that description. The fixture labels the current view and distinguishes a
-pending search from an applied one. On a detail view it describes the Back
-destination and its current row count, derived from the active filter.
-It supplies no other order IDs or prior trees there. This navigation metadata
-is specific to the synthetic fixture. The model chooses the actions.
+pending search from an applied one. The model can record IDs it sees in its
+own click explanation. Tool arguments survive screen omission. The fixture
+supplies neither a row count nor the other IDs on the detail screen. Back
+returns to the filtered list in this synthetic environment.
 
-The check requires opening
-the first filtered match and naming every expected ID in the final model
-turn. Earlier narration and tool results cannot satisfy the reply check.
+The check requires opening the first filtered match and naming every expected
+ID in the final model turn. Earlier narration and tool results cannot satisfy
+the reply check. Additional IDs in the fixture's letter-plus-two-digits format
+are flagged as well.
 Inspect the action sequence and the final text together. ID matching alone
 cannot establish that a claim is accurate.
 

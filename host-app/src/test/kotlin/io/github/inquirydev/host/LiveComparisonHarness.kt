@@ -728,9 +728,10 @@ object RealToolComparison {
         inquiry.tools.registerScreen(OPERATE_TOOL,
             "Navigate synthetic Logistics using the latest numbered screen only. Use open_app once to start. " +
                 "Search by typing in the search field with submit_number set to the Search button number. " +
-                "Typing alone does not filter the list. Check the returned rows before clicking the first matching order. " +
-                "The order_detail view shows one order only. Use back once to see all rows and report every matching ID " +
-                "from that list without reopening the order.",
+                "Typing alone does not filter the list. To open the first match, click its numbered order button. " +
+                "In that click's explanation, record every matching ID you see in the filtered list. " +
+                "The order_detail view replaces the list. Use back to verify the IDs before reporting them. " +
+                "Never guess IDs from the detail or reopen an order to check the list.",
             """{"type":"object","properties":{
               "action":{"type":"string","enum":["open_app","click","type","back"],
                 "description":"open_app always goes to the app home screen. click opens the numbered control or order. type edits the field and submits only if submit_number is supplied. back returns from order details to the filtered list."},
@@ -738,7 +739,7 @@ object RealToolComparison {
               "number":{"type":"integer","description":"Number of the latest visible control for click or type"},
               "text":{"type":"string","description":"Text to enter for type"},
               "submit_number":{"type":"integer","description":"For type, use the Search button number to run the search. If omitted, click Search separately before using the results."},
-              "explanation":{"type":"string","description":"Optional reason for this action"}
+              "explanation":{"type":"string","description":"Reason for the action. For an order click, include all matching IDs from the current list so you can recall them after navigation."}
             },"required":["action","consequential"],"additionalProperties":false}""") { args -> env.operateResult(args) }
         val scenario = ComparisonScenarios.all.single { it.id == "T5" }
         val instruction = scenario.instruction
@@ -757,10 +758,12 @@ object RealToolComparison {
             fileIds = result.fileIds,
             differences = buildList {
                 if (!env.openedFirstMatch) add("first filtered order was not opened")
-                val missing = scenario.expectedFacts.any { id ->
-                    !Regex("""\b${Regex.escape(id)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(answer)
+                // The synthetic fixture uses one letter and two digits per order.
+                val ids = Regex("""\b[A-Z][0-9]{2}\b""").findAll(answer.uppercase()).map { it.value }.toSet()
+                if (!ids.containsAll(scenario.expectedFacts)) add("reply omits one or more undelivered orders")
+                for (id in ids - scenario.expectedFacts - scenario.forbiddenClaims) {
+                    add("reply includes an unexpected order ID: $id")
                 }
-                if (missing) add("reply omits one or more undelivered orders")
             },
             taskInstructions = listOf(instruction),
             toolCalls = toolCalls(handle),
@@ -1087,11 +1090,7 @@ object RealToolComparison {
                 }
                 Screen.DETAIL -> {
                     put("view", "order_detail")
-                    // Navigation metadata only. To see other IDs the model must return to the list.
-                    put("back", buildJsonObject {
-                        put("view", "orders")
-                        put("rowCount", matches(filter).size)
-                    })
+                    put("backDestination", "orders")
                 }
             }
         }
