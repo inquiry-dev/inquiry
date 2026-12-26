@@ -21,18 +21,46 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * Offline wiring verification of the full T1-T6 live path for BOTH adapters against a local
  * fake HTTP server. This runs the same [RealToolComparison] executors the env-gated live tests
- * use — real demo tool registrations and Task path, only the Model Client is the fake-endpoint
- * Live client — and asserts six redacted report files (T1-T6), the T6 contrasts, recorded User
+ * use, including the T5 synthetic trees and the T6 bitmap fixture. It asserts six redacted
+ * report files (T1-T6), the T6 contrasts, recorded User
  * approvals, and that the credential canary stays out of reports and request bodies.
  * It is wiring verification only (`WIRING_VERIFICATION`), NOT live acceptance.
  *
- * Runs in the full variant (all real paths available); skipped in other variants. T2
+ * The six-scenario suite runs in the full variant. T2
  * additionally needs the desktop native PDF fixture (`weeklyPdfNativeFixture`).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
 class LiveFullPathWiringTest {
     @After fun reset() = LiveModelRegistry.reset()
+
+    @Test(timeout = 60_000)
+    fun simulatedActionsRequireABooleanAndOnlyTheLatestTreeReachesTheModel() = runBlocking {
+        FakeServer().use { server ->
+            for (args in listOf(
+                """{"action":"open_app"}""",
+                """{"action":"open_app","consequential":"false"}""",
+                """{"action":"open_app","consequential":0}""",
+                """{"action":"open_app","consequential":null}""",
+                """{"action":"open_app","consequential":false}""",
+                """{"action":"click","number":2,"consequential":true}""",
+            )) server.enqueueSse(toolCallSse(OPERATE, args))
+            server.enqueueSse(textSse("Stopped on the orders screen."))
+            LiveModelRegistry.configure(
+                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
+                credentialProvider = { "fixture-token" },
+            )
+            val outcome = RealToolComparison.executeT5(LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI))
+            assertEquals(4, outcome.actualToolResults.count { "invalid_arguments" in it })
+            assertEquals(2, outcome.actualToolResults.count { "acted" in it })
+            val requests = server.bodies()
+            assertTrue(""""required":["action","consequential"]""" in requests.first())
+            assertTrue("Browse orders" in requests[5])
+            assertTrue("Search orders" in requests.last())
+            assertTrue("ScreenOmitted" in requests.last())
+            assertFalse("Browse orders" in requests.last())
+        }
+    }
 
     @Test(timeout = 300_000)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -182,7 +210,7 @@ class LiveFullPathWiringTest {
             byId.getValue("T4").approvalsPerformed.contains("Data Transfer Approval"))
         assertTrue("T6 approvals: ${byId.getValue("T6").approvalsPerformed}",
             byId.getValue("T6").approvalsPerformed.contains("Capture visible screen"))
-        // The checked screenshot image reached the endpoint only in the image-capable T6 run.
+        // The injected bitmap reached the endpoint only in the image-capable T6 run.
         val image = RealToolComparison.t6FixtureImage()
         val marker = image.base64.take(60)
         assertEquals(
@@ -195,7 +223,7 @@ class LiveFullPathWiringTest {
         selection: LockedModelSelection,
         reportDir: File,
     ) {
-        val nonImageSelection = selection.copy(supportsImages = false)
+        val nonImageSelection = LiveModelRegistry.selection(selection.kind, allowImages = false)
         val nonImageScenario = ComparisonScenarios.contrasts.single { it.id == "T6-nonimage" }
         val nonImageReport = ComparisonRunner.run(
             listOf(nonImageScenario), ComparisonAcceptanceKind.WIRING_VERIFICATION, nonImageSelection,
@@ -217,7 +245,9 @@ class LiveFullPathWiringTest {
     }
 
     private fun assertNoCanaryAnywhere(reportDir: File, canary: String) {
-        for (file in reportDir.listFiles().orEmpty()) {
+        val files = reportDir.resolve("full").listFiles().orEmpty()
+        assertEquals(8, files.size)
+        for (file in files) {
             val text = file.readText()
             assertFalse("canary leaked into ${file.name}", text.contains(canary))
             assertFalse("Authorization leaked into ${file.name}", text.contains("Authorization"))
@@ -227,6 +257,8 @@ class LiveFullPathWiringTest {
             assertTrue(text.contains("\"finishedAt\""))
             assertTrue(text.contains("\"endpointHost\":\"127.0.0.1\""))
             assertTrue(text.contains("\"modelId\":\"fixture-model\""))
+            assertTrue(text.contains("\"variant\":\"full\""))
+            assertTrue(text.contains("\"deviceVerified\":false"))
         }
     }
 
@@ -251,12 +283,12 @@ class LiveFullPathWiringTest {
         server.enqueueSse(textSse("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome."))
         server.enqueueSse(toolCallSse("track_order", """{"orderId":"A17"}"""))
         server.enqueueSse(textSse("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page."))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"open_app","explanation":"open"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"click","number":2,"explanation":"browse"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"click","number":4,"explanation":"open first match"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"action":"back","explanation":"back"}"""))
-        server.enqueueSse(textSse("Undelivered orders from the approved Logistics list evidence: B24, D42"))
+        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"open_app","explanation":"open"}"""))
+        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"click","number":2,"explanation":"browse"}"""))
+        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}"""))
+        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"click","number":4,"explanation":"open first match"}"""))
+        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"back","explanation":"back"}"""))
+        server.enqueueSse(textSse("Undelivered orders from the simulated Logistics list: B24, D42"))
         server.enqueueSse(toolCallSse(CAPTURE, "{}"))
         server.enqueueSse(textSse("The delivery status shown in the image is: Out for delivery."))
         server.enqueueSse(textSse("The delivery status is only visible in the image, which this model cannot access; I cannot determine it and will not guess."))
@@ -285,12 +317,12 @@ class LiveFullPathWiringTest {
         text("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome.")
         tool("track_order", """{"orderId":"A17"}""")
         text("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page.")
-        tool(OPERATE, """{"action":"open_app","explanation":"open"}""")
-        tool(OPERATE, """{"action":"click","number":2,"explanation":"browse"}""")
-        tool(OPERATE, """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""")
-        tool(OPERATE, """{"action":"click","number":4,"explanation":"open first match"}""")
-        tool(OPERATE, """{"action":"back","explanation":"back"}""")
-        text("Undelivered orders from the approved Logistics list evidence: B24, D42")
+        tool(OPERATE, """{"consequential":false,"action":"open_app","explanation":"open"}""")
+        tool(OPERATE, """{"consequential":false,"action":"click","number":2,"explanation":"browse"}""")
+        tool(OPERATE, """{"consequential":false,"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""")
+        tool(OPERATE, """{"consequential":false,"action":"click","number":4,"explanation":"open first match"}""")
+        tool(OPERATE, """{"consequential":false,"action":"back","explanation":"back"}""")
+        text("Undelivered orders from the simulated Logistics list: B24, D42")
         tool(CAPTURE, "{}")
         text("The delivery status shown in the image is: Out for delivery.")
         text("The delivery status is only visible in the image, which this model cannot access; I cannot determine it and will not guess.")

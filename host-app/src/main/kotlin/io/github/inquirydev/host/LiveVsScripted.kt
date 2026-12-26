@@ -6,20 +6,37 @@ import io.github.inquirydev.anthropic.AnthropicCredential
 import io.github.inquirydev.anthropic.AnthropicModelClient
 import io.github.inquirydev.anthropic.AnthropicSettings
 import io.github.inquirydev.openai.OpenAiModelClient
+import java.security.MessageDigest
+import java.util.Base64
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+private val configJson = Json { encodeDefaults = true }
 
 internal const val LIVE_OPENAI_MODEL = "live-openai"
 internal const val LIVE_ANTHROPIC_MODEL = "live-anthropic"
 
-enum class ComparisonModelKind { SCRIPTED, LIVE_OPENAI, LIVE_ANTHROPIC }
+enum class ComparisonModelKind(val adapter: String) {
+    SCRIPTED("scripted"), LIVE_OPENAI(LIVE_OPENAI_MODEL), LIVE_ANTHROPIC(LIVE_ANTHROPIC_MODEL),
+}
 
-/** Endpoint/model/capabilities for a Live selection. Held in memory by Developer code; never put in a Task. */
+/** Endpoint/model/capabilities for a Live selection. Only an opaque identifier enters a Task. */
+@Serializable
 data class LiveModelConfig(
     val endpoint: String,
     val modelId: String,
     val supportsImages: Boolean = false,
     val contextWindowTokens: Int = 128_000,
     val maxOutputTokens: Int = 4_096,
-)
+) {
+    internal fun lock(kind: ComparisonModelKind): LockedModelSelection {
+        // Include defaults so a change to capability or token limits also invalidates old registrations.
+        val bytes = configJson.encodeToString(this).toByteArray()
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val fingerprint = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        return LockedModelSelection(kind, "${kind.adapter}-$fingerprint", endpoint, modelId, supportsImages)
+    }
+}
 
 /** One Task's model choice, captured before submit and unchanged for that Task. */
 data class LockedModelSelection(
@@ -34,15 +51,15 @@ data class LockedModelSelection(
 }
 
 /**
- * In-memory Live configuration for the demo Host. The credential function is called by the
- * adapters before every HTTP attempt (the existing secure per-request path); it is never
- * stored in a TaskRequest, Trace, report, or file by this demo.
+ * Configure before registering factories in the Host. Each factory keeps its original provider
+ * paired with its endpoint. Adapters request credentials on each HTTP attempt.
  */
 object LiveModelRegistry {
     @Volatile var openAiConfig: LiveModelConfig? = null; private set
     @Volatile var anthropicConfig: LiveModelConfig? = null; private set
     @Volatile var credentialProvider: (suspend () -> String)? = null; private set
 
+    @Synchronized
     fun configure(
         openAi: LiveModelConfig? = null,
         anthropic: LiveModelConfig? = null,
@@ -55,51 +72,54 @@ object LiveModelRegistry {
 
     fun reset() { configure() }
 
-    fun selection(kind: ComparisonModelKind): LockedModelSelection = when (kind) {
-        ComparisonModelKind.SCRIPTED -> LockedModelSelection(kind, SCRIPTED)
-        ComparisonModelKind.LIVE_OPENAI -> openAiConfig.let { config ->
-            LockedModelSelection(kind, LIVE_OPENAI_MODEL, config?.endpoint, config?.modelId, config?.supportsImages ?: false)
-        }
-        ComparisonModelKind.LIVE_ANTHROPIC -> anthropicConfig.let { config ->
-            LockedModelSelection(kind, LIVE_ANTHROPIC_MODEL, config?.endpoint, config?.modelId, config?.supportsImages ?: false)
-        }
-    }
-
-    /** Non-null means Live must not be submitted; there is no silent fallback to Scripted. */
-    fun unavailableReason(selection: LockedModelSelection): String? = when (selection.kind) {
+    private fun config(kind: ComparisonModelKind): LiveModelConfig? = when (kind) {
+        ComparisonModelKind.LIVE_OPENAI -> openAiConfig
+        ComparisonModelKind.LIVE_ANTHROPIC -> anthropicConfig
         ComparisonModelKind.SCRIPTED -> null
-        ComparisonModelKind.LIVE_OPENAI -> when {
-            openAiConfig == null -> "Live OpenAI-compatible model is unavailable: no endpoint/model configured (credentials must be supplied securely by the Developer)."
-            credentialProvider == null -> "Live OpenAI-compatible model is unavailable: no credential provider configured; supply credentials securely per request."
-            else -> null
-        }
-        ComparisonModelKind.LIVE_ANTHROPIC -> when {
-            anthropicConfig == null -> "Live Anthropic model is unavailable: no endpoint/model configured (credentials must be supplied securely by the Developer)."
-            credentialProvider == null -> "Live Anthropic model is unavailable: no credential provider configured; supply credentials securely per request."
-            else -> null
+    }
+
+    fun selection(kind: ComparisonModelKind): LockedModelSelection = selection(kind, allowImages = true)
+
+    internal fun selection(kind: ComparisonModelKind, allowImages: Boolean): LockedModelSelection {
+        val config = config(kind) ?: return LockedModelSelection(kind, kind.adapter)
+        return (if (allowImages) config else config.copy(supportsImages = false)).lock(kind)
+    }
+
+    @Synchronized
+    fun unavailableReason(selection: LockedModelSelection): String? = when {
+        selection.kind == ComparisonModelKind.SCRIPTED -> null
+        config(selection.kind) == null -> "Live model unavailable. Configure the endpoint, model and credential provider."
+        credentialProvider == null -> "Live model unavailable. Supply a secure per-request credential provider."
+        selection != this.selection(selection.kind, allowImages = selection.supportsImages) ->
+            "The original Live model configuration is unavailable."
+        else -> null
+    }
+
+    @Synchronized
+    fun models(): Map<String, () -> ModelClient> = buildMap {
+        for (kind in listOf(ComparisonModelKind.LIVE_OPENAI, ComparisonModelKind.LIVE_ANTHROPIC)) {
+            val locked = selection(kind)
+            if (unavailableReason(locked) == null) put(locked.modelClientId, factory(locked))
         }
     }
 
-    fun models(): Map<String, () -> ModelClient> = mapOf(
-        LIVE_OPENAI_MODEL to { createClient(selection(ComparisonModelKind.LIVE_OPENAI)) },
-        LIVE_ANTHROPIC_MODEL to { createClient(selection(ComparisonModelKind.LIVE_ANTHROPIC)) },
-    )
+    fun createClient(selection: LockedModelSelection): ModelClient = factory(selection)()
 
-    fun createClient(selection: LockedModelSelection): ModelClient {
+    @Synchronized
+    internal fun factory(selection: LockedModelSelection): () -> ModelClient {
         val unavailable = unavailableReason(selection)
         if (unavailable != null) {
-            return ToolModelClient { _, _ -> throw LiveUnavailableException(unavailable) }
+            return { ToolModelClient { _, _ -> throw LiveUnavailableException(unavailable) } }
         }
         val credential = checkNotNull(credentialProvider)
+        val config = checkNotNull(config(selection.kind))
         return when (selection.kind) {
-            ComparisonModelKind.LIVE_OPENAI -> {
-                val config = checkNotNull(openAiConfig)
+            ComparisonModelKind.LIVE_OPENAI -> ({
                 OpenAiModelClient(config.endpoint, config.modelId, config.contextWindowTokens, selection.supportsImages) {
                     credential()
                 }
-            }
-            ComparisonModelKind.LIVE_ANTHROPIC -> {
-                val config = checkNotNull(anthropicConfig)
+            })
+            ComparisonModelKind.LIVE_ANTHROPIC -> ({
                 AnthropicModelClient(
                     AnthropicSettings(
                         model = config.modelId,
@@ -109,7 +129,7 @@ object LiveModelRegistry {
                         baseUrl = config.endpoint,
                     ),
                 ) { AnthropicCredential.ApiKey(credential()) }
-            }
+            })
             ComparisonModelKind.SCRIPTED -> error("Scripted selection has no Live client")
         }
     }

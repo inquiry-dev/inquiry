@@ -106,12 +106,17 @@ class MainActivity : Activity() {
             form.addView(this)
         }
         val modelAvailability = label(14f, R.id.model_availability)
+        val host = application as HostApplication
         fun selectedModel(): LockedModelSelection =
             LiveModelRegistry.selection(modelOptions[modelSelection.selectedItemPosition.coerceAtLeast(0)].second)
+        fun unavailableReason(selection: LockedModelSelection): String? =
+            LiveModelRegistry.unavailableReason(selection) ?: if (selection.modelClientId !in host.modelClientIds) {
+                "Live configuration unavailable. Register it before the Host starts."
+            } else null
         fun refreshModelAvailability() {
             val selection = selectedModel()
-            modelAvailability.text = LiveModelRegistry.unavailableReason(selection)
-                ?: "Selected model: ${selection.modelClientId} (locked for the next Task)"
+            modelAvailability.text = unavailableReason(selection)
+                ?: "Selected model: ${selection.modelId ?: selection.modelClientId} (locked for the next Task)"
         }
         modelSelection.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = refreshModelAvailability()
@@ -305,7 +310,6 @@ class MainActivity : Activity() {
             addView(form)
         })
 
-        val host = application as HostApplication
         val inquiry = host.inquiry
         screen.launch { host.recovery.count.collect { recoveryCount.text = "Demo counter: $it" } }
         fun refreshApproval() {
@@ -616,7 +620,12 @@ class MainActivity : Activity() {
             enableSubmission(false)
             result.text = ""
             screen.launch {
-                val parentModel = inquiry.record(parent)?.request?.modelClientId ?: SCRIPTED
+                val parentModel = inquiry.record(parent)?.request?.modelClientId
+                if (parentModel == null || parentModel !in host.modelClientIds) {
+                    result.text = "The original Task or its model is unavailable."
+                    enableSubmission(true)
+                    return@launch
+                }
                 val request = TaskRequest(LAST_MEETING, parentModel, disabledHostTools = setOf("search_notes"))
                 val outcome = inquiry.followUp(parent, request)
                 when (outcome) {
@@ -726,7 +735,7 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             val locked = selectedModel()
-            val unavailable = LiveModelRegistry.unavailableReason(locked)
+            val unavailable = unavailableReason(locked)
             if (unavailable != null) {
                 progress.text = unavailable
                 return@setOnClickListener

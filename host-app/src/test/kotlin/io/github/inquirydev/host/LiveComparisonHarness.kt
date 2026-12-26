@@ -50,6 +50,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
@@ -60,6 +61,11 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowDialog
 
 enum class ComparisonAcceptanceKind { SCRIPTED_VERIFICATION, WIRING_VERIFICATION, LIVE_ACCEPTANCE }
+
+internal fun currentVariant(): String =
+    (System.getProperty("inquiryTestVariant")?.takeIf { it.isNotBlank() } ?: "core").also {
+        require(it in setOf("core", "native", "automation", "full")) { "Unknown test variant" }
+    }
 
 private const val WEEK = "For this demo, this week is 2026-12-07 through 2026-12-13 inclusive " +
     "(exclusive end 2026-12-14)."
@@ -159,6 +165,10 @@ data class ScriptedAnswer(val question: String, val answer: String)
 @Serializable
 data class ComparisonReportEntry(
     val scenarioId: String,
+    val variant: String,
+    val evidenceSource: String,
+    val deviceVerified: Boolean,
+    val adapter: String,
     val title: String,
     val fixedInput: String,
     val expectedFacts: List<String>,
@@ -218,6 +228,16 @@ object ComparisonRunner {
             }
             ComparisonReportEntry(
                 scenarioId = scenario.id,
+                variant = currentVariant(),
+                evidenceSource = when (scenario.id) {
+                    "T5" -> "SYNTHETIC_SCREEN_TREES"
+                    "T6" -> "INJECTED_BITMAP_WITHOUT_OCR"
+                    "T6-nonimage" -> "IMAGE_CAPABILITY_DISABLED"
+                    "T6-automation" -> "NO_CAPTURE_TOOL"
+                    else -> "HOST_TEST"
+                },
+                deviceVerified = false,
+                adapter = selection.kind.adapter,
                 title = scenario.title,
                 fixedInput = scenario.instruction,
                 expectedFacts = scenario.expectedFacts,
@@ -348,7 +368,6 @@ object LiveReportWriter {
         .replace(Regex("(?i)Bearer\\s+\\S+"), "Bearer [redacted]")
 
     fun writeReports(directory: File, report: ComparisonReport): List<File> {
-        directory.mkdirs()
         val json = Json { explicitNulls = true; encodeDefaults = true }
         return report.entries.map { entry ->
             val host = endpointHost(entry.endpoint) ?: entry.endpointHost
@@ -364,8 +383,9 @@ object LiveReportWriter {
                 scriptedAnswers = entry.scriptedAnswers.map { ScriptedAnswer(redact(it.question), redact(it.answer)) },
             )
             val model = (entry.modelId ?: entry.modelClientId).replace(Regex("[^A-Za-z0-9._-]"), "-")
-            val adapter = entry.modelClientId.replace(Regex("[^A-Za-z0-9._-]"), "-")
-            val file = File(directory, "${entry.scenarioId}-${entry.acceptanceKind.name}-$adapter-$model.json")
+            val adapter = entry.adapter.replace(Regex("[^A-Za-z0-9._-]"), "-")
+            val variantDirectory = directory.resolve(entry.variant).apply { mkdirs() }
+            val file = File(variantDirectory, "${entry.scenarioId}-${entry.acceptanceKind.name}-$adapter-$model.json")
             file.writeText(json.encodeToString(redacted))
             file
         }
@@ -373,11 +393,9 @@ object LiveReportWriter {
 }
 
 /**
- * Real-tool executors for T1-T6. Each scenario runs through the demo's real tool registrations
- * and the Task path (the seams exercised by WeeklyPdfTest, UrlOpenTest, LogisticsDemoModelTest
- * and CheckedScreenshotAttachmentTest under Robolectric); ONLY the Model Client is swapped
- * (Scripted vs Live selection). Where a step needs User approval, the test approves through the
- * same dialog seams those suites use and records each approval it performed.
+ * Robolectric Task comparisons. T5 substitutes synthetic screen tools for UI Operation.
+ * T6 supplies a rendered image to the attachment path after the point where device OCR
+ * would normally run. Only approvals exercised by the test are recorded.
  */
 object RealToolComparison {
     private const val READ_TOOL = "read_logistics_screen"
@@ -407,7 +425,7 @@ object RealToolComparison {
 
     private fun inquiryWith(selection: LockedModelSelection, vararg extra: Pair<String, () -> io.github.inquirydev.ModelClient>, context: android.content.Context? = null): Inquiry {
         val models = mapOf<String, () -> io.github.inquirydev.ModelClient>(
-            selection.modelClientId to { LiveModelRegistry.createClient(selection) },
+            selection.modelClientId to LiveModelRegistry.factory(selection),
         ) + extra.toMap()
         return if (context != null) Inquiry(context, models) else Inquiry(models)
     }
@@ -517,19 +535,29 @@ object RealToolComparison {
     suspend fun executeT2(selection: LockedModelSelection): ComparisonOutcome {
         val app = RuntimeEnvironment.getApplication() as HostApplication
         assertTrue("T2 needs the native PDF demo", PdfDemo.enabled)
-        assertTrue("native weekly_pdf tool registration failed", app.pdfReady)
-        val summary = app.inquiry.submit(bounded(TaskRequest(SUMMARIZE_WEEKLY_NOTES, selection.modelClientId)))
+        // Robolectric starts the Application before the test configures Live. Install the native
+        // tool on a fresh Inquiry with the same registry snapshot as the other scenarios.
+        val inquiry = inquiryWith(selection, context = app)
+        app.notes.register(inquiry)
+        val original = app.inquiry
+        try {
+            app.inquiry = inquiry
+            assertTrue("native weekly_pdf tool registration failed", PdfDemo.install(app))
+        } finally {
+            app.inquiry = original
+        }
+        val summary = inquiry.submit(bounded(TaskRequest(SUMMARIZE_WEEKLY_NOTES, selection.modelClientId)))
         val summaryResult = awaitCompleted(summary, "T2 summary",
             previous = ComparisonOutcome("", taskInstructions = listOf(SUMMARIZE_WEEKLY_NOTES)))
         val previous = ComparisonOutcome(summaryResult.text, toolResults(summary),
             taskInstructions = listOf(SUMMARIZE_WEEKLY_NOTES, PDF_INSTRUCTION), toolCalls = toolCalls(summary))
-        val started = app.inquiry.followUp(summary.id, bounded(TaskRequest(PDF_INSTRUCTION, selection.modelClientId)))
+        val started = inquiry.followUp(summary.id, bounded(TaskRequest(PDF_INSTRUCTION, selection.modelClientId)))
             as? FollowUpResult.Started ?: return previous.copy(differences = listOf("T2 PDF follow-up did not start"))
         val result = awaitCompleted(started.task, "T2 PDF follow-up", previous = previous)
         val pdfExchanges = started.task.state.value.steps.flatMap { it.exchanges }.filter { it.call.name == "weekly_pdf" }
         val pdfId = result.fileIds.singleOrNull()
         val pdfContents = pdfId?.let { id ->
-            val opened = app.inquiry.conversations.files(started.task.conversationId).openRead(id)
+            val opened = inquiry.conversations.files(started.task.conversationId).openRead(id)
             (opened as? FileReadResult.Opened)?.stream?.use { stream ->
                 stream.readBytes().toString(Charsets.ISO_8859_1)
             }
@@ -571,7 +599,7 @@ object RealToolComparison {
                 emit(ModelOutput.Text("Ready")); TokenUsage(1, 1)
             }
             val inquiry = Inquiry(screen, mapOf(
-                selection.modelClientId to { LiveModelRegistry.createClient(selection) },
+                selection.modelClientId to LiveModelRegistry.factory(selection),
                 "compare-setup" to { setupModel },
             ))
             inquiry.tools.hostUi.attach(screen)
@@ -689,27 +717,26 @@ object RealToolComparison {
     }
 
     /**
-     * T5: LogisticsDemoModelTest seam. The READ/OPERATE demo tools are backed by the synthetic
-     * Logistics fixture trees; the selected model drives open_app/click/type/back through the
-     * Task path and must report the undelivered list from tree evidence only. Plain Host Tools
-     * need no User approval in this seam, so no approvals are recorded.
+     * T5 exercises planning and latest-screen projection against synthetic trees.
+     * No accessibility service, Target App Grant, input Approval or login handoff runs here.
      */
     suspend fun executeT5(selection: LockedModelSelection): ComparisonOutcome {
         val env = FakeLogisticsTrees(RuntimeEnvironment.getApplication().packageName)
         val inquiry = inquiryWith(selection)
-        inquiry.tools.register(READ_TOOL, "Read the numbered controls and rows on the current logistics screen.",
+        inquiry.tools.registerScreen(READ_TOOL, "Read the numbered controls and rows on the current logistics screen.",
             """{"type":"object","properties":{},"additionalProperties":false}""") { env.readResult() }
-        inquiry.tools.register(OPERATE_TOOL,
+        inquiry.tools.registerScreen(OPERATE_TOOL,
             "Operate the logistics app and return the updated numbered screen. Use open_app first, " +
                 "click with a visible control number, type with the text field number and optional submit button number, " +
                 "or back to leave the current screen.",
             """{"type":"object","properties":{
               "action":{"type":"string","enum":["open_app","click","type","back"]},
+              "consequential":{"type":"boolean","description":"Whether this action has hard-to-undo consequences"},
               "number":{"type":"integer","description":"Number of the latest visible control for click or type"},
               "text":{"type":"string","description":"Text to enter for type"},
               "submit_number":{"type":"integer","description":"Optional submit button number to click after type"},
               "explanation":{"type":"string","description":"Optional reason for this action"}
-            },"required":["action"],"additionalProperties":false}""") { args -> env.operateResult(args) }
+            },"required":["action","consequential"],"additionalProperties":false}""") { args -> env.operateResult(args) }
         val instruction = ComparisonScenarios.all.single { it.id == "T5" }.instruction
         val handle = inquiry.submit(bounded(
             TaskRequest(instruction,
@@ -734,11 +761,8 @@ object RealToolComparison {
     }
 
     /**
-     * T6: full Task path through the checked screenshot tool (CheckedScreenshotAttachmentTest
-     * seam): the capture tool is registered against the synthetic delivery-image fixture, the
-     * test approves Target App Grant and "Capture visible screen", and the checked image is
-     * attached to the next model request only for an image-capable selection. With no screenshot
-     * module (automation contrast) no capture tool exists and the model must not guess.
+     * T6 simulates a reader that has already checked a generated bitmap. The test exercises
+     * consent and attachment gating without device capture, OCR or element numbering.
      */
     suspend fun executeT6(
         selection: LockedModelSelection,
@@ -977,6 +1001,10 @@ object RealToolComparison {
         fun readResult(): JsonObject = treeResult(tree(), if (screen == Screen.HOST) hostPackage else FG)
 
         fun operateResult(args: JsonObject): JsonObject {
+            val declaration = args["consequential"] as? JsonPrimitive
+            if (declaration == null || declaration.isString || declaration.booleanOrNull == null) {
+                return statusResult("invalid_arguments")
+            }
             val action = (args["action"] as? JsonPrimitive)?.content
             val number = (args["number"] as? JsonPrimitive)?.intOrNull
             return when (action) {

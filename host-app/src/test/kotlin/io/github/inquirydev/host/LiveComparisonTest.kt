@@ -20,12 +20,9 @@ import org.robolectric.annotation.GraphicsMode
  * `<java.io.tmpdir>/inquiry-live-reports`. Credentials are read only here, passed as the
  * per-request provider, and never logged, persisted, or written to a report.
  *
- * Each scenario runs through the demo's real tool registrations and Task path
- * ([RealToolComparison]); only the Model Client is Live. Where a step needs User approval the
- * test performs it through the same dialog seams as the existing Robolectric suites and records
- * it in the report (`approvalsPerformed`). The model is explicit and locked per Task; a
- * follow-up Task reuses the parent Task's model. Acceptance includes reviewing each adapter's
- * scenario and contrast reports against the tool evidence.
+ * Live identifies the Model Client. T5 uses synthetic screen trees and T6 uses a generated
+ * bitmap or a missing-image contrast. Reports identify this evidence separately and list
+ * the approvals exercised by the Robolectric test.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], manifest = Config.NONE, application = HostApplication::class)
@@ -65,7 +62,7 @@ class LiveComparisonTest {
     fun liveOpenAiT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = openAiSelection() ?: assumeOpenAiConfigured()
         assumeTrue("T6 non-image contrast needs the full variant", currentVariant() == "full")
-        runContrast(selection.copy(supportsImages = false), "T6-nonimage")
+        runContrast(LiveModelRegistry.selection(selection.kind, allowImages = false), "T6-nonimage")
     }
 
     @Test(timeout = 300_000)
@@ -73,7 +70,7 @@ class LiveComparisonTest {
     fun liveAnthropicT6NonImageContrastWhenExplicitlyConfigured() = runBlocking {
         val selection = anthropicSelection() ?: assumeAnthropicConfigured()
         assumeTrue("T6 non-image contrast needs the full variant", currentVariant() == "full")
-        runContrast(selection.copy(supportsImages = false), "T6-nonimage")
+        runContrast(LiveModelRegistry.selection(selection.kind, allowImages = false), "T6-nonimage")
     }
 
     @Test(timeout = 300_000) fun liveOpenAiT6AutomationContrastWhenExplicitlyConfigured() = runBlocking {
@@ -122,9 +119,6 @@ class LiveComparisonTest {
         val scenario = ComparisonScenarios.contrasts.single { it.id == scenarioId }
         runSingle(selection, scenario)
     }
-
-    private fun currentVariant(): String =
-        System.getProperty("inquiryTestVariant")?.takeIf { it.isNotBlank() } ?: "core"
 
     private fun reportDirectory(): File {
         val configured = System.getenv("INQUIRY_LIVE_REPORT_DIR")
