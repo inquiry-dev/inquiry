@@ -177,6 +177,7 @@ def verify_real_aars(work, gradle_options):
         ABI_32, ABI_64, BASE_MODULES, BRIDGE, OPERATION, SCREENSHOT,
         check, digest, inspect_apk, inspect_graph, inspect_publications, save_json,
     )
+    from published_paths import check_artifacts, default_roots
 
     older = "0.0.1-local"
     project = work / "consumer"
@@ -187,6 +188,8 @@ def verify_real_aars(work, gradle_options):
                       name="publish-older", version=older)
     publish_all_libraries(work, gradle_options)
     inspect_publications(work, VERSION, older)
+    _, leaked = check_artifacts([work / "repository"], default_roots() + [work])
+    check(not leaked, "\n".join(["Published artifacts contain build-machine paths", *leaked]))
 
     def consumer(case, tasks, *options):
         return run_gradle(work, project, case, tasks, f"-Pscenario={case}",

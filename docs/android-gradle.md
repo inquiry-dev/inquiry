@@ -126,6 +126,17 @@ The matrix publishes all six SDK AARs, the BOM, the Gradle plugin and its marker
 
 The output directory retains compile and runtime graphs, resolved Maven version diagnostics, APKs and manifests, publication hashes, and every packaged library's ELF load segments and ZIP offsets. The APK checks run `zipalign` for both 4 and 16 KB and check ELF alignment for every packaged library. The 32-bit OCR binaries have 4 KB ELF alignment. The two supported 64-bit bridge ABIs and their bundled OCR binaries must satisfy both page sizes. [Android page-size verification](https://developer.android.com/guide/practices/page-sizes)
 
+### Build-machine paths
+
+The real-AAR matrix fails if a published file records the source tree, a build directory, the Gradle user home or the user profile. To check a publication repository and built APKs directly, run the following. Add `--forbid <directory>` for any other build root.
+
+```sh
+python -B tests/published_paths.py /absolute/path/to/inquiry-maven /absolute/path/to/apk-outputs
+python -B -m unittest tests/test_published_paths.py
+```
+
+The Native AAR's Prefab libraries keep their symbol tables and omit DWARF debug information.
+
 ### Device pass
 
 Use the consumer APK and matching Android test APK saved together for each flavor. The local matrix records device installation and runtime as unrun. Complete and record these checks on device:

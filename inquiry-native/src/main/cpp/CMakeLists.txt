@@ -8,6 +8,8 @@ target_include_directories(inquiry PUBLIC include)
 set_target_properties(inquiry PROPERTIES C_VISIBILITY_PRESET hidden)
 if(ANDROID)
     target_link_options(inquiry PRIVATE "-Wl,-z,max-page-size=16384")
+    # Prefab publishes the linked library as is. Debug information records build-machine paths.
+    target_link_options(inquiry PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")
 else()
     find_package(JNI REQUIRED COMPONENTS JVM)
     target_include_directories(inquiry PUBLIC ${JNI_INCLUDE_DIRS})
