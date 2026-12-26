@@ -157,16 +157,29 @@ continues saved work).
 
 ### Sensitive screen handoff after restart (automation and full variants)
 
-1. In the Logistics demo, drive a read to a protected screen so the Task
-   enters *Waiting for sensitive screen handoff*, then force-stop the
-   Host App.
-2. Reopen the Host and reconnect to the Task by ID in the Inspector.
-   Expected: no screen tree, screenshot, or sensitive content is read,
-   and nothing resumes automatically. Handle the screen yourself, return,
-   and choose **Continue in Host**; the SDK re-checks the screen in a
-   content-free way and only then continues with a fresh, separately
-   approved read. A previously approved action is never replayed after
-   the screen changes.
+1. Install the matching [Logistics fixture](../../logistics/README.md)
+   and enable **Inquiry Screen Reader**. In Logistics, tap **Reset demo**
+   and **Browse orders**. Leave the synthetic sign-in screen open.
+2. Open **Inquiry Logistics Reader**, tap **Read logistics screen**, and
+   note the Task ID. Confirm **Prepare read** and switch to Logistics.
+   Grant access for the Task if prompted, choose **Order list**, and
+   approve one read. When Inquiry hands the protected screen back to you,
+   force-stop the Host App before pressing **Continue**.
+3. Reopen the Host and inspect the same ID in **Task Inspector**. Expect
+   *Interrupted* with the saved sensitive screen handoff. Reopening must
+   leave the Task idle. Check that the
+   service is enabled, choose **Resume Task**, and confirm. The Task must
+   wait for you again without observing the screen.
+4. Complete the synthetic sign-in yourself. In the Inspector choose
+   **Continue in Host**, then tap **Continue** in the SDK prompt. This
+   requests a fresh safety check. If the screen is still sensitive, the
+   handoff stays pending. Once safe, confirm **Prepare read**, switch back
+   to Logistics and approve a new read. Only this approval can release
+   the new tree. The old action and approval must never be replayed.
+
+The Host test uses the real reader and Inspector with controlled Android
+windows and a snapshot of the waiting Task store. Verify force-stop,
+focus changes and accessibility service reconnection separately on a device.
 
 ### Checked screenshot limits (full variant)
 

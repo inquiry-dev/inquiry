@@ -2,6 +2,7 @@ package io.github.inquirydev.host
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
@@ -10,7 +11,6 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ScreenshotCapability
@@ -20,6 +20,7 @@ import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.ToolResult
 import io.github.inquirydev.UiOperationCapability
 import io.github.inquirydev.ui.UiOperation
 import java.io.IOException
@@ -30,9 +31,32 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
+internal class LogisticsDemo {
+    lateinit var queryScreenshot: () -> ScreenshotCapability
+        private set
+
+    fun models() = mapOf(
+        "logistics" to { demoModel(supportsImages = LogisticsScreenshotDemo.installed) },
+        "logistics-text" to { demoModel(supportsImages = false) },
+    )
+
+    fun install(host: HostApplication) {
+        val target = ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")
+        UiOperation.install(host, host.inquiry, READ_LOGISTICS_SCREEN, target, Color.rgb(20, 102, 125),
+            OPERATE_LOGISTICS_SCREEN, emptySet()) {
+            host.packageManager.checkSignatures(host.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
+        }
+        queryScreenshot = LogisticsScreenshotDemo.install(host, host.inquiry)
+    }
+}
+
+private const val FIND_ORDERS = "Find the synthetic orders that are not delivered. Open the orders list, " +
+    "search for the not delivered ones, and return the full list to the Host app."
+
 class LogisticsObservationActivity : Activity() {
     private val scope = MainScope()
-    private lateinit var inquiry: Inquiry
+    private val host get() = application as HostApplication
+    private val inquiry get() = host.inquiry
     private lateinit var capability: TextView
     private lateinit var status: TextView
     private lateinit var settings: Button
@@ -41,23 +65,10 @@ class LogisticsObservationActivity : Activity() {
     private lateinit var textOnly: Button
     private lateinit var cancelRead: Button
     private lateinit var screenshot: TextView
-    private lateinit var queryScreenshot: () -> ScreenshotCapability
-    private var task: TaskHandle? = null
+    private var taskId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        inquiry = Inquiry(this, mapOf(
-            "logistics" to { demoModel(supportsImages = LogisticsScreenshotDemo.installed) },
-            "logistics-text" to { demoModel(supportsImages = false) },
-        ))
-        val target = ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")
-        val trustTarget = {
-            val app = applicationContext
-            app.packageManager.checkSignatures(app.packageName, LOGISTICS_FIXTURE) == PackageManager.SIGNATURE_MATCH
-        }
-        UiOperation.install(this, inquiry, READ_LOGISTICS_SCREEN, target, Color.rgb(20, 102, 125),
-            OPERATE_LOGISTICS_SCREEN, emptySet(), trustTarget)
-        queryScreenshot = LogisticsScreenshotDemo.install(this, inquiry)
         val gap = (20 * resources.displayMetrics.density).toInt()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -88,8 +99,15 @@ class LogisticsObservationActivity : Activity() {
         }.also(panel::addView)
         cancelRead = Button(this).apply {
             text = "Cancel read"
-            setOnClickListener { task?.let { handle -> scope.launch { inquiry.cancel(handle.id) } } }
+            setOnClickListener { taskId?.let { id -> scope.launch { inquiry.cancel(id) } } }
         }.also(panel::addView)
+        panel.addView(Button(this).apply {
+            text = "Task Inspector"
+            setOnClickListener {
+                startActivity(Intent(this@LogisticsObservationActivity, TaskInspectorActivity::class.java)
+                    .putExtra(INSPECTOR_TASK_ID, taskId))
+            }
+        })
         panel.addView(Button(this).apply {
             text = "Forget logistics grant"
             setOnClickListener {
@@ -106,6 +124,24 @@ class LogisticsObservationActivity : Activity() {
         })
         status = TextView(this).also(panel::addView)
         setContentView(ScrollView(this).apply { addView(panel) })
+        savedInstanceState?.getString("taskId")?.let { id ->
+            taskId = id
+            scope.launch {
+                val handle = inquiry.get(id)
+                if (handle != null && !handle.state.value.isInterrupted) {
+                    watch(handle)
+                } else {
+                    status.text = "Open Task Inspector to review Task $id."
+                    taskId = null
+                    updateCapability()
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("taskId", taskId)
     }
 
     override fun onResume() {
@@ -120,8 +156,6 @@ class LogisticsObservationActivity : Activity() {
     }
 
     override fun onDestroy() {
-        // The demo Task is local to this screen. Cancel its consent and any in-flight read.
-        task?.let { handle -> MainScope().launch { inquiry.cancel(handle.id) } }
         scope.cancel()
         super.onDestroy()
     }
@@ -135,11 +169,11 @@ class LogisticsObservationActivity : Activity() {
             UiOperationCapability.Available -> "The reader is enabled. Install the matching Inquiry Logistics demo."
         }
         settings.isEnabled = state == UiOperationCapability.Disabled
-        read.isEnabled = state == UiOperationCapability.Available && task == null
+        read.isEnabled = state == UiOperationCapability.Available && taskId == null
         operate.isEnabled = read.isEnabled
         textOnly.isEnabled = read.isEnabled
-        cancelRead.isEnabled = task != null
-        screenshot.text = when (val capture = queryScreenshot()) {
+        cancelRead.isEnabled = taskId != null
+        screenshot.text = when (val capture = host.logistics.queryScreenshot()) {
             ScreenshotCapability.NotInstalled -> "Screenshots are not installed."
             is ScreenshotCapability.Unsupported -> capture.reason
             ScreenshotCapability.Initializing -> "Preparing on-device screenshot checks."
@@ -149,34 +183,20 @@ class LogisticsObservationActivity : Activity() {
     }
 
     private fun operateOrders() {
-        if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
+        if (taskId != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
         val tools = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)
         val request = TaskRequest(
-            "Find the synthetic orders that are not delivered. Open the orders list, " +
-                "search for the not delivered ones, and return the full list to the Host app.",
+            FIND_ORDERS,
             "logistics",
             integrations = tools,
             allowedApps = setOf(LOGISTICS_FIXTURE),
             targetApps = tools.associateWith { LOGISTICS_FIXTURE },
         )
-        val handle = inquiry.submit(request)
-        task = handle
-        status.text = "Waiting for the operation to finish. Approve each action in the overlay over Logistics."
-        updateCapability()
-        scope.launch {
-            val result = handle.awaitResult()
-            status.text = when (result) {
-                is TaskResult.Completed -> result.text
-                TaskResult.Cancelled -> "The operation was cancelled after the current single action."
-                else -> "The operation ended."
-            }
-            task = null
-            updateCapability()
-        }
+        watch(inquiry.submit(request))
     }
 
     private fun readScreen(textOnly: Boolean) {
-        if (task != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
+        if (taskId != null || UiOperationCapability.query(this) != UiOperationCapability.Available) return
         val model = if (textOnly) "logistics-text" else "logistics"
         val tools = if (LogisticsScreenshotDemo.installed && !textOnly) {
             setOf(READ_LOGISTICS_SCREEN, CAPTURE_LOGISTICS_SCREEN)
@@ -185,21 +205,37 @@ class LogisticsObservationActivity : Activity() {
             integrations = tools,
             allowedApps = setOf(LOGISTICS_FIXTURE),
             targetApps = tools.associateWith { LOGISTICS_FIXTURE })
-        val handle = inquiry.submit(request)
-        task = handle
-        status.text = "Waiting for the read to finish."
+        watch(inquiry.submit(request))
+    }
+
+    private fun watch(handle: TaskHandle) {
+        taskId = handle.id
+        val operation = handle.instruction == FIND_ORDERS
+        val message = if (operation) "Waiting for the operation to finish. Approve each action in the overlay over Logistics."
+            else "Waiting for the read to finish."
+        status.text = "$message\nTask ID: ${handle.id}"
         updateCapability()
         scope.launch {
             val result = handle.awaitResult()
             status.text = when (result) {
                 is TaskResult.Completed -> result.text
-                TaskResult.Cancelled -> "The read was cancelled."
-                else -> "The read ended."
+                TaskResult.Cancelled -> if (operation) "The operation was cancelled after the current single action."
+                    else "The read was cancelled."
+                else -> if (operation) "The operation ended." else "The read ended."
             }
-            task = null
+            taskId = null
             updateCapability()
         }
     }
+}
+
+private data class OrdersEvidence(val complete: Boolean, val undelivered: List<String>)
+
+// One model instance per Task. Remember only list conclusions for omitted exchanges.
+// Foreground, action success and navigation targets always come from the latest screen.
+private class OrderProgress {
+    val lists = mutableMapOf<String, OrdersEvidence>()
+    var successfulSearch: String? = null
 }
 
 /**
@@ -208,7 +244,7 @@ class LogisticsObservationActivity : Activity() {
  * assumed. Sign-in and verification screens are handed to the User by the SDK;
  * this model never enters credentials or acts on a sensitive screen.
  */
-private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutput) -> Unit) {
+private suspend fun operateDemo(request: ModelRequest, progress: OrderProgress, emit: suspend (ModelOutput) -> Unit) {
     val hostPackages = setOf(
         "io.github.inquirydev.host",
         "io.github.inquirydev.host.automation",
@@ -240,8 +276,6 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
         val number = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
         number to match.groupValues[2].trim()
     }.toList()
-
-    data class OrdersEvidence(val complete: Boolean, val undelivered: List<String>)
 
     fun ordersEvidence(tree: String): OrdersEvidence {
         val entries = entriesOf(tree)
@@ -277,7 +311,7 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             }
         }
         if (entries.none { it.second.startsWith("Order ") }) complete = false
-        return OrdersEvidence(complete, undelivered)
+        return OrdersEvidence(complete, if (complete) undelivered else emptyList())
     }
 
     fun isSensitiveLabel(label: String): Boolean =
@@ -328,14 +362,20 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
     var filteredIncomplete = false
     var seenType = false
     for (exchange in history) {
-        if (actionOf(exchange) == "type") seenType = true
-        val tree = treeOf(exchange) ?: continue
-        if (statusOf(exchange) !in setOf("acted", "observed")) continue
-        val evidence = ordersEvidence(tree)
-        val labels = entriesOf(tree).map { it.second }
-        val ordersLike = labels.any { it.startsWith("Order ") } || "Orders" in labels ||
-            "Search orders" in labels
-        if (!ordersLike) continue
+        val id = exchange.call.id
+        if (actionOf(exchange) == "type") {
+            seenType = true
+            if (statusOf(exchange) == "acted") progress.successfulSearch = id
+        }
+        val evidence = if (exchange.result.format == ToolResult.Format.ScreenOmitted) {
+            progress.lists[id] ?: continue
+        } else {
+            val tree = treeOf(exchange) ?: continue
+            if (statusOf(exchange) !in setOf("acted", "observed")) continue
+            val labels = entriesOf(tree).map { it.second }
+            if (labels.none { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) continue
+            ordersEvidence(tree).also { progress.lists[id] = it }
+        }
         // A later incomplete/malformed orders tree blocks any list claim until
         // a complete tree supersedes it; it never falls back to an earlier list.
         if (seenType) {
@@ -346,7 +386,7 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             else mixedIncomplete = true
         }
     }
-    val searched = history.any { actionOf(it) == "type" && statusOf(it) == "acted" }
+    val searched = history.any { it.call.id == progress.successfulSearch }
     val inconsistent = mixed != null && filtered != null &&
         mixed.undelivered.toSet() != filtered.undelivered.toSet()
     val undelivered: List<String>? = when {
@@ -510,22 +550,33 @@ internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
 
 internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
     override val supportsImages = supportsImages
+    private val progress = OrderProgress()
 
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+        val exchange = request.history.lastOrNull()
+        val result = exchange?.result?.value as? JsonObject
+        val status = result?.get("status")?.jsonPrimitive?.contentOrNull
+        // A restarted read or unexecuted action returns only a safety check. Request
+        // a new, separately approved read without replaying the redacted call.
+        if (status == "handoff_completed" && result["handoff"]?.jsonPrimitive?.contentOrNull == "completed" &&
+            result["target"]?.jsonPrimitive?.contentOrNull == LOGISTICS_FIXTURE &&
+            request.tools.any { it.name == READ_LOGISTICS_SCREEN }
+        ) {
+            emit(ModelOutput.Call(ToolCall("fresh-read-${request.history.size}", READ_LOGISTICS_SCREEN,
+                """{"explanation":"I need a new approved read of Logistics after your handoff."}""")))
+            return TokenUsage(0, 0)
+        }
         if (request.tools.any { it.name == OPERATE_LOGISTICS_SCREEN } &&
             request.instruction.contains("not delivered", ignoreCase = true)
         ) {
-            operateDemo(request, emit)
+            operateDemo(request, progress, emit)
             return TokenUsage(0, 0)
         }
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {
             emit(ModelOutput.Call(ToolCall("read", READ_LOGISTICS_SCREEN,
                 """{"explanation":"I need the visible delivery details to answer your request."}""")))
         } else {
-            val exchange = request.history.lastOrNull()
-            val result = exchange?.result?.value as? JsonObject
             val tree = result?.get("tree")?.jsonPrimitive?.contentOrNull
-            val status = result?.get("status")?.jsonPrimitive?.contentOrNull
             if (status == "unreadable" && request.history.last().call.name == READ_LOGISTICS_SCREEN &&
                 request.tools.any { it.name == CAPTURE_LOGISTICS_SCREEN }
             ) {

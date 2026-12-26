@@ -44,6 +44,7 @@ class HostApplication : Application() {
     internal val reviewOnline = MutableStateFlow(true)
     internal var lastPdfTaskId: String? = null
     internal val pdfReady by lazy { PdfDemo.install(this) }
+    internal val logistics = LogisticsDemo()
     val notes = Notes()
     internal lateinit var recovery: RecoveryDemo
         private set
@@ -62,11 +63,12 @@ class HostApplication : Application() {
             REVIEW to ::reviewModel,
             RECOVERY to recovery::model,
             NETWORK_REVIEW to ::networkReviewModel,
-        ) + DeveloperMenu.models() + PdfDemo.models(this) + OrderTrackingDemo.models() + ShareDemo.models() +
-            LiveModelRegistry.models()
+        ) + logistics.models() + DeveloperMenu.models() + PdfDemo.models(this) +
+            OrderTrackingDemo.models() + ShareDemo.models() + LiveModelRegistry.models()
         modelClientIds = models.keys
         val records = noBackupFilesDir.resolve("tasks")
         inquiry = Inquiry(this, models, records, connectivity = reviewOnline)
+        logistics.install(this)
         OrderTrackingDemo.install(this, inquiry)
         notes.register(inquiry)
         recovery.register(this)
