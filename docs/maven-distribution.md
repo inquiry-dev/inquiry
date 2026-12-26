@@ -13,6 +13,33 @@ This guide covers the `0.1.0-local` candidate. The Kotlin namespace is `io.githu
 
 Sonatype allows hyphens in a Maven group. GitHub organization namespaces require ownership verification, and automatic GitHub username verification does not establish the organization's rights. The offline ZIP is a fixed-version Maven repository for consumption. A Central upload would require verification and the applicable publication metadata, signatures and supporting artifacts. The Gradle Plugin Portal has its own account and approval process. [Sonatype namespace registration](https://central.sonatype.org/register/namespace/), [Central publication requirements](https://central.sonatype.org/publish/requirements/), [Gradle Plugin Portal publication](https://plugins.gradle.org/docs/publish-plugin)
 
+## Sign a local Central candidate from WSL
+
+Gradle stages unsigned files locally. Each library and the plugin implementation also
+ship source and documentation JARs. The javadoc classifier carries the SDK guides.
+The release step signs the staged bytes separately with the WSL user's GnuPG agent.
+It requires a full primary fingerprint. Keep the private key in GnuPG and enter any
+passphrase only in Pinentry. Gradle needs no signing secrets.
+
+Run the publish command below first. In a WSL terminal at the checkout, set
+`REPO` to the staged Maven directory and `BUNDLE` to a new output ZIP, both as
+Linux paths. Set `FPR` to the primary fingerprint shown by `gpg --list-secret-keys --fingerprint`.
+
+```sh
+export GPG_TTY=$(tty)
+python3 -B scripts/central-bundle.py check 0.1.0-local --repository "$REPO"
+python3 -B scripts/central-bundle.py sign 0.1.0-local --repository "$REPO" --fingerprint "$FPR" --bundle "$BUNDLE"
+python3 -B scripts/central-bundle.py verify 0.1.0-local --fingerprint "$FPR" --bundle "$BUNDLE"
+```
+
+The signer checks the nine publications and Gradle SHA-256 sidecars before signing.
+It verifies all detached signatures against the requested primary fingerprint and
+checks four digests per artifact before saving the [Central bundle](https://central.sonatype.org/publish/publish-portal-upload/).
+The offline consumer ZIP below has a separate layout. Neither command uploads files.
+Confirm Central can retrieve the public key and verify publishing rights for both
+`io.github.inquiry-dev` and the distinct marker group `io.github.inquirydev.gradle`
+before any external release.
+
 ## Build or verify the offline ZIP
 
 Use JDK 21, Android platform 37, build-tools 36.0.0, and the checkout's Gradle 9.7.1 wrapper. The publisher also needs NDK 25.2.9519653 and CMake 3.22.1 for the native AAR. The ZIP builder uses Python 3.11 or later. Use an existing output directory outside the checkout and a version that matches the local publication.
