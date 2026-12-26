@@ -184,8 +184,8 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
         store?.reviewDetail(id, parent, kind, value)
     }
 
-    suspend fun partial(retry: Boolean) = update {
-        close(model, SpanStatus.Failed, SpanError.PartialResponse)
+    suspend fun partial(retry: Boolean, usage: TokenUsage?) = update {
+        close(model, SpanStatus.Failed, SpanError.PartialResponse, usage)
         close(step, SpanStatus.Failed, SpanError.PartialResponse)
         if (retry) wait = open(SpanOperation.Wait, 0, reason = WaitReason.Retry)
     }

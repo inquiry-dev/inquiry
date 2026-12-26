@@ -1112,8 +1112,13 @@ class TaskHandle internal constructor(
             ))
         }
 
-    internal suspend fun abandonModelResponse(step: Int, retries: Int) = mutate {
-        save(current, checkpoint.copy(modelStep = step, partialRetries = retries))
+    internal suspend fun abandonModelResponse(
+        step: Int, retries: Int, total: TokenUsage, previousUsage: TokenUsage,
+    ) = mutate {
+        // A restart after the replacement snapshot must restore the same budget and retry count.
+        discardPartialText(checkpoint.copy(
+            modelStep = step, partialRetries = retries, usage = total, lastUsage = previousUsage,
+        ))
     }
 
     internal suspend fun markHandlerStarted(call: ToolCall) = mutate {
@@ -1209,11 +1214,16 @@ class TaskHandle internal constructor(
 
     // A streamed prefix was visible before the client reported a broken response.
     // Keep the attempt's step ID but replace its text for both live and future observers.
-    internal suspend fun discardPartialText() = mutate {
+    internal suspend fun discardPartialText() = mutate { discardPartialText(checkpoint) }
+
+    private suspend fun discardPartialText(progress: TaskCheckpoint) {
         execution.ensureActive()
-        if (current.steps.last().text.isEmpty()) return@mutate
+        if (current.steps.last().text.isEmpty()) {
+            if (progress != checkpoint) save(current, progress)
+            return
+        }
         val next = updateStep(current.step) { copy(text = "") }
-        persist(next, next.snapshot())
+        persist(next, next.snapshot(), progress = progress)
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {

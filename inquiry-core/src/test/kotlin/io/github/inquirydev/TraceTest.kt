@@ -49,6 +49,48 @@ class TraceTest {
     }
 
     @Test(timeout = 10000)
+    fun resumedRetryCountsThePartialAttemptBeforeDispatchingTools() = runBlocking {
+        val store = directory.newFolder()
+        val copy = directory.newFolder()
+        var attempts = 0
+        val retryStarted = CompletableDeferred<Unit>()
+        val client = ToolModelClient { _, emit ->
+            if (++attempts == 1) {
+                emit(ModelOutput.Text("Incomplete"))
+                emit(ModelOutput.Call(ToolCall("discard", "save", "{}")))
+                throw PartialModelResponseException(TokenUsage(65, 30))
+            }
+            retryStarted.complete(Unit)
+            awaitCancellation()
+        }
+        var effects = 0
+        val original = Inquiry(mapOf("local" to { client }), store)
+        original.tools.register("save", "Save", "{}") { effects++; null }
+        val task = original.submit(request.copy(limits = TaskLimits(maxTokens = 100)))
+        try {
+            retryStarted.await()
+            store.copyRecursively(copy)
+        } finally {
+            original.cancel(task.id)
+            task.awaitResult()
+        }
+
+        val resumedClient = ToolModelClient { _, emit ->
+            emit(ModelOutput.Call(ToolCall("new", "save", "{}")))
+            TokenUsage(3, 2)
+        }
+        val reopened = Inquiry(mapOf("local" to { resumedClient }), copy)
+        reopened.tools.register("save", "Save", "{}") { effects++; null }
+        val resumed = requireNotNull(reopened.resume(task.id))
+        assertEquals(TaskResult.LimitReached, resumed.awaitResult())
+        assertEquals(0, effects)
+        assertEquals("", resumed.state.value.text)
+        val attemptsSeen = reopened.traces.get(task.id)!!.spans.filter { it.operation == SpanOperation.Model }
+        assertEquals(listOf(TokenUsage(65, 30), null, TokenUsage(3, 2)), attemptsSeen.map { it.usage })
+        assertEquals(listOf(1, 2, 3), attemptsSeen.map { it.attempt })
+    }
+
+    @Test(timeout = 10000)
     fun retryQuestionAndChildOperationsMatchEventsAndSavedSteps() = runBlocking {
         val start = CompletableDeferred<Unit>()
         var calls = 0
