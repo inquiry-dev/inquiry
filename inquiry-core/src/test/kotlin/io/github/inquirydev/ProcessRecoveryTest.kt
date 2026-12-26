@@ -187,12 +187,23 @@ class ProcessRecoveryTest {
     @Test(timeout = 30_000)
     fun aMissingModelLeavesTheUnknownOutcomeReadable() = runBlocking {
         val root = directory.root
-        val (id) = killWriter(root, "effect")
+        val (id, queuedId) = killWriter(root, "effect")
         val inquiry = Inquiry(mapOf("other" to { error("Must not switch models") }), root.resolve("records"))
+        inquiry.traces.retention = TraceRetention(maxTasks = 1)
         val task = requireNotNull(inquiry.resume(id))
         assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing), task.awaitResult())
         assertTrue(requireNotNull(inquiry.record(id)).steps.single().exchanges.single().result.interrupted)
         assertEquals("1", root.resolve("counter").readText())
+        val trace = requireNotNull(inquiry.traces.get(id))
+        assertEquals(SpanStatus.Failed, trace.spans.first().status)
+        assertEquals(SpanError.ModelClientMissing, trace.spans.first().error)
+        assertEquals(SpanStatus.Interrupted, trace.spans.single { it.operation == SpanOperation.Tool }.status)
+        assertTrue(trace.finishedAtEpochMillis != null)
+
+        assertEquals(task.awaitResult(), requireNotNull(inquiry.resume(queuedId)).awaitResult())
+        assertNull(inquiry.traces.get(id))
+        assertEquals(SpanError.ModelClientMissing, inquiry.traces.get(queuedId)?.spans?.first()?.error)
+        assertEquals(task.awaitResult(), inquiry.record(id)?.result)
     }
 
     @Test(timeout = 30_000)
@@ -312,6 +323,10 @@ class ProcessRecoveryTest {
         val failed = TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
         assertEquals(failed, resumed.awaitResult())
         assertEquals(saved.copy(result = failed, queueOrder = null), inquiry.record(id))
+        val trace = requireNotNull(inquiry.traces.get(id))
+        assertEquals(SpanStatus.Failed, trace.spans.first().status)
+        assertEquals(SpanError.RecoveryUnavailable, trace.spans.first().error)
+        assertTrue(trace.finishedAtEpochMillis != null)
         assertNull(resumed.state.value.pendingApproval)
         assertEquals(AnswerResult.NoLongerPending, resumed.respond(approval.id, ApprovalDecision.Allow()))
         assertEquals(0, modelStarts)

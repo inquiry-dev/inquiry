@@ -25,6 +25,23 @@ class NetworkRecoveryTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test(timeout = 10_000)
+    fun aMissingModelClosesTheTraceOfAParkedTaskInTheSameProcess() = runBlocking {
+        val owner = Inquiry(
+            mapOf("remote" to { NetworkModelClient { _, _ -> error("Offline") } }),
+            directory.root, MutableStateFlow(false),
+        )
+        val task = owner.submit(TaskRequest("Review", "remote", limits = TaskLimits(networkWaitTimeoutMillis = 100)))
+        task.state.first { it.pauseReason == TaskPauseReason.NetworkTimeout }
+        val other = Inquiry(mapOf("other" to { error("Must not switch models") }), directory.root)
+        assertSame(task, other.resume(task.id))
+        assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing), task.awaitResult())
+        val trace = requireNotNull(owner.traces.get(task.id))
+        assertEquals(SpanStatus.Failed, trace.spans.first().status)
+        assertEquals(SpanError.ModelClientMissing, trace.spans.first().error)
+        assertNotNull(trace.finishedAtEpochMillis)
+    }
+
+    @Test(timeout = 10_000)
     fun waitsBeforeCallingTheModelAndResumesOnceWhenTheConnectionReturns() = runBlocking {
         val online = MutableStateFlow(false)
         val calls = AtomicInteger()

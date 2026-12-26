@@ -1149,7 +1149,11 @@ class TaskHandle internal constructor(
             }
             is TaskEvent.HostUiReturned -> if (change.request.kind != HostUiKind.UiOperationQuestion) trace.answered()
             is TaskEvent.Tool.Result -> trace.toolFinished(change.result)
-            is TaskEvent.Finished -> trace.finish(change.result)
+            is TaskEvent.Finished -> if (current.pauseReason != null) {
+                checkNotNull(records).traces.finishSaved(id, change.result)
+            } else {
+                trace.finish(change.result)
+            }
             is TaskEvent.NetworkWaiting -> trace.waitForNetwork()
             is TaskEvent.NetworkRestored -> trace.answered()
             else -> Unit
