@@ -729,7 +729,7 @@ object RealToolComparison {
             "Navigate synthetic Logistics using the latest numbered screen only. Use open_app once to start. " +
                 "Search by typing in the search field with submit_number set to the Search button number. " +
                 "Typing alone does not filter the list. Check the returned rows before clicking the first matching order. " +
-                "An order detail hides the list. Use back once to restore it and report every matching ID " +
+                "The order_detail view shows one order only. Use back once to see all rows and report every matching ID " +
                 "from that list without reopening the order.",
             """{"type":"object","properties":{
               "action":{"type":"string","enum":["open_app","click","type","back"],
@@ -1005,7 +1005,7 @@ object RealToolComparison {
         var openedFirstMatch = false
             private set
 
-        fun readResult(): JsonObject = treeResult(tree(), if (screen == Screen.HOST) hostPackage else FG)
+        fun readResult(): JsonObject = screenResult(acted = false)
 
         fun operateResult(args: JsonObject): JsonObject {
             val declaration = args["consequential"] as? JsonPrimitive
@@ -1017,7 +1017,7 @@ object RealToolComparison {
             return when (action) {
                 "open_app" -> {
                     screen = Screen.HOME
-                    acted(tree())
+                    screenResult(acted = true)
                 }
                 "click" -> {
                     val label = number?.let(::labelAt) ?: return statusResult("invalid_arguments")
@@ -1034,7 +1034,7 @@ object RealToolComparison {
                         }
                         screen = Screen.DETAIL
                     } else return statusResult("invalid_arguments")
-                    acted(tree())
+                    screenResult(acted = true)
                 }
                 "type" -> {
                     val text = (args["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -1045,7 +1045,7 @@ object RealToolComparison {
                     }
                     pendingFilter = text
                     if (submit != null) filter = text
-                    acted(tree())
+                    screenResult(acted = true)
                 }
                 "back" -> {
                     screen = when (screen) {
@@ -1053,7 +1053,7 @@ object RealToolComparison {
                         Screen.ORDERS -> Screen.HOME
                         Screen.HOME, Screen.HOST -> Screen.HOST
                     }
-                    acted(tree())
+                    screenResult(acted = true)
                 }
                 else -> statusResult("invalid_arguments")
             }
@@ -1068,15 +1068,32 @@ object RealToolComparison {
             }
         }
 
-        private fun acted(tree: String): JsonObject = buildJsonObject {
-            put("status", "acted"); put("accepted", true); put("executed", true)
-            put("changed", true); put("stable", true); put("foreground", if (screen == Screen.HOST) hostPackage else FG)
-            put("tree", JsonPrimitive(tree))
-        }
-
-        private fun treeResult(tree: String, foreground: String): JsonObject = buildJsonObject {
-            put("status", "observed"); put("foreground", foreground)
-            put("tree", JsonPrimitive(tree))
+        private fun screenResult(acted: Boolean): JsonObject = buildJsonObject {
+            put("status", if (acted) "acted" else "observed")
+            if (acted) {
+                put("accepted", true)
+                put("executed", true)
+                put("changed", true)
+                put("stable", true)
+            }
+            put("foreground", if (screen == Screen.HOST) hostPackage else FG)
+            put("tree", tree())
+            when (screen) {
+                Screen.HOST -> put("view", "host")
+                Screen.HOME -> put("view", "home")
+                Screen.ORDERS -> {
+                    put("view", "orders")
+                    put("searchPending", pendingFilter != filter)
+                }
+                Screen.DETAIL -> {
+                    put("view", "order_detail")
+                    // Navigation metadata only. To see other IDs the model must return to the list.
+                    put("back", buildJsonObject {
+                        put("view", "orders")
+                        put("rowCount", matches(filter).size)
+                    })
+                }
+            }
         }
 
         private fun statusResult(status: String): JsonObject = buildJsonObject {
