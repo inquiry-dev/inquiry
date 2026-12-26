@@ -399,11 +399,38 @@ class ProcessRecoveryTest {
         assertEquals("", inquiry.get(id)?.state?.value?.text)
         // A fresh three-second delay here would exceed the original 4.5-second Task budget.
         delay(2_000)
-        val result = requireNotNull(inquiry.resume(id)).awaitResult()
+        val resumed = requireNotNull(inquiry.resume(id))
+        inquiry.awaitRestoredRetry(id)
+        val result = resumed.awaitResult()
         assertEquals(TaskResult.Completed("Done", emptyList(), emptyList(), 2, TokenUsage(3, 3)), result)
         assertTrue("Retried at $retriedAt after failure at $failedAt", retriedAt >= failedAt.toLong() + 3_000)
-        val attempts = inquiry.traces.get(id)!!.spans.filter { it.operation == SpanOperation.Model }
+        val spans = inquiry.traces.get(id)!!.spans
+        assertEquals(listOf(SpanStatus.Interrupted, SpanStatus.Succeeded),
+            spans.filter { it.waitReason == WaitReason.Retry }.map { it.status })
+        val attempts = spans.filter { it.operation == SpanOperation.Model }
         assertEquals(listOf(TokenUsage(1, 0), TokenUsage(2, 3)), attempts.map { it.usage })
+    }
+
+    private suspend fun Inquiry.awaitRestoredRetry(id: String) {
+        val waiting = traces.observe(id).first { trace ->
+            trace.spans.any { it.waitReason == WaitReason.Retry && it.status == SpanStatus.Running } ||
+                trace.finishedAtEpochMillis != null
+        }
+        assertEquals(listOf(SpanStatus.Interrupted, SpanStatus.Running),
+            waiting.spans.filter { it.waitReason == WaitReason.Retry }.map { it.status })
+    }
+
+    @Test(timeout = 30_000)
+    fun cancellingDuringRestoredRetryClosesOnlyTheNewWait() = runBlocking {
+        val (id) = killWriter(directory.root, "retry")
+        val inquiry = Inquiry(mapOf("test" to { ModelClient { _, _ -> error("Cancelled before retry") } }),
+            directory.root.resolve("records"))
+        val resumed = requireNotNull(inquiry.resume(id))
+        inquiry.awaitRestoredRetry(id)
+        assertTrue(inquiry.cancel(id))
+        assertEquals(TaskResult.Cancelled, resumed.awaitResult())
+        assertEquals(listOf(SpanStatus.Interrupted, SpanStatus.Cancelled),
+            inquiry.traces.get(id)!!.spans.filter { it.waitReason == WaitReason.Retry }.map { it.status })
     }
 
     @Test(timeout = 30_000)
@@ -423,6 +450,10 @@ class ProcessRecoveryTest {
         val result = requireNotNull(inquiry.resume(id)).awaitResult()
         assertEquals(expected, result)
         assertEquals(0, calls)
+        val waits = inquiry.traces.get(id)!!.spans.filter { it.waitReason == WaitReason.Retry }
+        if (expected == TaskResult.LimitReached) {
+            assertEquals(listOf(SpanStatus.Interrupted, SpanStatus.LimitReached), waits.map { it.status })
+        } else assertTrue(waits.isEmpty())
     }
 
     @Test(timeout = 30_000)

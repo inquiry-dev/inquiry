@@ -249,6 +249,8 @@ class NetworkRecoveryTest {
         assertSame(task, inquiry.resume(task.id))
         assertEquals(TaskResult.Completed("Done", emptyList(), emptyList(), 2, TokenUsage(3, 3)), task.awaitResult())
         assertEquals(2, attempts.get())
+        val spans = inquiry.traces.get(task.id)!!.spans
+        assertEquals(SpanStatus.Succeeded, spans.single { it.waitReason == WaitReason.Retry }.status)
     }
 
     @Test(timeout = 10_000)

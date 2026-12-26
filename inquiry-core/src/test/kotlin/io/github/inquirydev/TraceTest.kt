@@ -85,7 +85,9 @@ class TraceTest {
         assertEquals(TaskResult.LimitReached, resumed.awaitResult())
         assertEquals(0, effects)
         assertEquals("", resumed.state.value.text)
-        val attemptsSeen = reopened.traces.get(task.id)!!.spans.filter { it.operation == SpanOperation.Model }
+        val spans = reopened.traces.get(task.id)!!.spans
+        assertEquals(SpanStatus.Succeeded, spans.single { it.waitReason == WaitReason.Retry }.status)
+        val attemptsSeen = spans.filter { it.operation == SpanOperation.Model }
         assertEquals(listOf(TokenUsage(65, 30), null, TokenUsage(3, 2)), attemptsSeen.map { it.usage })
         assertEquals(listOf(1, 2, 3), attemptsSeen.map { it.attempt })
     }

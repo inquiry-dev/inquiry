@@ -319,8 +319,11 @@ private suspend fun runModelLoop(
 
     for (step in firstStep..limits.maxSteps) {
         currentCoroutineContext().ensureActive()
-        // Both live and restored attempts wait only until the original deadline, then recheck connectivity.
-        task.checkpoint.retryNotBeforeEpochMillis?.let { delay(it - System.currentTimeMillis()) }
+        task.checkpoint.retryNotBeforeEpochMillis?.let { deadline ->
+            // Only the first iteration can inherit a wait. Live retries already opened it in partial().
+            if (step == firstStep && deadline > System.currentTimeMillis()) task.trace.resumeRetry()
+            delay(deadline - System.currentTimeMillis())
+        }
         waitForNetwork()
         if (step == retryStep?.stepId) task.discardPartialText() else task.publish(TaskEvent.Step(step))
         task.trace.model(step, request.modelClientId, retries + 1)
