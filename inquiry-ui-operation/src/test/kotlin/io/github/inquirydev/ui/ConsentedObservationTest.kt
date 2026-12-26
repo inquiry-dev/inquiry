@@ -21,7 +21,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
-import android.os.Handler
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.os.Bundle
