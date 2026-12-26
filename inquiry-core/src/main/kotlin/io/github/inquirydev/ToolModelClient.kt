@@ -225,6 +225,19 @@ private suspend fun runModelLoop(
 
     var total = task.checkpoint.usage
     var previousUsage = task.checkpoint.lastUsage
+    fun charge(usage: TokenUsage) {
+        check(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        // With a cap, an oversized report must stop the Task even if the sum would overflow.
+        fun add(used: Long, reported: Long): Long {
+            val limit = limits.maxTokens ?: return Math.addExact(used, reported)
+            return used + minOf(reported, limit - used)
+        }
+        total = TokenUsage(add(total.inputTokens, usage.inputTokens), add(total.outputTokens, usage.outputTokens))
+        previousUsage = usage
+    }
+    fun tokenLimitReached() = limits.maxTokens?.let { total.inputTokens >= it - total.outputTokens } == true
+
+    if (tokenLimitReached()) return TaskResult.LimitReached
     if (task.checkpoint.completed) return task.completed(total)
     if (failures >= 3) return TaskResult.LimitReached
     if (task.checkpoint.calls.isNotEmpty()) {
@@ -244,6 +257,7 @@ private suspend fun runModelLoop(
         }
     }.orEmpty()
     var retries = task.checkpoint.partialRetries
+    if (retries > 3) return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)
 
     suspend fun waitForNetwork(force: Boolean = false) {
         if (online == null || (!force && online.value)) return
@@ -295,42 +309,30 @@ private suspend fun runModelLoop(
         } catch (_: ConnectivityLost) {
             currentCoroutineContext().ensureActive()
             task.trace.networkInterrupted()
-            task.discardPartialText()
+            task.abandonModelResponse(step, retries, total, previousUsage)
             if (step == limits.maxSteps) return TaskResult.LimitReached
-            task.abandonModelResponse(step, retries)
             waitForNetwork(force = true)
             continue
         } catch (partial: PartialModelResponseException) {
             currentCoroutineContext().ensureActive()
-            task.trace.partial(step < limits.maxSteps && retries < 3)
-            task.discardPartialText()
-            if (step == limits.maxSteps) return TaskResult.LimitReached
-            if (retries == 3) throw partial
+            partial.usage?.let(::charge)
             retries++
-            task.abandonModelResponse(step, retries)
+            val limited = step == limits.maxSteps || tokenLimitReached()
+            task.abandonModelResponse(step, retries, total, previousUsage)
+            task.trace.partial(!limited && retries <= 3, partial.usage)
+            if (limited) return TaskResult.LimitReached
+            if (retries > 3) throw partial
             delay(100L shl (retries - 1))
             continue
         }
         currentCoroutineContext().ensureActive()
         screens.image = null
         retries = 0
-        check(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        charge(usage)
         val text = task.state.value.steps.last().text
         if (text.isNotEmpty()) task.trace.modelDetail(TraceDetailKind.ModelOutput, text)
         task.trace.modelFinished(usage)
-        if (step == limits.maxSteps) return TaskResult.LimitReached
-        limits.maxTokens?.let { limit ->
-            // Subtract from the remaining budget so even an oversized report cannot wrap the sum.
-            val remaining = limit - total.inputTokens - total.outputTokens
-            if (usage.inputTokens >= remaining || usage.outputTokens >= remaining - usage.inputTokens) {
-                return TaskResult.LimitReached
-            }
-        }
-        previousUsage = usage
-        total = TokenUsage(
-            Math.addExact(total.inputTokens, usage.inputTokens),
-            Math.addExact(total.outputTokens, usage.outputTokens),
-        )
+        if (step == limits.maxSteps || tokenLimitReached()) return TaskResult.LimitReached
         // Check the whole batch before a handler can produce side effects.
         val ids = mutableSetOf<String>()
         calls.forEach { call ->

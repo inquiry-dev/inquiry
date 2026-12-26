@@ -122,22 +122,17 @@ internal class AnthropicStream(
                             verify(block.initialInput.isEmpty())
                             block.arguments.toString()
                         }
-                        val call = ToolCall(block.id, block.name, arguments)
-                        try {
-                            call.parseArguments()
-                        } catch (_: SerializationException) {
-                            protocolError()
-                        } catch (_: IllegalArgumentException) {
-                            throw AnthropicModelException(Reason.Protocol)
-                        }
-                        pending.add(ModelOutput.Call(call))
+                        pending.add(ModelOutput.Call(ToolCall(block.id, block.name, arguments)))
                     }
                     openBlock = null
                 }
                 "message_delta" -> {
                     verify(started && openBlock == null)
-                    data.obj("delta").optionalString("stop_reason")?.let { stopReason = it }
                     updateUsage(data.obj("usage"))
+                    data.obj("delta").optionalString("stop_reason")?.let {
+                        verify(stopReason == null || stopReason == it)
+                        stopReason = it
+                    }
                 }
                 "message_stop" -> return finish()
                 "error" -> streamError(data.obj("error"))
@@ -154,7 +149,7 @@ internal class AnthropicStream(
     }
 
     private fun fail(reason: Reason, incompleteContent: Boolean): Nothing {
-        if (sawContent || incompleteContent) throw PartialModelResponseException()
+        if (sawContent || incompleteContent || truncation != null) partial()
         val sanitized = AnthropicModelException(reason)
         if (reason == Reason.Connection) throw RetryableFailure(sanitized, retryAfterMillis)
         throw sanitized
@@ -174,7 +169,7 @@ internal class AnthropicStream(
             "overloaded_error" -> 529
             else -> throw AnthropicModelException(Reason.Protocol)
         }
-        if (sawContent && retryableStatus(status)) throw PartialModelResponseException()
+        if (sawContent && retryableStatus(status)) partial()
         httpFailure(status, retryAfterMillis)
     }
 
@@ -188,19 +183,49 @@ internal class AnthropicStream(
         usage.optionalCount("cache_read_input_tokens")?.let { cacheReadTokens = it }
     }
 
+    private fun reportedUsage(): TokenUsage? {
+        if (inputTokens == null && outputTokens == null && cacheCreationTokens == 0L && cacheReadTokens == 0L) return null
+        val input = inputTokens ?: 0L
+        if (input > Long.MAX_VALUE - cacheCreationTokens ||
+            input + cacheCreationTokens > Long.MAX_VALUE - cacheReadTokens
+        ) throw AnthropicModelException(Reason.Protocol)
+        return TokenUsage(input + cacheCreationTokens + cacheReadTokens, outputTokens ?: 0L)
+    }
+
+    private val truncation: PartialModelResponseException.Reason?
+        get() = when (stopReason) {
+            "max_tokens" -> PartialModelResponseException.Reason.OutputLimit
+            "model_context_window_exceeded" -> PartialModelResponseException.Reason.ContextLimit
+            else -> null
+        }
+
+    private fun partial(): Nothing = throw PartialModelResponseException(
+        reportedUsage(), truncation ?: PartialModelResponseException.Reason.Incomplete,
+    )
+
     private suspend fun finish(): TokenUsage {
         verify(started && openBlock == null)
-        verify(stopReason in setOf("end_turn", "stop_sequence", "max_tokens", "model_context_window_exceeded", "refusal", "tool_use"))
+        if (truncation != null) partial()
+        verify(stopReason in setOf("end_turn", "stop_sequence", "refusal", "tool_use"))
         verify(toolIds.isNotEmpty() == (stopReason == "tool_use"))
-        val input = inputTokens ?: protocolError()
-        val output = outputTokens ?: protocolError()
-        verify(input <= Long.MAX_VALUE - cacheCreationTokens)
-        verify(input + cacheCreationTokens <= Long.MAX_VALUE - cacheReadTokens)
+        verify(inputTokens != null && outputTokens != null)
+        val usage = reportedUsage() ?: protocolError()
+        // The stop reason and final usage follow the tool blocks. Validate the whole batch before emitting any call.
+        for (entry in pending) {
+            if (entry !is ModelOutput.Call) continue
+            try {
+                entry.call.parseArguments()
+            } catch (_: SerializationException) {
+                protocolError()
+            } catch (_: IllegalArgumentException) {
+                throw AnthropicModelException(Reason.Protocol)
+            }
+        }
         for (entry in pending) {
             currentCoroutineContext().ensureActive()
             emit(entry)
         }
-        return TokenUsage(input + cacheCreationTokens + cacheReadTokens, output)
+        return usage
     }
 
     private sealed interface Block {

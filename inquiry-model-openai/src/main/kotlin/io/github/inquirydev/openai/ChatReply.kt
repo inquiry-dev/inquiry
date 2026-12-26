@@ -42,12 +42,12 @@ internal class ChatReply(
                 completeCalls()
             }
             "stop" -> {
-                if (tools.isNotEmpty()) throw PartialModelResponseException()
+                if (tools.isNotEmpty()) throw PartialModelResponseException(usage)
                 emptyList()
             }
-            "length" -> throw PartialModelResponseException()
+            "length" -> throw PartialModelResponseException(usage, PartialModelResponseException.Reason.OutputLimit)
             null -> {
-                if (started) throw PartialModelResponseException()
+                if (started) throw PartialModelResponseException(usage)
                 invalidReply("Missing model finish reason")
             }
             else -> invalidReply("Model response did not finish normally")
@@ -85,7 +85,7 @@ internal class ChatReply(
         val frame = try {
             wireJson.decodeFromString<Completion>(text)
         } catch (_: IllegalArgumentException) {
-            if (started) throw PartialModelResponseException()
+            if (started) throw PartialModelResponseException(usage)
             invalidReply("Invalid model response")
         }
         if (frame.error != null) invalidReply("Model endpoint reported an error")
@@ -120,7 +120,7 @@ internal class ChatReply(
     private fun completeCalls(): List<ToolCall> {
         val ids = mutableSetOf<String>()
         return tools.entries.mapIndexed { position, (index, fragments) ->
-            val call = fragments.complete()
+            val call = fragments.complete(usage)
             if (index != position || !ids.add(call.id)) invalidReply("Invalid model tool call sequence")
             call
         }
@@ -128,7 +128,7 @@ internal class ChatReply(
 
     private suspend fun interrupted(pendingData: Boolean = false): Nothing {
         currentCoroutineContext().ensureActive()
-        if (started || pendingData) throw PartialModelResponseException()
+        if (started || pendingData || usage != null) throw PartialModelResponseException(usage)
         throw RetryRequest(connectionFailure())
     }
 }
@@ -147,14 +147,14 @@ private class ToolFragments {
         tool.function?.arguments?.let { arguments.append(it) }
     }
 
-    fun complete(): ToolCall {
-        val callId = id?.takeIf { it.isNotBlank() } ?: throw PartialModelResponseException()
-        if (name.isBlank()) throw PartialModelResponseException()
+    fun complete(usage: TokenUsage?): ToolCall {
+        val callId = id?.takeIf { it.isNotBlank() } ?: throw PartialModelResponseException(usage)
+        if (name.isBlank()) throw PartialModelResponseException(usage)
         val call = ToolCall(callId, name.toString(), arguments.toString())
         try {
             call.parseArguments()
         } catch (_: SerializationException) {
-            throw PartialModelResponseException()
+            throw PartialModelResponseException(usage)
         } catch (_: IllegalArgumentException) {
             invalidReply("Invalid JSON in model tool arguments")
         }

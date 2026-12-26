@@ -9,6 +9,9 @@ import io.github.inquirydev.ModelImage
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.PartialModelResponseException
+import io.github.inquirydev.SpanError
+import io.github.inquirydev.SpanOperation
+import io.github.inquirydev.SpanStatus
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
@@ -331,9 +334,53 @@ class AnthropicModelClientTest {
             val client = endpoint.client { AnthropicCredential.ApiKey("fixture-${lookups.incrementAndGet()}") }
             val outputs = mutableListOf<ModelOutput>()
             val input = ModelRequest("Find notes", listOf(ToolDefinition("search_notes", "Find notes", NOTE_SCHEMA)), emptyList())
-            expectFailure<PartialModelResponseException> { client.generate(input) { outputs += it } }
+            val partial = expectFailure<PartialModelResponseException> { client.generate(input) { outputs += it } }
+            assertEquals(TokenUsage(12, 1), partial.usage)
             assertTrue(outputs.isEmpty())
             assertEquals(1, lookups.get())
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun outputAndContextTruncationRetryWholeStepsAndCountCachedInputOncePerAttempt() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("first half of", stopReason = "max_tokens")) }
+            endpoint.enqueue { it.stream(textResponse("second try", stopReason = "model_context_window_exceeded")) }
+            endpoint.enqueue { it.stream(textResponse("Done.")) }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes"))
+            assertEquals(
+                TaskResult.Completed("Done.", emptyList(), emptyList(), 3, TokenUsage(54, 21)),
+                task.awaitResult(),
+            )
+            assertEquals(listOf("", "", "Done."), inquiry.record(task.id)!!.steps.map { it.text })
+            val models = inquiry.traces.get(task.id)!!.spans.filter { it.operation == SpanOperation.Model }
+            assertEquals(listOf(1, 2, 3), models.map { it.attempt })
+            assertEquals(List(3) { TokenUsage(18, 7) }, models.map { it.usage })
+            assertEquals(listOf(SpanStatus.Failed, SpanStatus.Failed, SpanStatus.Succeeded), models.map { it.status })
+            assertEquals(listOf(SpanError.PartialResponse, SpanError.PartialResponse, null), models.map { it.error })
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun truncationWithPendingToolsReportsTheReasonAndUsageWithoutReleasingTheCall() = runBlocking {
+        Endpoint().use { endpoint ->
+            val client = endpoint.client()
+            val tools = listOf(ToolDefinition("search_notes", "Find notes", NOTE_SCHEMA))
+            val request = ModelRequest("Find notes", tools, emptyList())
+            for ((stop, reason) in listOf(
+                "max_tokens" to PartialModelResponseException.Reason.OutputLimit,
+                "model_context_window_exceeded" to PartialModelResponseException.Reason.ContextLimit,
+            )) {
+                endpoint.enqueue { it.stream(toolResponse(stop)) }
+                val output = mutableListOf<ModelOutput>()
+                val partial = expectFailure<PartialModelResponseException> {
+                    client.generate(request) { output += it }
+                }
+                assertEquals(reason, partial.reason)
+                assertEquals(TokenUsage(12, 9), partial.usage)
+                assertEquals(listOf(ModelOutput.Text("Looking. ")), output)
+            }
         }
     }
 
@@ -362,7 +409,7 @@ class AnthropicModelClientTest {
             val question = task.state.first { it.pendingQuestion != null }.pendingQuestion!!
             assertEquals(AnswerResult.Applied, task.answer(question.id, "Friday"))
             assertEquals(
-                TaskResult.Completed("Looking. Found.", emptyList(), emptyList(), 4, TokenUsage(32, 18)),
+                TaskResult.Completed("Looking. Found.", emptyList(), emptyList(), 4, TokenUsage(44, 27)),
                 task.awaitResult(),
             )
             assertEquals(1, calls.get())
@@ -617,18 +664,18 @@ private fun thinkingBlocks() =
         event("content_block_start", ""","index":1,"content_block":{"type":"redacted_thinking","data":"private-canary"}""") +
         event("content_block_stop", ""","index":1""")
 
-private fun textResponse(vararg text: String) = buildString {
+private fun textResponse(vararg text: String, stopReason: String = "end_turn") = buildString {
     append(messageStart("""{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":3,"output_tokens":1}"""))
     append(event("content_block_start", ""","index":0,"content_block":{"type":"text","text":""}"""))
     for (part in text) {
         append(event("content_block_delta", ""","index":0,"delta":{"type":"text_delta","text":"$part"}"""))
     }
     append(event("content_block_stop", ""","index":0"""))
-    append(event("message_delta", ""","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}"""))
+    append(event("message_delta", ""","delta":{"stop_reason":"$stopReason"},"usage":{"output_tokens":7}"""))
     append(event("message_stop"))
 }
 
-private fun toolResponse() = buildString {
+private fun toolResponse(stopReason: String = "tool_use") = buildString {
     append(messageStart("""{"input_tokens":12,"output_tokens":1}"""))
     append(event("content_block_start", ""","index":0,"content_block":{"type":"text","text":""}"""))
     append(event("content_block_delta", ""","index":0,"delta":{"type":"text_delta","text":"Looking. "}"""))
@@ -637,6 +684,6 @@ private fun toolResponse() = buildString {
     append(event("content_block_delta", ""","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"from\":\"2026-12-07\","}"""))
     append(event("content_block_delta", ""","index":1,"delta":{"type":"input_json_delta","partial_json":"\"until\":\"2026-12-14\",\"query\":\"meeting\"}"}"""))
     append(event("content_block_stop", ""","index":1"""))
-    append(event("message_delta", ""","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}"""))
+    append(event("message_delta", ""","delta":{"stop_reason":"$stopReason"},"usage":{"output_tokens":9}"""))
     append(event("message_stop"))
 }

@@ -7,13 +7,17 @@ import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.PartialModelResponseException
+import io.github.inquirydev.SpanError
+import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolDefinition
 import io.github.inquirydev.ToolModelClient
+import io.github.inquirydev.WaitReason
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -34,6 +38,26 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class OpenAiTaskTest {
+    @Test(timeout = 12_000)
+    fun truncatedReplyAtTokenLimitStopsBeforeRetry() = runBlocking {
+        LocalEndpoint(
+            { json("""{"choices":[{"message":{"content":"Incomplete"},"finish_reason":"length"}],"usage":{"prompt_tokens":70,"completion_tokens":30}}""") },
+            { json("""{"choices":[{"message":{"content":"Done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}""") },
+        ).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192, streaming = false) { "fake-token" }
+            val inquiry = Inquiry(mapOf("notes" to { client }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.LimitReached, task.awaitResult())
+            assertEquals(1, endpoint.requestCount)
+            assertEquals("", inquiry.record(task.id)!!.steps.single().text)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            val model = spans.single { it.operation == SpanOperation.Model }
+            assertEquals(SpanError.PartialResponse, model.error)
+            assertEquals(TokenUsage(70, 30), model.usage)
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry })
+        }
+    }
+
     @Test(timeout = 10_000)
     fun aRemoteConfigurationWaitsOfflineWhileALoopbackConfigurationCanRun() = runBlocking {
         LocalEndpoint({
@@ -136,11 +160,15 @@ class OpenAiTaskTest {
             val pending = task.state.first { it.pendingQuestion != null }.pendingQuestion!!
             assertEquals(AnswerResult.Applied, task.answer(pending.id, "Friday"))
             assertEquals(
-                TaskResult.Completed("Found.", emptyList(), emptyList(), 3, TokenUsage(16, 8)),
+                TaskResult.Completed("Found.", emptyList(), emptyList(), 3, TokenUsage(24, 12)),
                 task.awaitResult(),
             )
             assertEquals(1, searches)
             assertEquals(3, endpoint.requestCount)
+            val models = inquiry.traces.get(task.id)!!.spans.filter { it.operation == SpanOperation.Model }
+            assertEquals(listOf(1, 1, 2), models.map { it.attempt })
+            assertEquals(List(3) { TokenUsage(8, 4) }, models.map { it.usage })
+            assertEquals(SpanError.PartialResponse, models[1].error)
             endpoint.nextRequest()
             val followUp = endpoint.nextRequest().json
             assertEquals(followUp, endpoint.nextRequest().json)
@@ -223,6 +251,7 @@ class OpenAiTaskTest {
             val failure = runCatching { client.generate(request) { emitted.add(it) } }.exceptionOrNull()
 
             assertTrue("Expected partial response, got $failure", failure is PartialModelResponseException)
+            assertEquals(null, (failure as PartialModelResponseException).usage)
             assertTrue(emitted.isEmpty())
             assertEquals(1, endpoint.requestCount)
         }
