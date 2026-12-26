@@ -1,5 +1,6 @@
 package io.github.inquirydev.gradle;
 
+import com.android.build.api.artifact.SingleArtifact;
 import com.android.build.api.dsl.ApplicationExtension;
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension;
 import com.android.build.api.variant.ApplicationVariant;
@@ -27,8 +28,11 @@ public final class InquiryPlugin implements Plugin<Project> {
                 if (distribution == InquiryExtension.Distribution.NON_PLAY) {
                     variant.getManifestPlaceholders().put("inquiryDistribution", distribution.name());
                 }
-                var check = project.getTasks().register(
-                        variant.computeTaskName("check", "InquiryDependencies"), CheckInquiryDependencies.class, task -> {
+                var packagingAbis = ndkAbis(android, variant);
+                var checkName = variant.computeTaskName("check", "InquiryDependencies");
+                var policy = project.getTasks().register(
+                        packagingAbis.isEmpty() ? variant.computeTaskName("check", "InquiryComponents") : checkName,
+                        CheckInquiryDependencies.class, task -> {
                             task.setGroup("verification");
                             task.setDescription("Checks Inquiry dependencies for " + variant.getName());
                             task.getVariantName().set(variant.getName());
@@ -37,7 +41,7 @@ public final class InquiryPlugin implements Plugin<Project> {
                             task.getPluginVersion().set(version);
                             task.getCompileGraph().set(variant.getCompileConfiguration().getIncoming().getResolutionResult());
                             task.getRuntimeGraph().set(variant.getRuntimeConfiguration().getIncoming().getResolutionResult());
-                            task.getPackagingAbis().set(ndkAbis(android, variant));
+                            task.getPackagingAbis().set(packagingAbis);
                             task.getRequestedAbis().addAll(task.getPackagingAbis());
                             for (var output : variant.getOutputs()) {
                                 var splitAbis = output.getFilters().stream()
@@ -52,7 +56,23 @@ public final class InquiryPlugin implements Plugin<Project> {
                                 task.getRequestedAbis().addAll(nativeBuild.getAbiFilters().orElse(Set.of()));
                             }
                         });
-                variant.getLifecycleTasks().registerPreBuild(check);
+                variant.getLifecycleTasks().registerPreBuild(policy);
+                if (packagingAbis.isEmpty()) {
+                    // The merge depends on preBuild. Check its output separately so that we see
+                    // JNI exclusions, local libraries and transitive AARs without a task cycle.
+                    var check = project.getTasks().register(checkName, CheckInquiryNativeLibraries.class, task -> {
+                        task.setGroup("verification");
+                        task.setDescription("Checks Inquiry dependencies and native libraries for " + variant.getName());
+                        task.dependsOn(policy);
+                        task.getVariantName().set(variant.getName());
+                        task.getRuntimeGraph().set(variant.getRuntimeConfiguration().getIncoming().getResolutionResult());
+                        task.getLibraries().from(variant.getArtifacts().get(SingleArtifact.MERGED_NATIVE_LIBS.INSTANCE));
+                    });
+                    var merge = variant.computeTaskName("merge", "NativeLibs");
+                    project.getTasks().configureEach(task -> {
+                        if (task.getName().equals(merge)) task.finalizedBy(check);
+                    });
+                }
             });
         });
     }
