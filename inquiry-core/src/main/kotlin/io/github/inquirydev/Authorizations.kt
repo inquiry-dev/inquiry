@@ -75,7 +75,7 @@ class Authorizations private constructor(
         }
 
     internal suspend fun endTask(taskId: String) {
-        lock.withLock {
+        access {
             live.values.removeAll { it.taskId == taskId }
             // Task-scoped target grants persist only so a restarted process can
             // re-check them for the resumed Task; ending the Task removes them.

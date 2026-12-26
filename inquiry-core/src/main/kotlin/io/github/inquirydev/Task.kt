@@ -6,6 +6,7 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -923,7 +924,7 @@ class TaskHandle internal constructor(
     internal suspend fun askUser(prompt: String, call: ToolCall? = null): UserAnswer {
         val (_, wait) = beginQuestion(prompt, call?.id ?: UUID.randomUUID().toString(), call, onTarget = false)
         val deadline = wait.deadline ?: return wait.reply.await()
-        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: mutations.withLock {
+        return withTimeoutOrNull(-deadline.elapsedNow()) { wait.reply.await() } ?: withMutationLock {
             // An answer may have won before the deadline and still been saving when the timer fired.
             if (wait.reply.isCompleted) wait.reply.await() else throw QuestionExpired()
         }
@@ -1109,10 +1110,14 @@ class TaskHandle internal constructor(
 
     // Once a transition starts, finish publishing it even if the calling screen goes away.
     private suspend fun <T> mutate(change: suspend () -> T): T =
-        mutations.withLock {
+        withMutationLock {
             currentCoroutineContext().ensureActive()
             withContext(NonCancellable) { change() }.also { currentCoroutineContext().ensureActive() }
         }
+
+    // The holder must not need the caller's thread, such as a busy Android Main, to release the lock.
+    private suspend fun <T> withMutationLock(action: suspend () -> T): T =
+        withContext(Dispatchers.IO) { mutations.withLock { action() } }
 
     private suspend fun persist(
         next: TaskState,

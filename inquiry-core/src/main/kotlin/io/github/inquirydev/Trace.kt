@@ -5,6 +5,7 @@ import java.util.Base64
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
@@ -125,7 +126,7 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
     }
 
     // Concurrent children have their own parent in coroutine context. Never hold the lock across a handler.
-    private suspend fun <T> update(parked: Boolean = false, change: () -> T): T? = withContext(NonCancellable) {
+    private suspend fun <T> update(parked: Boolean = false, change: () -> T): T? = withContext(NonCancellable + Dispatchers.IO) {
         mutex.withLock {
             if (store == null || !store.recording(id)) {
                 spans.clear()

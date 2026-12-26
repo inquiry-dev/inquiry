@@ -20,8 +20,11 @@ import kotlinx.coroutines.withContext
 private class ToolExpired : CancellationException()
 
 /** A child of the Task deadline. Only time spent waiting for Host UI is excluded. */
-internal class ToolClock(private val handler: CoroutineScope, private var remaining: Duration) :
-    AbstractCoroutineContextElement(Key) {
+internal class ToolClock(
+    private val handler: CoroutineScope,
+    private var remaining: Duration,
+    private val time: TimeSource,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ToolClock>
 
     private var started: TimeMark? = null
@@ -29,11 +32,11 @@ internal class ToolClock(private val handler: CoroutineScope, private var remain
 
     @Synchronized
     fun resume() {
-        val interval: TimeMark = TimeSource.Monotonic.markNow()
+        val interval: TimeMark = time.markNow()
         started = interval
         val deadline = interval + remaining
         alarm = handler.launch {
-            delay(-deadline.elapsedNow())
+            while (!deadline.hasPassedNow()) delay(-deadline.elapsedNow())
             if (synchronized(this@ToolClock) { started === interval }) handler.cancel(ToolExpired())
         }
     }
@@ -50,10 +53,14 @@ internal class ToolClock(private val handler: CoroutineScope, private var remain
     }
 }
 
-internal suspend fun runHandler(timeoutMillis: Long, block: suspend () -> ToolResult): ToolResult =
+internal suspend fun runHandler(
+    timeoutMillis: Long,
+    time: TimeSource,
+    block: suspend () -> ToolResult,
+): ToolResult =
     try {
         coroutineScope {
-            val clock = ToolClock(this, timeoutMillis.milliseconds)
+            val clock = ToolClock(this, timeoutMillis.milliseconds, time)
             clock.resume()
             try {
                 withContext(clock) { block() }
