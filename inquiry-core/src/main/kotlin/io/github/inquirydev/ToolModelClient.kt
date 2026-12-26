@@ -303,7 +303,8 @@ private suspend fun runModelLoop(
         }
     }.orEmpty()
     var retries = task.checkpoint.partialRetries
-    if (retries > 3) return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)
+    if (firstStep > limits.maxSteps) return TaskResult.LimitReached
+    if (task.checkpoint.retryDeclined || retries > 3) return TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)
 
     suspend fun waitForNetwork(force: Boolean = false) {
         if (online == null || (!force && online.value)) return
@@ -318,6 +319,8 @@ private suspend fun runModelLoop(
 
     for (step in firstStep..limits.maxSteps) {
         currentCoroutineContext().ensureActive()
+        // Both live and restored attempts wait only until the original deadline, then recheck connectivity.
+        task.checkpoint.retryNotBeforeEpochMillis?.let { delay(it - System.currentTimeMillis()) }
         waitForNetwork()
         if (step == retryStep?.stepId) task.discardPartialText() else task.publish(TaskEvent.Step(step))
         task.trace.model(step, request.modelClientId, retries + 1)
@@ -364,13 +367,13 @@ private suspend fun runModelLoop(
             partial.usage?.let(::charge)
             retries++
             val limited = step == limits.maxSteps || tokenLimitReached()
-            task.abandonModelResponse(step, retries, total, previousUsage)
             val retryAfter = partial.retryAfterMillis ?: 0L
-            val retry = !limited && retries <= 3 && retryAfter <= 30_000L
-            task.trace.partial(retry, partial.usage)
+            val retryDelay = if (!limited && retries <= 3 && retryAfter <= 30_000L) {
+                maxOf(retryAfter, 100L shl (retries - 1))
+            } else null
+            task.abandonModelResponse(step, retries, total, previousUsage, partial, retryDelay)
             if (limited) return TaskResult.LimitReached
-            if (!retry) throw partial
-            delay(maxOf(retryAfter, 100L shl (retries - 1)))
+            if (retryDelay == null) throw partial
             continue
         }
         currentCoroutineContext().ensureActive()

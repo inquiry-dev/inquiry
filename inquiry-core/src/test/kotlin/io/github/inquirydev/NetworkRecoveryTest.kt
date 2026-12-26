@@ -225,6 +225,33 @@ class NetworkRecoveryTest {
     }
 
     @Test(timeout = 10_000)
+    fun losingConnectivityDuringRetryAfterParksWithoutReplayingOrDroppingUsage() = runBlocking {
+        val online = MutableStateFlow(true)
+        val attempts = AtomicInteger()
+        val client = NetworkModelClient { _, emit ->
+            if (attempts.incrementAndGet() == 1) {
+                throw PartialModelResponseException(TokenUsage(1, 0), PartialModelResponseException.Reason.Incomplete, 1_000)
+            }
+            emit("Done")
+            TokenUsage(2, 3)
+        }
+        val inquiry = Inquiry(mapOf("remote" to { client }), directory.root, online)
+        val task = inquiry.submit(TaskRequest("Review", "remote", limits = TaskLimits(networkWaitTimeoutMillis = 100)))
+        inquiry.traces.observe(task.id).first { it.spans.last().waitReason == WaitReason.Retry }
+        online.value = false
+        val parked = task.state.first { it.pauseReason != null || it.result != null }
+        assertEquals(TaskPauseReason.NetworkTimeout, parked.pauseReason)
+        assertEquals(1, attempts.get())
+        val saved = requireNotNull(inquiry.record(task.id)?.networkCheckpoint)
+        assertEquals(TokenUsage(1, 0), saved.usage)
+        assertEquals(1, saved.partialRetries)
+        online.value = true
+        assertSame(task, inquiry.resume(task.id))
+        assertEquals(TaskResult.Completed("Done", emptyList(), emptyList(), 2, TokenUsage(3, 3)), task.awaitResult())
+        assertEquals(2, attempts.get())
+    }
+
+    @Test(timeout = 10_000)
     fun disconnectionPartialResponseAndFatalFailureHaveDistinctTracesAndNoIncompleteToolEffects() = runBlocking {
         val online = MutableStateFlow(true)
         val started = CompletableDeferred<Unit>()

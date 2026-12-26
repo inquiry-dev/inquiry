@@ -1130,16 +1130,20 @@ class TaskHandle internal constructor(
             execution.ensureActive()
             save(current, checkpoint.copy(
                 calls = calls, modelStep = step, usage = total, lastUsage = usage, completed = calls.isEmpty(), partialRetries = 0,
+                retryNotBeforeEpochMillis = null, retryDeclined = false,
             ))
         }
 
     internal suspend fun abandonModelResponse(
         step: Int, retries: Int, total: TokenUsage, previousUsage: TokenUsage,
+        partial: PartialModelResponseException? = null, retryDelayMillis: Long? = null,
     ) = mutate {
-        // A restart after the replacement snapshot must restore the same budget and retry count.
+        // Commit the retry decision and its cost before observers can see the replacement snapshot.
         discardPartialText(checkpoint.copy(
             modelStep = step, partialRetries = retries, usage = total, lastUsage = previousUsage,
-        ))
+            retryNotBeforeEpochMillis = retryDelayMillis?.let { deadlineAfter(System.currentTimeMillis(), it) },
+            retryDeclined = partial != null && retryDelayMillis == null,
+        ), partial)
     }
 
     internal suspend fun markHandlerStarted(call: ToolCall) = mutate {
@@ -1245,14 +1249,13 @@ class TaskHandle internal constructor(
     // Keep the attempt's step ID but replace its text for both live and future observers.
     internal suspend fun discardPartialText() = mutate { discardPartialText(checkpoint) }
 
-    private suspend fun discardPartialText(progress: TaskCheckpoint) {
+    private suspend fun discardPartialText(progress: TaskCheckpoint, partial: PartialModelResponseException? = null) {
         execution.ensureActive()
-        if (current.steps.last().text.isEmpty()) {
-            if (progress != checkpoint) save(current, progress)
-            return
-        }
-        val next = updateStep(current.step) { copy(text = "") }
-        persist(next, next.snapshot(), progress = progress)
+        val replace = current.steps.last().text.isNotEmpty()
+        val next = if (replace) updateStep(current.step) { copy(text = "") } else current
+        if (replace || progress != checkpoint) save(next, progress)
+        if (partial != null) trace.partial(progress.retryNotBeforeEpochMillis != null, partial.usage)
+        if (replace) deliver(next, next.snapshot())
     }
 
     private fun updateStep(id: Int, change: TaskStep.() -> TaskStep): TaskState {

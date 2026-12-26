@@ -429,9 +429,19 @@ class AnthropicModelClientTest {
     }
 
     @Test(timeout = 12_000)
-    fun overloadAfterMessageStartDeclinesRetryAfterBeyondTheWaitBudget() = runBlocking {
+    fun overloadAfterMessageStartDeclinesRetryAfterBeyondTheWaitBudget() =
+        assertMessageStartDeclined(event("error", ""","error":{"type":"overloaded_error"}"""))
+
+    @Test(timeout = 12_000)
+    fun interruptedPingAfterMessageStartHonorsRetryAfter() =
+        assertMessageStartDeclined("data: {\"type\":\"ping\"}\n")
+
+    private fun assertMessageStartDeclined(ending: String) = runBlocking {
         Endpoint().use { endpoint ->
-            endpoint.enqueue { it.overloadAfterMessageStart("31") }
+            endpoint.enqueue {
+                it.responseHeaders.set("Retry-After", "31")
+                it.stream(messageStart("""{"input_tokens":1,"output_tokens":0}""") + ending)
+            }
             endpoint.enqueue { it.stream(textResponse("Done.")) }
             val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
             val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))

@@ -48,6 +48,8 @@ internal data class TaskCheckpoint(
     val rejectedTransfers: Set<String> = emptySet(),
     val sensitiveHandoff: SensitiveHandoffPending? = null,
     val runDeadlineEpochMillis: Long? = null,
+    val retryNotBeforeEpochMillis: Long? = null,
+    val retryDeclined: Boolean = false,
 ) {
     fun targetFor(action: String) = handoffTargets[action]
         ?: urlTarget.takeIf { action == OPEN_URL }

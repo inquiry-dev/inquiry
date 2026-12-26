@@ -152,7 +152,8 @@ internal class AnthropicStream(
     }
 
     private fun fail(reason: Reason, incompleteContent: Boolean): Nothing {
-        if (sawContent || incompleteContent || truncation != null) partial()
+        if (sawContent || truncation != null) partial()
+        if (incompleteContent) partial(retryAfter = retryAfterMillis)
         val sanitized = AnthropicModelException(reason)
         if (reason == Reason.Connection) throw RetryableFailure(sanitized, retryAfterMillis)
         throw sanitized

@@ -76,11 +76,19 @@ class OpenAiTaskTest {
     }
 
     @Test(timeout = 12_000)
-    fun usageOnlyDisconnectDeclinesRetryAfterBeyondTheWaitBudget() = runBlocking {
+    fun usageOnlyDisconnectDeclinesRetryAfterBeyondTheWaitBudget() = assertUsageOnlyDeclined("")
+
+    @Test(timeout = 12_000)
+    fun interruptedHeartbeatAfterUsageHonorsRetryAfter() = assertUsageOnlyDeclined(": heartbeat")
+
+    private fun assertUsageOnlyDeclined(ending: String) = runBlocking {
         LocalEndpoint(
             {
                 responseHeaders.set("Retry-After", "31")
-                sse("""{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0}}""")
+                stream {
+                    val usage = """{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0}}"""
+                    write("data: $usage\n\n$ending".toByteArray())
+                }
             },
         ).use { endpoint ->
             val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192) { "fake-token" }

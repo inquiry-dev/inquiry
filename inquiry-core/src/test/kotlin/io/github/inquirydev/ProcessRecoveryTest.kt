@@ -388,6 +388,44 @@ class ProcessRecoveryTest {
     }
 
     @Test(timeout = 30_000)
+    fun resumeAfterDiscardWaitsOnlyForTheRemainingRetryIntervalAndKeepsUsage() = runBlocking {
+        val (id, failedAt) = killWriter(directory.root, "retry")
+        var retriedAt = 0L
+        val inquiry = Inquiry(mapOf("test" to { ModelClient { _, emit ->
+            retriedAt = System.currentTimeMillis()
+            emit("Done")
+            TokenUsage(2, 3)
+        } }), directory.root.resolve("records"))
+        assertEquals("", inquiry.get(id)?.state?.value?.text)
+        // A fresh three-second delay here would exceed the original 4.5-second Task budget.
+        delay(2_000)
+        val result = requireNotNull(inquiry.resume(id)).awaitResult()
+        assertEquals(TaskResult.Completed("Done", emptyList(), emptyList(), 2, TokenUsage(3, 3)), result)
+        assertTrue("Retried at $retriedAt after failure at $failedAt", retriedAt >= failedAt.toLong() + 3_000)
+        val attempts = inquiry.traces.get(id)!!.spans.filter { it.operation == SpanOperation.Model }
+        assertEquals(listOf(TokenUsage(1, 0), TokenUsage(2, 3)), attempts.map { it.usage })
+    }
+
+    @Test(timeout = 30_000)
+    fun resumeAfterDiscardCannotRetryADeclinedHint() =
+        assertNoRetry("declined", TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure))
+
+    @Test(timeout = 30_000)
+    fun resumeAfterDiscardCannotOutliveTheTaskDeadline() = assertNoRetry("retry-timeout", TaskResult.LimitReached)
+
+    private fun assertNoRetry(scenario: String, expected: TaskResult) = runBlocking {
+        val (id) = killWriter(directory.root, scenario)
+        var calls = 0
+        val inquiry = Inquiry(mapOf("test" to { ModelClient { _, _ ->
+            calls++
+            TokenUsage(1, 1)
+        } }), directory.root.resolve("records"))
+        val result = requireNotNull(inquiry.resume(id)).awaitResult()
+        assertEquals(expected, result)
+        assertEquals(0, calls)
+    }
+
+    @Test(timeout = 30_000)
     fun anInterruptedModelCanRetryItsStepWithoutRunningABufferedCall() = runBlocking {
         val root = directory.root
         val (id) = killWriter(root, "model")
@@ -462,6 +500,29 @@ object RecoveryWriter {
         if (scenario == "network") {
             queueNetworkResume(root)
             return@runBlocking
+        }
+        if (scenario in setOf("retry", "declined", "retry-timeout")) {
+            val start = CompletableDeferred<Unit>()
+            var failedAt = 0L
+            val client = ModelClient { _, emit ->
+                start.await()
+                emit("Discard me")
+                failedAt = System.currentTimeMillis()
+                throw PartialModelResponseException(
+                    TokenUsage(1, 0), PartialModelResponseException.Reason.Incomplete,
+                    if (scenario == "declined") 31_000L else 3_000L,
+                )
+            }
+            val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+            val limits = TaskLimits(totalTimeoutMillis = if (scenario == "retry-timeout") 1_500 else 4_500)
+            val task = inquiry.submit(TaskRequest(scenario, "test", limits = limits))
+            launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                task.events.first { it is TaskEvent.Snapshot && it.text.isEmpty() }
+                println("ready ${task.id} $failedAt")
+                kotlin.system.exitProcess(0)
+            }
+            start.complete(Unit)
+            awaitCancellation()
         }
         val interrupted = CompletableDeferred<Unit>()
         val client = ToolModelClient { _, emit ->

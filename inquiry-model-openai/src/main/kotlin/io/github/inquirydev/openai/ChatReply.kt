@@ -130,8 +130,8 @@ internal class ChatReply(
 
     private suspend fun interrupted(pendingData: Boolean = false): Nothing {
         currentCoroutineContext().ensureActive()
-        if (started || pendingData) throw PartialModelResponseException(usage)
-        if (usage != null) {
+        if (started) throw PartialModelResponseException(usage)
+        if (pendingData || usage != null) {
             throw PartialModelResponseException(usage, PartialModelResponseException.Reason.Incomplete, retryAfterMillis)
         }
         throw RetryRequest(connectionFailure(), retryAfterMillis)
