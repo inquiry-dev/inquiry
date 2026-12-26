@@ -278,20 +278,34 @@ class ConsentedObservationTest {
 
                 inquiry.tools.hostUi.attach(host)
                 val expiring = inquiry.submit(request.copy(approvalTimeoutMillis = 4_000L))
-                openTarget()
-                showWindow(service, target, deliveryStatus, includeTree = false)
-                overlayLabel("Preparing Logistics read", expiring)
-                touch(overlayLabel("Grant for this task", expiring))
-                answerQuestion(expiring)
-                val expired = overlayLabel("Approve one read", expiring)
-                await { expiring.state.value.result != null }
-                assertFalse(expired.isAttachedToWindow)
-                touch(expired)
-                assertEquals(0, service.serviceInfo.eventTypes)
-                val expiredText = (expiring.state.value.result as TaskResult.Completed).text
-                assertTrue(expiredText.contains("rejected"))
-                assertFalse(expiredText.contains(deliveryStatus))
-                assertEquals(2, toolOutput.get())
+                try {
+                    openTarget()
+                    showWindow(service, target, deliveryStatus, includeTree = false)
+                    overlayLabel("Preparing Logistics read", expiring)
+                    touch(overlayLabel("Grant for this task", expiring))
+                    answerQuestion(expiring)
+                    val expired = overlayLabel("Approve one read", expiring)
+                    // The consent timeout runs on Dispatchers.Main, so only the looper's virtual clock expires it.
+                    assertNull(expiring.state.value.result)
+                    shadowOf(Looper.getMainLooper()).idleFor(4_000, TimeUnit.MILLISECONDS)
+                    await { expiring.state.value.result != null }
+                    assertFalse(expired.isAttachedToWindow)
+                    touch(expired)
+                    assertEquals(0, service.serviceInfo.eventTypes)
+                    val expiredText = (expiring.state.value.result as TaskResult.Completed).text
+                    assertTrue(expiredText.contains("rejected"))
+                    assertFalse(expiredText.contains(deliveryStatus))
+                    assertEquals(2, toolOutput.get())
+                } catch (failure: Throwable) {
+                    // The Task queue is process-wide: an unfinished Task would block every later test.
+                    runCatching {
+                        if (expiring.state.value.result == null) {
+                            runBlocking { inquiry.cancel(expiring.id) }
+                            await { expiring.state.value.result != null }
+                        }
+                    }.onFailure(failure::addSuppressed)
+                    throw failure
+                }
             } finally {
                 service.onDestroy()
             }
