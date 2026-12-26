@@ -25,22 +25,28 @@ internal object ShareDemo {
     fun models(): Map<String, () -> ModelClient> =
         if (enabled) mapOf(SHARE_DEMO_MODEL to ::model) else emptyMap()
 
+    fun reset(app: HostApplication) {
+        if (enabled && app.filesDir.resolve(asset).exists()) restoreSample(app)
+    }
+
+    private fun restoreSample(app: HostApplication) {
+        val staging = Files.createTempFile(app.filesDir.toPath(), "sample-", ".pdf")
+        try {
+            app.assets.open(asset).use { input ->
+                Files.newOutputStream(staging).use { input.copyTo(it) }
+            }
+            Files.move(staging, app.filesDir.resolve(asset).toPath(), ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(staging)
+        }
+    }
+
     fun install(app: HostApplication) {
         if (!enabled) return
         app.inquiry.tools.register(register, "Register the sample PDF in this Conversation.", """{"type":"object"}""") {
             val original = withContext(Dispatchers.IO) {
                 app.filesDir.resolve(asset).also { file ->
-                    if (!file.exists()) {
-                        val staging = Files.createTempFile(app.filesDir.toPath(), "sample-", ".pdf")
-                        try {
-                            app.assets.open(asset).use { input ->
-                                Files.newOutputStream(staging).use { input.copyTo(it) }
-                            }
-                            Files.move(staging, file.toPath(), ATOMIC_MOVE)
-                        } finally {
-                            Files.deleteIfExists(staging)
-                        }
-                    }
+                    if (!file.exists()) restoreSample(app)
                 }
             }
             Json.encodeToJsonElement(FileRef.serializer(),

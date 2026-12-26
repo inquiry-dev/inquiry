@@ -48,11 +48,15 @@ private val integrationProposal = object : HandoffProposal {
     override val modelExplanation: String? = null
 }
 
-private fun handoffResult(status: String, rejected: Boolean = false) = ToolResult(
+internal fun failedShare(reason: String) = handoffResult("failed", failure = reason)
+
+private fun handoffResult(status: String, rejected: Boolean = false, failure: String? = null) = ToolResult(
     buildJsonObject {
         put("status", status)
         put("candidates", JsonNull)
+        if (failure != null) put("reason", failure)
     },
+    error = failure,
     rejected = rejected,
 )
 
@@ -244,8 +248,13 @@ internal class UrlTools(
         val snapshot = SharedFile(context, files, ref, request.limits.maxSharedFileBytes)
         return try {
             val fields = snapshot.prepare()
-            Result(open(Handoff(action, action.intent().setType(ref.mimeType), fields, input), snapshot))
+            when (val status = open(Handoff(action, action.intent().setType(ref.mimeType), fields, input), snapshot)) {
+                UrlStatus.Failed -> throw ShareFailure("launch_failed")
+                UrlStatus.Rejected -> throw DataTransferRejected()
+                else -> Result(status)
+            }
         } catch (failure: ShareFailure) {
+            if (failure.status == UrlStatus.Failed) throw failure
             Result(failure.status, reason = failure.reason)
         } finally {
             snapshot.discardIfUndelivered()

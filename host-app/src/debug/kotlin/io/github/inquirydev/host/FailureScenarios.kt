@@ -382,6 +382,7 @@ internal fun resetFailureScenarioData(app: HostApplication) {
     FailureScenarioFakes.reset()
     app.reviewOnline.value = true
     app.notes.reset()
+    ShareDemo.reset(app)
     app.recovery.reset()
     runBlocking {
         app.inquiry.authorizations.list().forEach { app.inquiry.authorizations.revoke(it.id) }

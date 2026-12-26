@@ -46,11 +46,11 @@ module on.
 
 ## Resetting fixed data
 
-**Reset failure-scenario data** restores the fixed demo data every
-scenario starts from: the December notes, the recovery counter, the
-remembered approvals and Target App Grants, and the simulated connection
-(back online). Tasks that are already running are not cancelled by a
-reset; cancel them in the Inspector first if you want a clean queue.
+**Reset failure-scenario data** restores the December notes and the core
+demo’s sample PDF. It resets the recovery counter, clears remembered
+approvals and Target App Grants, and brings the simulated connection back
+online. Running Tasks continue. Cancel them in the Inspector first if you
+want a clean queue.
 
 ## Scenarios
 
@@ -128,10 +128,12 @@ continues saved work).
 2. The sample PDF is registered and `share_file` asks for approval. Before
    approving, replace the sample file (`inquiry-sample.pdf` in the Host
    App's files directory) with different content.
-3. Expected: the approval you are shown is for the registered version;
-   denying it hands off nothing and clears the unshared copy. Registering
-   again reviews the current file. A replaced document never silently
-   rides an old approval to a receiver.
+3. Tap **Allow once**. The share returns `unavailable` with reason
+   `source_changed`. The receiver stays closed and the pending copy is
+   discarded. The replacement remains on disk.
+4. Tap **Reset failure-scenario data** and repeat the scenario. The approval
+   preview should show the bundled PDF's original SHA-256. Reset replaces
+   only the demo sample and leaves other documents alone.
 
 ### Document invalidation after release (core variant)
 
