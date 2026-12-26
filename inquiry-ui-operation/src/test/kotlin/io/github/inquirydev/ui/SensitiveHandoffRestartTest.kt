@@ -18,11 +18,8 @@ import android.content.pm.Signature
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Looper
-import android.os.SystemClock
 import android.util.SparseArray
 import android.view.Display
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -334,7 +331,7 @@ class SensitiveHandoffRestartTest {
                         val previous = request.history.lastOrNull()
                         if (previous == null) {
                             emit(ModelOutput.Call(ToolCall("act-1", "operate_fixture",
-                                """{"action":"open_app","explanation":"$explanation"}""")))
+                                """{"action":"open_app","consequential":false,"explanation":"$explanation"}""")))
                         } else {
                             emit(ModelOutput.Text(previous.result.value.toString()))
                         }
@@ -396,8 +393,10 @@ class SensitiveHandoffRestartTest {
                         TokenUsage(1, 1)
                     }
                 }), recordDirectory = restartedDir)
+                // The service may not be ready on restart. A parked handoff must still wait for Continue.
+                val available = AtomicBoolean(false)
                 UiOperation.install(host, secondInquiry, "read_fixture", target, 0, "operate_fixture",
-                    emptySet()) { true }
+                    emptySet(), available::get)
 
                 // Reconnect by Task ID only: no automatic observation, polling or resumption.
                 val reconnected = requireNotNull(runBlockingSdk { secondInquiry.get(task.id) })
@@ -420,6 +419,7 @@ class SensitiveHandoffRestartTest {
 
                 // Continue while still sensitive: remain in handoff, still no model
                 // call, no observation release and no relaunch.
+                available.set(true)
                 val firstRequestId = resumed.state.value.pendingHostUi?.id
                 secondInquiry.tools.hostUi.attach(host)
                 showWindow(service, target, sensitive = true)
@@ -519,7 +519,7 @@ class SensitiveHandoffRestartTest {
         val inquiry = fixtureInquiry(host, target, records) { request, emit ->
             check(request.history.isEmpty())
             emit(ModelOutput.Call(ToolCall("old-launch", "operate_fixture",
-                """{"action":"open_app","explanation":"old launch preview"}""")))
+                """{"action":"open_app","consequential":false,"explanation":"old launch preview"}""")))
         }
         inquiry.tools.hostUi.attach(host)
         val task = inquiry.submit(fixtureRequest(target, setOf("operate_fixture")).copy(
@@ -549,7 +549,7 @@ class SensitiveHandoffRestartTest {
     }
 
     private fun typeCall(id: String, text: String) = ToolCall(
-        id, "operate_fixture", """{"action":"type","number":2,"text":"$text"}""",
+        id, "operate_fixture", """{"action":"type","consequential":false,"number":2,"text":"$text"}""",
     )
 
     private fun prepareType(target: ComponentName, service: ScreenObservationService, effects: AtomicInteger) {
@@ -620,29 +620,6 @@ class SensitiveHandoffRestartTest {
                 }
             }
         })
-    }
-
-    private fun touch(view: View) {
-        val now = SystemClock.uptimeMillis()
-        val pointer = MotionEvent.PointerProperties().apply {
-            id = 0
-            toolType = MotionEvent.TOOL_TYPE_FINGER
-        }
-        val coords = MotionEvent.PointerCoords().apply {
-            x = view.width / 2f
-            y = view.height / 2f
-            pressure = 1f
-            size = 1f
-        }
-        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)) {
-            val event = MotionEvent.obtain(now, now, action, 1, arrayOf(pointer), arrayOf(coords),
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-            try {
-                view.dispatchTouchEvent(event)
-            } finally {
-                event.recycle()
-            }
-        }
     }
 
     private fun installSyntheticTarget(activity: Activity): ComponentName {

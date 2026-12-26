@@ -13,6 +13,29 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** Shared by tool discovery and the checks immediately before a screen read or action. */
+internal class TargetScreenScope(
+    private val packageName: String,
+    val overlay: Boolean,
+    val screenshot: Boolean = false,
+) {
+    // Generic readers report out_of_scope at dispatch for a mismatched app.
+    fun canOffer(request: TaskRequest, name: String): Boolean =
+        if (overlay || screenshot) permits(request, name) else request.permitsIntegration(name)
+
+    fun permits(request: TaskRequest, name: String): Boolean {
+        if (!request.permitsIntegration(name)) return false
+        if (overlay && request.integrations?.contains(name) != true) return false
+        val allowed = request.allowedApps?.contains(packageName)
+        val selected = request.targetApps[name]
+        return if (overlay || screenshot) {
+            allowed == true && selected == packageName
+        } else {
+            allowed != false && (selected == null || selected == packageName)
+        }
+    }
+}
+
 internal class TargetAppReader(
     private val context: Context,
     private val authorizations: Authorizations,
@@ -23,19 +46,17 @@ internal class TargetAppReader(
     private val logistics: SdkLogisticsReader? = null,
     private val awaitRead: suspend () -> (suspend () -> CheckedTargetAppScreen)? = { null },
 ) {
-    private val usesOverlay = logistics != null
+    private val screenScope = TargetScreenScope(component.packageName, overlay = logistics != null, screenshot = screenshot)
 
     @JvmSynthetic
     fun register(tools: HostTools, description: String) {
         tools.registerTargetAppReader(
-            name, description, available,
-            imageTargetPackage = component.packageName.takeIf { screenshot },
-            explanation = usesOverlay,
+            name, description, available, screenScope,
         ) { arguments ->
             val reason = arguments["explanation"] as? JsonPrimitive
             when {
                 arguments.isEmpty() -> observe(null)
-                usesOverlay && arguments.size == 1 && reason?.isString == true -> observe(reason.content)
+                screenScope.overlay && arguments.size == 1 && reason?.isString == true -> observe(reason.content)
                 else -> status("invalid_arguments")
             }
         }
@@ -47,18 +68,13 @@ internal class TargetAppReader(
         val request = task.initial.request
         val targetPackage = component.packageName
         val resumed = call.sensitiveResume
-        if (!request.permitsIntegration(name) || request.allowedApps?.contains(targetPackage) == false ||
-            request.targetApps[name]?.let { it != targetPackage } == true ||
-            ((usesOverlay || screenshot) && (request.allowedApps?.contains(targetPackage) != true ||
-                request.targetApps[name] != targetPackage)) ||
-            (usesOverlay && request.integrations?.contains(name) != true)
-        ) return status("out_of_scope")
+        if (!screenScope.permits(request, name)) return status("out_of_scope")
         if (resumed == null && !available()) return status("unavailable")
-        val target = installedTarget() ?: return status("unavailable")
+        val target = context.installedTarget(component) ?: return status("unavailable")
         if (resumed != null && resumed.targetPackage != targetPackage) return status("out_of_scope")
         val host = context.applicationInfo.loadLabel(context.packageManager).toString()
         val consent = TargetAppReadConsent(host, target.label, targetPackage, request.instruction, explanation)
-        fun targetIsCurrent() = available() && target.identity == installedTarget()?.identity
+        fun targetIsCurrent() = available() && target.identity == context.installedTarget(component)?.identity
         val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
 
         suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
@@ -75,7 +91,7 @@ internal class TargetAppReader(
                 notifyTargetForeground(context, task.id, "Inquiry screen reading is paused. Return to review it.", returnTo)
             }
             return call.screenHandoffPrompt(
-                kind, if (usesOverlay) notify else null,
+                kind, if (screenScope.overlay) notify else null,
                 category = pause?.code ?: reason.code, targetPackage = targetPackage,
                 resumeInHandoff = pause == null,
             ) { activity, reply ->
@@ -108,21 +124,21 @@ internal class TargetAppReader(
             }
         }
 
-        if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) {
+        if (!screenScope.overlay && !authorizations.allowsTargetApp(target, task.id)) {
             val scope = withTimeoutOrNull(request.approvalTimeoutMillis) {
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, { {} }) { activity, reply ->
                     grantTargetApp(activity, host, null, target, reply)
                 }.value
             } ?: return status("rejected")
-            if (target.identity != installedTarget()?.identity) return status("unavailable")
+            if (target.identity != context.installedTarget(component)?.identity) return status("unavailable")
             authorizations.rememberTargetApp(target, scope, task.id, name)
         }
 
         while (true) {
             if (!targetIsCurrent()) return status("unavailable")
-            if (!usesOverlay && !authorizations.allowsTargetApp(target, task.id)) return status("rejected")
+            if (!screenScope.overlay && !authorizations.allowsTargetApp(target, task.id)) return status("rejected")
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
-                confirmTargetAppRead(activity, host, target, screenshot, usesOverlay, reply)
+                confirmTargetAppRead(activity, host, target, screenshot, screenScope.overlay, reply)
             }
             if (confirm.value == null) return status("cancelled")
             if (!targetIsCurrent()) return status("unavailable")
@@ -146,20 +162,20 @@ internal class TargetAppReader(
         }
     }
 
-    private fun installedTarget(): UrlCandidate? {
-        val manager = context.packageManager
-        val activity = try {
-            manager.getActivityInfo(component, 0)
-        } catch (_: PackageManager.NameNotFoundException) {
-            return null
-        }
-        val app = activity.applicationInfo ?: return null
-        if (!activity.enabled || !app.enabled || app.flags and ApplicationInfo.FLAG_SUSPENDED != 0) return null
-        val info = packageInfo(manager, activity.packageName) ?: return null
-        return targetCandidate(manager, activity, info)
-    }
-
     private fun status(value: String) = buildJsonObject { put("status", value) }
+}
+
+internal fun Context.installedTarget(component: ComponentName): UrlCandidate? {
+    val manager = packageManager
+    val activity = try {
+        manager.getActivityInfo(component, 0)
+    } catch (_: PackageManager.NameNotFoundException) {
+        return null
+    }
+    val app = activity.applicationInfo ?: return null
+    if (!activity.enabled || !app.enabled || app.flags and ApplicationInfo.FLAG_SUSPENDED != 0) return null
+    val info = packageInfo(manager, activity.packageName) ?: return null
+    return targetCandidate(manager, activity, info)
 }
 
 internal enum class UiOperationPause(val code: String, val explanation: String) {
