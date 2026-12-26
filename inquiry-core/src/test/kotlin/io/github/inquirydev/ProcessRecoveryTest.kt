@@ -8,10 +8,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -224,6 +226,27 @@ class ProcessRecoveryTest {
         val resumed = requireNotNull(inquiry.resume(id))
         assertTrue(resumed.awaitResult() is TaskResult.Completed)
         assertFalse(root.resolve("counter").exists())
+    }
+
+    @Test(timeout = 30_000)
+    fun anOrdinaryApprovalCannotRestartTheTotalTimeoutAfterProcessDeath() = runBlocking {
+        val root = directory.root
+        val (id) = killWriter(root, "deadline")
+        val inquiry = Inquiry(mapOf("test" to { ToolModelClient { _, _ -> TokenUsage(1, 2) } }), root.resolve("records"))
+        inquiry.tools.register("count", "Increment the counter", "{}", Approval.Required) {
+            increment(root)
+            null
+        }
+        assertTrue(requireNotNull(inquiry.record(id)).pendingApproval != null)
+        val task = requireNotNull(inquiry.resume(id))
+        try {
+            // At least 2.4 seconds of the four-second budget elapsed in the writer.
+            assertEquals(TaskResult.LimitReached, withTimeoutOrNull(2_800) { task.awaitResult() })
+            assertNull(task.state.value.pendingApproval)
+            assertFalse(root.resolve("counter").exists())
+        } finally {
+            inquiry.cancel(id)
+        }
     }
 
     @Test(timeout = 30_000)
@@ -442,6 +465,7 @@ object RecoveryWriter {
         }
         val interrupted = CompletableDeferred<Unit>()
         val client = ToolModelClient { _, emit ->
+            if (scenario == "deadline") delay(2_400)
             if (scenario == "question") {
                 emit(ModelOutput.Call(ToolCall("question-1", "ask_user", """{"prompt":"Which day?"}""")))
             }
@@ -455,14 +479,15 @@ object RecoveryWriter {
             TokenUsage(1, 2)
         }
         val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
-        val approval = if (scenario == "approval" || scenario == "reject") Approval.Required else Approval.None
+        val approval = if (scenario in setOf("approval", "reject", "deadline")) Approval.Required else Approval.None
         inquiry.tools.register("count", "Increment the counter", "{}", approval) {
             increment(root)
             interrupted.complete(Unit)
             awaitCancellation()
         }
         val disabled = if (scenario == "question") setOf("count") else emptySet()
-        val task = inquiry.submit(TaskRequest(scenario, "test", disabledHostTools = disabled))
+        val limits = if (scenario == "deadline") TaskLimits(totalTimeoutMillis = 4_000) else TaskLimits()
+        val task = inquiry.submit(TaskRequest(scenario, "test", disabledHostTools = disabled, limits = limits))
         when (scenario) {
             "reject" -> {
                 val request = requireNotNull(task.state.first { it.pendingApproval != null }.pendingApproval)
@@ -475,7 +500,10 @@ object RecoveryWriter {
                 task.respond(request.id, ApprovalDecision.Reject)
                 awaitCancellation()
             }
-            "approval" -> task.state.first { it.pendingApproval != null }
+            "approval", "deadline" -> {
+                val state = task.state.first { it.pendingApproval != null || it.result != null }
+                check(state.pendingApproval != null)
+            }
             "question" -> task.state.first { it.pendingQuestion != null }
             else -> interrupted.await()
         }

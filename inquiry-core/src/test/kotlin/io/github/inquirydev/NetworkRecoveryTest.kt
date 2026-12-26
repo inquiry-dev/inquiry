@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -23,6 +24,26 @@ import org.junit.rules.TemporaryFolder
 
 class NetworkRecoveryTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test(timeout = 10_000)
+    fun timeParkedAfterNetworkExpiryDoesNotSpendTheRemainingRunBudget() = runBlocking {
+        val online = MutableStateFlow(false)
+        val client = NetworkModelClient { _, emit ->
+            emit("Online")
+            TokenUsage(1, 1)
+        }
+        val inquiry = Inquiry(mapOf("remote" to { client }), directory.root, online)
+        val limits = TaskLimits(totalTimeoutMillis = 2_000, networkWaitTimeoutMillis = 100)
+        val task = inquiry.submit(TaskRequest("Review", "remote", limits = limits))
+        val state = task.state.first { it.pauseReason != null || it.result != null }
+        assertEquals(TaskPauseReason.NetworkTimeout, state.pauseReason)
+        val remaining = requireNotNull(inquiry.record(task.id)?.networkCheckpoint?.remainingRunMillis)
+        assertTrue(remaining in 1 until 2_000L)
+        delay(2_100)
+        online.value = true
+        assertSame(task, inquiry.resume(task.id))
+        assertEquals("Online", (task.awaitResult() as TaskResult.Completed).text)
+    }
 
     @Test(timeout = 10_000)
     fun aMissingModelClosesTheTraceOfAParkedTaskInTheSameProcess() = runBlocking {

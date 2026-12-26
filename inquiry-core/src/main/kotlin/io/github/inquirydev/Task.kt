@@ -1189,13 +1189,17 @@ class TaskHandle internal constructor(
             queueOrder = null, pendingNetworkWait = next.pendingNetworkWait, networkCheckpoint = network,
         )
         val remaining = remainingRunTime?.invoke()
-        val updated = if (remaining != null && (progress.sensitiveHandoff != null || progress.runDeadlineEpochMillis != null)) {
-            progress.copy(
+        val updated = when {
+            // A network timeout parks the Task and releases the queue. Only its unspent
+            // budget carries forward, with a fresh deadline once execution starts again.
+            network != null -> progress.copy(remainingRunMillis = network.remainingRunMillis, runDeadlineEpochMillis = null)
+            remaining != null -> progress.copy(
                 remainingRunMillis = remaining,
                 runDeadlineEpochMillis = progress.runDeadlineEpochMillis
                     ?: deadlineAfter(System.currentTimeMillis(), remaining),
             )
-        } else progress
+            else -> progress
+        }
         checkNotNull(records).save(record, if (next.result == null) updated else null)
         checkpoint = updated
     }
@@ -1252,7 +1256,7 @@ class TaskHandle internal constructor(
     internal suspend fun park(checkpoint: NetworkCheckpoint) = mutate {
         val reason = TaskPauseReason.NetworkTimeout
         val paused = current.copy(pendingNetworkWait = null, pauseReason = reason)
-        save(paused, this.checkpoint.copy(remainingRunMillis = checkpoint.remainingRunMillis), checkpoint)
+        save(paused, network = checkpoint)
         authorizations.endTask(id)
         trace.park()
         deliver(paused, TaskEvent.Paused(reason, paused.step))
