@@ -726,17 +726,18 @@ object RealToolComparison {
         inquiry.tools.registerScreen(READ_TOOL, "Read the numbered controls and rows on the current logistics screen.",
             """{"type":"object","properties":{},"additionalProperties":false}""") { env.readResult() }
         inquiry.tools.registerScreen(OPERATE_TOOL,
-            "Navigate the synthetic Logistics app. Only the latest screen is visible. " +
-                "Use open_app once at the start. To open an order, click its numbered button in the filtered list. " +
-                "From the order detail, use back once to see the filtered list again. " +
-                "Then report all IDs from the restored list without opening another order.",
+            "Navigate synthetic Logistics using the latest numbered screen only. Use open_app once to start. " +
+                "Search by typing in the search field with submit_number set to the Search button number. " +
+                "Typing alone does not filter the list. Check the returned rows before clicking the first matching order. " +
+                "An order detail hides the list. Use back once to restore it and report every matching ID " +
+                "from that list without reopening the order.",
             """{"type":"object","properties":{
               "action":{"type":"string","enum":["open_app","click","type","back"],
-                "description":"open_app always goes to the app home screen. click opens the numbered control or order. type enters search text. back returns from order details to the filtered list."},
+                "description":"open_app always goes to the app home screen. click opens the numbered control or order. type edits the field and submits only if submit_number is supplied. back returns from order details to the filtered list."},
               "consequential":{"type":"boolean","description":"Whether this action has hard-to-undo consequences"},
               "number":{"type":"integer","description":"Number of the latest visible control for click or type"},
               "text":{"type":"string","description":"Text to enter for type"},
-              "submit_number":{"type":"integer","description":"Optional submit button number to click after type"},
+              "submit_number":{"type":"integer","description":"For type, use the Search button number to run the search. If omitted, click Search separately before using the results."},
               "explanation":{"type":"string","description":"Optional reason for this action"}
             },"required":["action","consequential"],"additionalProperties":false}""") { args -> env.operateResult(args) }
         val scenario = ComparisonScenarios.all.single { it.id == "T5" }

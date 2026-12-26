@@ -67,6 +67,25 @@ class LiveFullPathWiringTest {
     }
 
     @Test(timeout = 60_000)
+    fun typingNeedsAnExplicitSubmitBeforeOpeningTheFirstRow() = runBlocking {
+        FakeServer().use { server ->
+            orderActions.take(2).forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
+            server.enqueueSse(toolCallSse(OPERATE,
+                """{"action":"type","consequential":false,"number":2,"text":"Not delivered"}"""))
+            server.enqueueSse(toolCallSse(OPERATE, """{"action":"click","consequential":false,"number":3}"""))
+            orderActions.takeLast(2).forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
+            server.enqueueSse(textSse("B24 and D42"))
+            val outcome = runT5(server)
+            val results = outcome.actualToolResults
+            assertTrue("A17" in results[2] && "C31" in results[2])
+            assertFalse("A17" in results[3] || "C31" in results[3])
+            assertTrue("B24" in results[4] && "D42" !in results[4])
+            assertTrue("B24" in results[5] && "D42" in results[5])
+            assertEquals(emptyList<String>(), outcome.differences)
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun reopeningTheAppDoesNotCountAsOpeningAnOrderEvenWithTheRightIds() = runBlocking {
         FakeServer().use { server ->
             for (action in orderActions.take(3) + orderActions.first()) {
