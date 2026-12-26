@@ -77,10 +77,17 @@ class ScreenSafetyTest {
         val field = entry(1, "Search orders", id = "fixture_search", editable = true, type = "EditText")
         val afterType = field.copy(label = "B24", subtreeTexts = listOf("B24"))
         assertTrue(ScreenActions.identityMatchesTypeTarget(field, afterType))
+        assertFalse(ScreenActions.identityMatchesTypeTarget(field, afterType.copy(number = 2)))
         assertFalse(ScreenActions.identityMatchesTypeTarget(field, afterType.copy(id = "fixture_other")))
         assertFalse(ScreenActions.identityMatchesTypeTarget(field, afterType.copy(editable = false)))
         assertFalse(ScreenActions.identityMatchesTypeTarget(field, afterType.copy(sensitive = true)))
         assertFalse(ScreenActions.identityMatchesTypeTarget(field, afterType.copy(enabled = false)))
+    }
+
+    @Test fun missingOrDifferentApprovedAddressIsNeverFresh() {
+        val current = entry(2, "Search", clickable = true)
+        assertTrue(ScreenActions.isStale(null, listOf(current), 2))
+        assertTrue(ScreenActions.isStale(current.copy(number = 1), listOf(current), 2))
     }
 
     @Test fun numberedTextReturnsRawEnteredTextOnlyForEditableNumberedNode() {

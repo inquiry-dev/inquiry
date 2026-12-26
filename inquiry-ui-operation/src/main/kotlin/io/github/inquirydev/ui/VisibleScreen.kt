@@ -47,21 +47,34 @@ internal data class Observation(
 )
 
 internal object VisibleScreen {
-    fun observe(root: VisibleNode, targetPackage: String, appLabel: String, forScreenshot: Boolean = false): Observation {
+    fun observe(
+        root: VisibleNode,
+        targetPackage: String,
+        appLabel: String,
+        forScreenshot: Boolean = false,
+        operation: Operation? = null,
+    ): Observation {
         val lines = mutableListOf<String>()
         val markers = mutableListOf<ScreenMarker>()
         val entries = mutableListOf<ScreenEntry>()
+        val chain = mutableListOf<VisibleNode>()
+        val address = mutableListOf<NodeAddress>()
+        var receiver: VisibleNode? = null
+        var entered: String? = null
         var visited = 0
         var hasVisibleDetail = false
         var unreadableScreen = false
 
-        fun visit(node: VisibleNode, depth: Int, indentation: Int): List<String> {
+        fun visit(node: VisibleNode, depth: Int, indentation: Int, indexInParent: Int): List<String> {
             if (!node.inTargetWindow) throw Stop("unexpected_screen")
             if (node.protectedWindow) throw Stop("waiting_for_user", "protected_window")
             if (!node.visible) return emptyList()
             if (++visited > 128 || depth > 24) throw Stop("unreadable")
             if (node.sensitive) throw Stop("waiting_for_user", "protected_input")
 
+            chain += node
+            address += NodeAddress(indexInParent, node.id, node.type, node.enabled, node.clickable,
+                node.longClickable, node.editable, node.scrollable)
             val text = node.text
             val description = node.description
             val hint = node.hint
@@ -80,10 +93,14 @@ internal object VisibleScreen {
                 val enabled = if (node.enabled) "enabled" else "disabled"
                 val states = listOfNotNull(enabled, displayText(state)).joinToString(", ")
                 val number = lines.size + 1
+                if (operation != null) {
+                    if (number == operation.number) receiver = chain.receiver(operation.kind)
+                    if (number == operation.readbackNumber && node.editable) entered = text
+                }
                 lines += "  ".repeat(indentation) + "$number $type: $label [$states]"
                 entryIndex = entries.size
                 entries += ScreenEntry(number, type, label, node.id?.substringAfterLast('/'), node.enabled,
-                    node.clickable, node.longClickable, node.editable, node.scrollable, ownTexts)
+                    node.clickable, node.longClickable, node.editable, node.scrollable, ownTexts, address = address.toList())
                 // Verified visible bounds for display outline only (never for acting);
                 // absent/empty bounds stay null and the outline keeps the whole window.
                 entries[entryIndex] = entries[entryIndex].apply {
@@ -99,7 +116,12 @@ internal object VisibleScreen {
             val subtree = ownTexts.toMutableList()
             for (index in 0 until node.childCount) {
                 val child = node.child(index) ?: throw Stop("unreadable")
-                child.use { subtree += visit(it, depth + 1, childIndent) }
+                try {
+                    subtree += visit(child, depth + 1, childIndent, index)
+                } finally {
+                    // Only the selected receiver (possibly an ancestor) survives its subtree.
+                    if (child !== receiver) child.close()
+                }
             }
             if (entryIndex >= 0) {
                 // copy() drops body properties, so carry the display bounds across explicitly.
@@ -107,11 +129,13 @@ internal object VisibleScreen {
                 entries[entryIndex] = previous.copy(subtreeTexts = subtree)
                     .apply { screenBounds = previous.screenBounds }
             }
+            chain.removeAt(chain.lastIndex)
+            address.removeAt(address.lastIndex)
             return subtree
         }
 
         return try {
-            visit(root, 0, 0)
+            visit(root, 0, 0, 0)
             when {
                 unreadableScreen && !forScreenshot -> Observation("unreadable")
                 lines.isEmpty() -> Observation("unexpected_screen")
@@ -120,19 +144,34 @@ internal object VisibleScreen {
                     val name = displayText(appLabel) ?: targetPackage
                     Observation("observed", app = targetPackage,
                         tree = "$name ($targetPackage)\n" + lines.joinToString("\n"),
-                        entries = entries, markers = markers, imageOnly = unreadableScreen)
+                        entries = entries, markers = markers, imageOnly = unreadableScreen).also {
+                        if (!forScreenshot) operation?.onChecked(it, receiver, entered)
+                    }
                 }
             }
         } catch (stop: Stop) {
             Observation(stop.status, stop.reason, targetPackage.takeIf { stop.reason != null })
+        } finally {
+            if (receiver !== root) receiver?.close()
         }
     }
 
-    /**
-     * Perform [kind] on the node numbered [number] in a fresh traversal with the same numbering
-     * as [observe]. Clicks and scrolls may land on a capable ancestor; typing requires the
-     * numbered node itself to be editable. Returns whether the system accepted the action.
-     */
+    /** A node is borrowed only inside [onChecked], after the entire tree has passed inspection. */
+    class Operation(
+        val number: Int?,
+        val kind: UiActionKind,
+        val readbackNumber: Int? = null,
+        val onChecked: (Observation, VisibleNode?, String?) -> Unit,
+    )
+
+    private fun List<VisibleNode>.receiver(kind: UiActionKind): VisibleNode? = when (kind) {
+        UiActionKind.Click -> lastOrNull { it.clickable }
+        UiActionKind.LongClick -> lastOrNull { it.longClickable }
+        UiActionKind.Type -> last().takeIf { it.editable }
+        UiActionKind.ScrollForward, UiActionKind.ScrollBackward -> lastOrNull { it.scrollable }
+        else -> null
+    }
+
     fun perform(
         root: VisibleNode,
         targetPackage: String,
@@ -141,83 +180,18 @@ internal object VisibleScreen {
         kind: UiActionKind,
         text: String?,
     ): Boolean {
-        var visited = 0
-        var counter = 0
-        val chain = mutableListOf<VisibleNode>()
-        var result = false
-        var done = false
-
-        fun visit(node: VisibleNode, depth: Int): Boolean {
-            if (done) return true
-            if (!node.inTargetWindow || node.protectedWindow || !node.visible) return false
-            if (++visited > 128 || depth > 24) return false
-            if (node.sensitive) return false
-            val reason = sensitiveRole(node.id?.substringAfterLast('/'), node.text, node.description, node.hint, node.state)
-            if (reason != null) return false
-            chain += node
-            val label = sequenceOf(node.text, node.description).mapNotNull(::displayText).firstOrNull()
-                ?: if (node.editable) displayText(node.hint) else null
-            var found: Boolean? = null
-            if (label != null && ++counter == number) {
-                found = when (kind) {
-                    UiActionKind.Click -> chain.asReversed().firstOrNull { it.clickable }?.perform(kind, text) ?: false
-                    UiActionKind.LongClick -> chain.asReversed().firstOrNull { it.longClickable }?.perform(kind, text) ?: false
-                    UiActionKind.Type -> if (node.editable) node.perform(kind, text) else false
-                    UiActionKind.ScrollForward, UiActionKind.ScrollBackward ->
-                        chain.asReversed().firstOrNull { it.scrollable }?.perform(kind, text) ?: false
-                    else -> false
-                }
-                result = found
-                done = true
-            }
-            if (!done) {
-                for (index in 0 until node.childCount) {
-                    val child = node.child(index) ?: continue
-                    val childFound = child.use { visit(it, depth + 1) }
-                    if (childFound) break
-                }
-            }
-            chain.removeAt(chain.lastIndex)
-            return done
-        }
-        visit(root, 0)
-        return result
+        var accepted = false
+        observe(root, targetPackage, appLabel, operation = Operation(number, kind) { _, node, _ ->
+            accepted = node?.perform(kind, text) == true
+        })
+        return accepted
     }
 
-    /**
-     * Raw text currently entered in the numbered node, using the same numbering as [observe].
-     * Returns null unless that exact node is still an editable, non-sensitive target, so a
-     * changed or sensitive field can never be mistaken for the approved input target.
-     */
     fun numberedText(root: VisibleNode, number: Int): String? {
-        var visited = 0
-        var counter = 0
-        var found = false
         var result: String? = null
-
-        fun visit(node: VisibleNode, depth: Int): Boolean {
-            if (found) return true
-            if (!node.inTargetWindow || node.protectedWindow || !node.visible) return false
-            if (++visited > 128 || depth > 24) return false
-            if (node.sensitive) return false
-            if (sensitiveRole(node.id?.substringAfterLast('/'), node.text, node.description, node.hint, node.state) != null) {
-                return false
-            }
-            val label = sequenceOf(node.text, node.description).mapNotNull(::displayText).firstOrNull()
-                ?: if (node.editable) displayText(node.hint) else null
-            if (label != null && ++counter == number) {
-                found = true
-                result = if (node.editable) node.text else null
-                return true
-            }
-            for (index in 0 until node.childCount) {
-                val child = node.child(index) ?: continue
-                val childFound = child.use { visit(it, depth + 1) }
-                if (childFound) break
-            }
-            return found
-        }
-        visit(root, 0)
+        observe(root, "", "", operation = Operation(null, UiActionKind.Type, number) { _, _, entered ->
+            result = entered
+        })
         return result
     }
 

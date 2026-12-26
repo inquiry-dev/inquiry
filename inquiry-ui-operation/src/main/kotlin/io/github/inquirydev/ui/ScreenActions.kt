@@ -8,6 +8,18 @@ import io.github.inquirydev.UiActionKind
 import java.text.Normalizer
 import java.util.Locale
 
+/** Includes unnumbered ancestors because one of them may actually receive a click or scroll. */
+internal data class NodeAddress(
+    val indexInParent: Int,
+    val id: String?,
+    val type: String,
+    val enabled: Boolean,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val editable: Boolean,
+    val scrollable: Boolean,
+)
+
 /** One numbered, actionable line of the latest observed tree. */
 internal data class ScreenEntry(
     val number: Int,
@@ -21,6 +33,7 @@ internal data class ScreenEntry(
     val scrollable: Boolean,
     val subtreeTexts: List<String>,
     val sensitive: Boolean = false,
+    val address: List<NodeAddress> = emptyList(),
 ) {
     /**
      * Verified visible bounds of this entry, captured at observation time for display
@@ -98,7 +111,7 @@ internal object ScreenActions {
      * coincidental renumbering after a screen change is never silently accepted.
      */
     fun isStale(expected: ScreenEntry?, current: List<ScreenEntry>, number: Int): Boolean {
-        if (expected == null) return current.none { it.number == number }
+        if (expected == null || expected.number != number) return true
         val now = current.firstOrNull { it.number == number } ?: return true
         return now != expected
     }
@@ -131,7 +144,8 @@ internal object ScreenActions {
      * to the entered text, so identity compares type, id and capability/state traits only.
      */
     fun identityMatchesTypeTarget(expected: ScreenEntry, now: ScreenEntry): Boolean =
-        now.type == expected.type && now.id == expected.id && now.editable == expected.editable &&
+        now.number == expected.number && now.address == expected.address &&
+            now.type == expected.type && now.id == expected.id && now.editable == expected.editable &&
             now.enabled == expected.enabled && now.clickable == expected.clickable &&
             now.longClickable == expected.longClickable && now.scrollable == expected.scrollable &&
             now.sensitive == expected.sensitive && !now.sensitive && now.editable
