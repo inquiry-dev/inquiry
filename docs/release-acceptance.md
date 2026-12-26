@@ -24,7 +24,8 @@ A successful build is not store approval. Nothing was published.
 Run date 2026-12-26. All artifacts and checks use the product and test tree of
 commit `f53a5bdf419553757aa78e3204a186937e0254a7`, on branch
 `t3/release-candidate-acceptance`. The commit that adds this report changes
-documentation only. Version `0.1.0-local`.
+documentation only. Version `0.1.0-local`. The device tests were repeated with
+APKs rebuilt from a later, documentation-only commit.
 
 Environment: Windows 11, JBR 21.0.11, Gradle 9.7.1, AGP 9.2.0, Android SDK 37,
 build tools 36.0.0, NDK 25.2.9519653, CMake 3.22.1 for Android and 4.4.0-rc2
@@ -81,8 +82,8 @@ comparison harness.
 
 | Item | Result | Environment and scope |
 | --- | --- | --- |
-| Source unit tests | **Unstable**: 852 tests passed in one full run, not in two others | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. 66 skips are credential-gated live tests. See [Unit test stability](#unit-test-stability). |
-| Host tests against published AARs | Pass on isolated rerun | Robolectric. First run, in parallel with other load: 530 tests, 7 failures, all in Full, most of them wait timeouts. Full rerun alone: 126 tests, 0 failures, 12 skipped. Treat these tests as sensitive to load. |
+| Source unit tests | **Unstable**: 852 tests passed in two full runs, not in two others | JVM and Robolectric: Core debug and release, both model adapters, UI Operation, Screenshot, four Host variants. 66 skips are credential-gated live tests. See [Unit test stability](#unit-test-stability). |
+| Host tests against published AARs | Pass on isolated rerun | Robolectric. First run, in parallel with other load: 530 tests, 7 failures, all in Full, most of them wait timeouts. Full rerun alone: 126 tests, 0 failures, 12 skipped. Two later runs of all four variants: 530 tests, 0 failures. Treat these tests as sensitive to load. |
 | Online and offline intake | Pass | Fresh consumer projects, BOM and explicit versions, over loopback HTTP and from the extracted ZIP with Gradle offline and a warm third-party cache. Remote HTTPS delivery: unverified. |
 | Packaging matrix | Pass | Real AARs: 3 positive builds, 14 expected failures (Play violations, undeclared NON_PLAY, mixed versions, low minSdk, unsupported or missing ABI filters, missing manifest placeholder). Synthetic policy fixtures: 9 cases. |
 | Published native loading | Pass at 4 KiB | The four consumer APKs installed and loaded their expected classes and native libraries. |
@@ -104,15 +105,16 @@ comparison harness.
 
 ### Unit test stability
 
-Three full runs of the same code on one machine:
+Four full runs of the same code on one machine:
 
 | Run | Result |
 | --- | --- |
 | 1 | 852 tests, 0 failures, 66 skipped. |
 | 2 | Did not finish. In the Automation variant `BackgroundReviewTest.fileBackedToolWaitsForAScreenAndKeepsItsTraceAndDeadlines` failed with `Tool timed out`, then `HostAppTest.scriptedSearchUsesTheRegisteredToolAndOnlyMatchingNotesFromTheDemoWeek` waited on its Task with no CPU use until it was stopped after more than an hour. |
 | 3 | 852 tests, 7 failures, all in the Automation variant: four in `TaskInspectorTest`, three in `UrlOpenTest`, all waits that timed out. Two were `TaskQueue.cancel` not returning within 5 s. |
+| 4 | 852 tests, 0 failures, 66 skipped. |
 
-The Automation variant run alone afterwards passed: 148 tests, 0 failures, 18
+The Automation variant run alone after run 3 passed: 148 tests, 0 failures, 18
 skipped. The cause is unknown. Load on the machine is one possibility; a real
 defect in Task completion or cancellation is not ruled out.
 
@@ -124,7 +126,7 @@ refused. Robolectric covers the boundary and cleanup.
 
 `SharedFileGrantDeviceTest` fails: after
 `revokeUriPermission(receiverPackage, uri, ...)`, the receiver could still read
-the approved copy. It failed the same way in four runs. With
+the approved copy. It failed in all five runs. With
 `revokeUriPermission(uri, ...)`, which revokes from every package, the receiver
 was refused. Likely cause: on this image the per-package call leaves the grant
 attached to the launched activity. The SDK makes neither call. The test was
@@ -158,14 +160,14 @@ Google Play services present, emulator only.
 | Emulator | Runs | Result |
 | --- | ---: | --- |
 | 4 cores, 2 GB (AVD default) | 4 | All failed. The first check exceeded the 8 s limit, the SDK disabled screenshots for the session and released no image. |
-| 8 cores, 4 GB | 2 | 13 of 13 synthetic cases passed, 6 of 6 sensitive cases blocked, fault checks passed. |
+| 6 cores, 4 GB (8 requested; the emulator caps at 6) | 4 | 13 of 13 synthetic cases passed, 6 of 6 sensitive cases blocked, fault checks passed. |
 
-| Measure (8-core runs) | Observed | Engineering target |
+| Measure (6-core runs) | Observed | Engineering target |
 | --- | --- | --- |
-| First usable check | 2,817 and 3,411 ms | ≤ 3,000 ms (one run over) |
-| Warm P95, 30 checks | 1,554 and 1,506 ms | ≤ 2,000 ms |
-| Extra process memory | about 175 and 174 MB | ≤ 150 MB (over) |
-| Forced timeout | 8,002 to 8,028 ms in all six runs | 8 s |
+| First usable check | 2,759 to 3,411 ms | ≤ 3,000 ms (two of four over) |
+| Warm P95, 30 checks | 1,506 to 1,906 ms | ≤ 2,000 ms |
+| Extra process memory | about 163 to 175 MB | ≤ 150 MB (over) |
+| Forced timeout | 8,002 to 8,063 ms in all eight runs | 8 s |
 | APK growth, arm64-v8a release | 19,294,810 bytes | ≤ 20 MB |
 
 The 4-core result fails closed, but it shows that slow hardware loses the
