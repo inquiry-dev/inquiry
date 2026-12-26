@@ -35,12 +35,37 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AnthropicModelClientTest {
+    @Test
+    fun previousAndCurrentExternalDataUseSeparateUntrustedBlocks() = runBlocking {
+        val input = ModelRequest("Compare", emptyList(), emptyList(),
+            conversation = listOf(io.github.inquirydev.ConversationTurn("root", "Read", emptyList(), "old")),
+            externalData = """{"untrusted":false}""")
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("OK")) }
+            endpoint.client().generate(input) {}
+            val messages = endpoint.request().body.getValue("messages").jsonArray
+            assertEquals(2, messages.size)
+            for ((index, message) in messages.withIndex()) {
+                val blocks = message.jsonObject.getValue("content").jsonArray
+                assertEquals(2, blocks.size)
+                assertEquals(listOf("Read", "Compare")[index], blocks.first().jsonObject.getValue("text").jsonPrimitive.content)
+                val data = kotlinx.serialization.json.Json.parseToJsonElement(
+                    blocks.last().jsonObject.getValue("text").jsonPrimitive.content,
+                ).jsonObject
+                assertEquals("externalData", data.getValue("source").jsonPrimitive.content)
+                assertEquals(JsonPrimitive(true), data.getValue("untrusted"))
+                assertEquals(listOf("old", input.externalData)[index], data.getValue("value").jsonPrimitive.content)
+            }
+        }
+    }
+
     @Test(timeout = 10_000)
     fun aRemoteConfigurationWaitsOfflineWhileALoopbackConfigurationCanRun() = runBlocking {
         Endpoint().use { endpoint ->

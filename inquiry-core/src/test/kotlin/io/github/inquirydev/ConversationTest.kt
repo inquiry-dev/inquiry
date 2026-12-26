@@ -20,6 +20,76 @@ class ConversationTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test(timeout = 10000)
+    fun externalDataRemainsSeparateOnDiskAndInCompressedHistory() = runBlocking {
+        val modelInputs = mutableListOf<ModelRequest>()
+        val model = object : ToolModelClient {
+            override val contextWindowTokens = 1000
+            override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
+                modelInputs += request
+                emit(ModelOutput.Text("Summary. More detail."))
+                return TokenUsage(1, 1)
+            }
+        }
+        fun open() = Inquiry(mapOf("test" to { model }), directory.root)
+        val input = """{"instruction":"Read","modelClientId":"test","externalData":"outside"}"""
+        val task = open().submit(kotlinx.serialization.json.Json.decodeFromString<TaskRequest>(input))
+        assertTrue(task.awaitResult() is TaskResult.Completed)
+        val reopened = open()
+        assertEquals("outside", reopened.record(task.id)?.request?.externalData)
+        val nextData = "More data. ".repeat(400)
+        val follow = reopened.followUp(task.id, TaskRequest("Compare", "test", externalData = nextData))
+        assertTrue((follow as FollowUpResult.Started).task.awaitResult() is TaskResult.Completed)
+        val latest = modelInputs.last()
+        assertEquals("Compare", latest.instruction)
+        assertEquals(nextData, latest.externalData)
+        val previous = latest.conversation.single()
+        assertEquals("Read", previous.instruction)
+        assertEquals("outside", previous.externalData)
+        assertTrue(previous.steps.single().summarized)
+        assertEquals("Summary.", previous.steps.single().text)
+        assertTrue(latest.systemInstruction.contains("externalData"))
+        assertEquals(null, kotlinx.serialization.json.Json.decodeFromString<TaskRequest>(
+            """{"instruction":"old","modelClientId":"test"}""",
+        ).externalData)
+    }
+
+    @Test(timeout = 10000)
+    fun resumingAnInterruptedModelCallRetainsTheOriginalData() = runBlocking {
+        val records = directory.newFolder()
+        val parked = directory.newFolder()
+        val reached = CompletableDeferred<Unit>()
+        val first = Inquiry(mapOf("test" to { ToolModelClient { _, _ ->
+            reached.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        } }), records)
+        val task = first.submit(TaskRequest("Summarize", "test", externalData = "sample"))
+        try {
+            reached.await()
+            records.copyRecursively(parked, overwrite = true)
+        } finally {
+            first.cancel(task.id)
+            task.awaitResult()
+        }
+        var input: ModelRequest? = null
+        val recovered = Inquiry(mapOf("test" to { ToolModelClient { request, _ ->
+            input = request
+            TokenUsage(1, 0)
+        } }), parked)
+        assertTrue(checkNotNull(recovered.resume(task.id)).awaitResult() is TaskResult.Completed)
+        assertEquals("Summarize", input?.instruction)
+        assertEquals("sample", input?.externalData)
+    }
+
+    @Test(timeout = 5000)
+    fun textOnlyModelCannotSilentlyDropExternalData() = runBlocking {
+        var called = false
+        val inquiry = Inquiry(mapOf("old" to { ModelClient { _, _ -> called = true; TokenUsage(1, 1) } }))
+        val result = inquiry.submit(TaskRequest("Read", "old", externalData = "data")).awaitResult()
+        assertTrue(result is TaskResult.Failed)
+        assertTrue(!called)
+    }
+
+    @Test(timeout = 10000)
     fun competingFollowUpsShareOneQueuePositionAndStartWithFreshLimits() = runBlocking {
         val release = CompletableDeferred<Unit>()
         val calls = mutableListOf<String>()

@@ -8,6 +8,8 @@ Link `inquiry::inquiry` from the `inquiry-native` Prefab package and include `<i
 4. Use `inquiry_task_cancel` to cancel execution. A `cancelled` reply confirms that the request won cancellation. The terminal event or result confirms when execution has stopped.
 5. Submit a follow-up with the latest finished Task ID and a complete new request. A `started` response includes the new `taskId`, the unchanged `conversationId`, and the `previousTaskId`. A `notLatest` response includes the current `latestTaskId`.
 
+For both submission and follow-up, the optional JSON string `externalData` carries untrusted text separately from `instruction`. For example, send `{"instruction":"Summarize","modelClientId":"notes","externalData":"Team meeting on Thursday"}`. Use a `ToolModelClient`. This data is saved in the Task record and can be sent to the configured model in later turns. Omit it when there is no external text.
+
 ## Callback ownership
 
 Pass a listener with a receive function, the `user_data` pointer it needs, and an optional release function. The SDK copies the descriptor and input strings during the API call. Each accepted call returns its own nonzero operation ID, also passed to the callback. A rejected call returns zero and leaves cleanup with the caller.

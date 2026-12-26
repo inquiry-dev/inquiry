@@ -47,10 +47,10 @@ internal fun ModelRequest.fitContext(window: Int, previous: TokenUsage): ModelRe
 
 private fun ModelRequest.estimatedBytes(exchanges: List<ToolExchange>): Long {
     fun String.bytes() = toByteArray().size.toLong()
-    return systemInstruction.bytes() + instruction.bytes() +
+    return systemInstruction.bytes() + instruction.bytes() + (externalDataBlock?.bytes() ?: 0L) +
         tools.sumOf { it.name.bytes() + it.description.bytes() + it.schema.bytes() } +
         conversation.sumOf { turn ->
-            turn.instruction.bytes() + turn.steps.sumOf { step ->
+            turn.instruction.bytes() + (turn.externalDataBlock?.bytes() ?: 0L) + turn.steps.sumOf { step ->
                 step.text.bytes() + step.remainingAnswers.sumOf { it.text.bytes() }
             }
         } +

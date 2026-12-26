@@ -1,5 +1,6 @@
 package io.github.inquirydev.openai
 
+import io.github.inquirydev.ModelImage
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolResult
@@ -23,37 +24,14 @@ internal fun ModelRequest.toChatBody(model: String, streaming: Boolean): String 
     putJsonArray("messages") {
         addText("system", systemInstruction)
         for (turn in conversation) {
-            addText("user", turn.instruction)
+            addUserInput(turn.instruction, turn.externalDataBlock, emptyList())
             for (step in turn.steps) {
                 if (step.text.isNotEmpty()) addText("assistant", step.text)
                 step.exchanges.forEach { addExchange(it) }
                 step.remainingAnswers.forEach { addText("user", it.text) }
             }
         }
-        addJsonObject {
-            put("role", "user")
-            if (images.isEmpty()) {
-                put("content", instruction)
-            } else {
-                putJsonArray("content") {
-                    addJsonObject {
-                        put("type", "text")
-                        put("text", instruction)
-                    }
-                    for (image in images) {
-                        require(imageMediaType.matches(image.mimeType) && image.base64.isNotBlank()) {
-                            "Expected a MIME type and base64 data for each image"
-                        }
-                        addJsonObject {
-                            put("type", "image_url")
-                            putJsonObject("image_url") {
-                                put("url", "data:${image.mimeType};base64,${image.base64}")
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        addUserInput(instruction, externalDataBlock, images)
         history.forEach { addExchange(it) }
     }
     if (tools.isNotEmpty()) {
@@ -73,6 +51,37 @@ internal fun ModelRequest.toChatBody(model: String, streaming: Boolean): String 
         }
     }
 }.toString()
+
+private fun JsonArrayBuilder.addUserInput(instruction: String, external: String?, images: List<ModelImage>) {
+    addJsonObject {
+        put("role", "user")
+        if (images.isEmpty() && external == null) {
+            put("content", instruction)
+        } else {
+            putJsonArray("content") {
+                addJsonObject {
+                    put("type", "text")
+                    put("text", instruction)
+                }
+                if (external != null) addJsonObject {
+                    put("type", "text")
+                    put("text", external)
+                }
+                for (image in images) {
+                    require(imageMediaType.matches(image.mimeType) && image.base64.isNotBlank()) {
+                        "Expected a MIME type and base64 data for each image"
+                    }
+                    addJsonObject {
+                        put("type", "image_url")
+                        putJsonObject("image_url") {
+                            put("url", "data:${image.mimeType};base64,${image.base64}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 private fun JsonArrayBuilder.addText(role: String, text: String) = addJsonObject {
     put("role", role)

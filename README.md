@@ -52,7 +52,7 @@ The schema uses serialized field names and omits optional fields from `required`
 
 Handlers run on `Dispatchers.Default`. Switch dispatcher for blocking I/O. Throw `ToolFailure` only with a reason safe to share with the model. Other handler exceptions produce a generic error. Both registration forms default to `Approval.None`.
 
-Register a `ToolModelClient` to receive the instruction, visible definitions and prior call results. Emit text and complete calls in order. The Harness dispatches calls only after generation returns successfully. Keep untrusted results separate from instructions when translating requests. A text-only `ModelClient` can still run when no tools are visible. Set `TaskRequest.disabledHostTools` to a set of names to exclude from that Task, or call `inquiry.tools.remove(name)` to unregister a tool.
+Register a `ToolModelClient` to receive the instruction, visible definitions and prior call results. Emit text and complete calls in order. The Harness dispatches calls only after generation returns successfully. Keep untrusted results separate from instructions when translating requests. A text-only `ModelClient` can run when there are no visible tools, external data or prior turns. Set `TaskRequest.disabledHostTools` to a set of names to exclude from that Task, or call `inquiry.tools.remove(name)` to unregister a tool.
 
 For C and C++ tools, add the optional [native bridge](docs/native-host-tools.md) and register them in the same `inquiry.tools` registry.
 
@@ -163,6 +163,8 @@ Call `inquiry.cancel(id)` to cancel one Task. A queued Task skips its turn. A ru
 Call `inquiry.followUp(previousTaskId, TaskRequest(question, modelClientId))` from a coroutine. Supply the exact Task displayed on the screen. A `FollowUpResult.Started` contains a new `task` with its own ID, request, steps and usage. Its `conversationId` matches the original Task. Use the new request to set the tool scope and model. The successor joins the same queue as a submission. It starts with its own limits and tool scope. Task-scoped approvals end with the previous Task. An unrevoked Always choice can still apply.
 
 `NotLatest.latestTaskId` lets the screen show which Task came next. Review the latest result before asking another question. `Unfinished` means the selected Task has no saved terminal result. `Unavailable` means the Conversation is closed, the record is missing, or the append could not be saved.
+
+Pass optional untrusted text separately, for example `TaskRequest("Summarize", "notes", externalData = documentText)`. The SDK saves this text with the request and includes it in later turns and after recovery. It grants no permissions. Send only content the user has authorized for the selected model. Keep credentials and sensitive screen content out of this field. A custom `ToolModelClient` must keep the data distinct from the instruction. Both built-in clients use a separate text block containing the SDK's JSON source and untrusted labels. A text-only client fails before generation if external data is present.
 
 Use a `ToolModelClient` for follow-ups. Keep `ModelRequest.systemInstruction`, the current `instruction`, earlier `conversation` turns and this Task's tool `history` separate when sending input to a model. Earlier steps contain model text and untrusted tool exchanges. Both built-in clients send direct User answers separately from tool results, including when the Harness summarizes older results. An excerpt has the same source as the original. Historical calls are never dispatched again.
 

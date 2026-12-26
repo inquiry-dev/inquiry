@@ -67,6 +67,26 @@ import org.robolectric.shadows.ShadowStatFs
 @Config(sdk = [26], manifest = Config.NONE)
 class NativeTasksTest {
     @Test
+    fun nativeSubmitAndFollowUpPreserveExternalData() = runBlocking {
+        val seen = mutableListOf<ModelRequest>()
+        val inquiry = Inquiry(mapOf("fixture" to { ToolModelClient { input, _ ->
+            seen += input
+            TokenUsage(1, 0)
+        } }))
+        Session(TaskConsumer(), NativeTasks(inquiry)).use { session ->
+            val root = session.reply(Command.Submit,
+                input = """{"instruction":"Read","modelClientId":"fixture","externalData":"first"}""").text("taskId")
+            checkNotNull(inquiry.get(root)).awaitResult()
+            val follow = session.reply(Command.FollowUp, root,
+                input = """{"instruction":"Compare","modelClientId":"fixture","externalData":"second"}""").text("taskId")
+            checkNotNull(inquiry.get(follow)).awaitResult()
+            assertEquals("Read", seen.first().instruction)
+            assertEquals("first", seen.last().conversation.single().externalData)
+            assertEquals("second", seen.last().externalData)
+        }
+    }
+
+    @Test
     fun nativeObservationTracksNetworkPauseAndManualResumeWithoutReplayingTools() = runBlocking {
         val online = MutableStateFlow(true)
         val effect = AtomicInteger()

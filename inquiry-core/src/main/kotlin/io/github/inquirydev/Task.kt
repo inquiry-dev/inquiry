@@ -44,7 +44,39 @@ data class TaskRequest(
     val directUrls: Set<String> = emptySet(),
     /** Names of App Integration actions available to this Task. Null allows every registered action. */
     val integrations: Set<String>? = null,
+    /** Untrusted text supplied by the host, kept separate from the user's instruction. */
+    val externalData: String? = null,
 ) {
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        instruction: String,
+        modelClientId: String,
+        disabledHostTools: Set<String> = emptySet(),
+        questionTimeoutMillis: Long = Long.MAX_VALUE,
+        limits: TaskLimits = TaskLimits(),
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+        allowedApps: Set<String>? = null,
+        targetApps: Map<String, String> = emptyMap(),
+        directUrls: Set<String> = emptySet(),
+        integrations: Set<String>? = null,
+    ) : this(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        instruction: String = this.instruction,
+        modelClientId: String = this.modelClientId,
+        disabledHostTools: Set<String> = this.disabledHostTools,
+        questionTimeoutMillis: Long = this.questionTimeoutMillis,
+        limits: TaskLimits = this.limits,
+        approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
+        allowedApps: Set<String>? = this.allowedApps,
+        targetApps: Map<String, String> = this.targetApps,
+        directUrls: Set<String> = this.directUrls,
+        integrations: Set<String>? = this.integrations,
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations, externalData)
+
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         instruction: String,
@@ -92,8 +124,8 @@ data class TaskRequest(
         questionTimeoutMillis: Long = this.questionTimeoutMillis,
         limits: TaskLimits = this.limits,
         approvalTimeoutMillis: Long = this.approvalTimeoutMillis,
-    ) = TaskRequest(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
-        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations)
+    ) = copy(instruction, modelClientId, disabledHostTools, questionTimeoutMillis, limits,
+        approvalTimeoutMillis, allowedApps, targetApps, directUrls, integrations, externalData)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -772,7 +804,7 @@ class TaskHandle internal constructor(
             check(seen.add(previous))
             val record = checkNotNull(records?.read(previous))
             check(record.conversationId == conversationId && record.result != null)
-            turns += ConversationTurn(record.id, record.request.instruction, record.steps)
+            turns += ConversationTurn(record.id, record.request.instruction, record.steps, record.request.externalData)
             previous = record.previousTaskId
         }
         return turns.asReversed()

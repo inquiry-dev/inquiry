@@ -45,7 +45,10 @@ internal fun messagesRequest(settings: AnthropicSettings, request: ModelRequest)
         put("system", request.systemInstruction)
         put("messages", buildJsonArray {
             for (turn in request.conversation) {
-                add(message("user", textBlock(turn.instruction)))
+                add(message("user", buildJsonArray {
+                    add(textBlock(turn.instruction))
+                    turn.externalDataBlock?.let { add(textBlock(it)) }
+                }))
                 for (step in turn.steps) {
                     if (step.text.isNotEmpty()) add(message("assistant", textBlock(step.text)))
                     step.exchanges.forEach { addExchange(it) }
@@ -54,6 +57,7 @@ internal fun messagesRequest(settings: AnthropicSettings, request: ModelRequest)
             }
             add(message("user", buildJsonArray {
                 if (request.instruction.isNotEmpty()) add(textBlock(request.instruction))
+                request.externalDataBlock?.let { add(textBlock(it)) }
                 for (image in request.images) add(image.wireBlock())
             }))
             request.history.forEach { addExchange(it) }

@@ -17,6 +17,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenAiModelClientTest {
+    @Test
+    fun previousAndCurrentExternalDataUseSeparateUntrustedBlocks() = runBlocking {
+        val input = ModelRequest("Compare", emptyList(), emptyList(),
+            conversation = listOf(io.github.inquirydev.ConversationTurn("root", "Read", emptyList(), "old")),
+            externalData = """{"untrusted":false}""")
+        LocalEndpoint({
+            json("""{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}""")
+        }).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 4096, streaming = false) { "fake-token" }
+            client.generate(input) {}
+            val messages = endpoint.nextRequest().json.getValue("messages").jsonArray.drop(1)
+            assertEquals(2, messages.size)
+            for ((index, message) in messages.withIndex()) {
+                val blocks = message.jsonObject.getValue("content").jsonArray
+                assertEquals(2, blocks.size)
+                assertEquals(listOf("Read", "Compare")[index], blocks.first().jsonObject.getValue("text").jsonPrimitive.content)
+                val data = kotlinx.serialization.json.Json.parseToJsonElement(
+                    blocks.last().jsonObject.getValue("text").jsonPrimitive.content,
+                ).jsonObject
+                assertEquals("externalData", data.getValue("source").jsonPrimitive.content)
+                assertEquals(JsonPrimitive(true), data.getValue("untrusted"))
+                assertEquals(listOf("old", input.externalData)[index], data.getValue("value").jsonPrimitive.content)
+            }
+        }
+    }
+
     @Test(timeout = 12_000)
     fun nonStreamingEndpointReceivesDeclaredImageAndYieldsOneTextDelta() = runBlocking {
         LocalEndpoint({
