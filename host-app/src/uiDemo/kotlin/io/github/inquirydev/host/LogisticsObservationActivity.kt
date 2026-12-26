@@ -376,10 +376,10 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
             "Return to the Inquiry Logistics Reader yourself to review this result.",
     )
 
-    fun backCall() = act("""{"action":"back","explanation":"I will go back from Logistics toward the Host app now that the undelivered list is complete."}""")
+    fun backCall() = act("""{"action":"back","consequential":false,"explanation":"I will go back from Logistics toward the Host app now that the undelivered list is complete."}""")
 
     val output: ModelOutput = when {
-        last == null -> act("""{"action":"open_app","explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""")
+        last == null -> act("""{"action":"open_app","consequential":false,"explanation":"I will open the synthetic Logistics app to find the not delivered orders."}""")
 
         // Return phase: a further Back is issued only on positive fresh evidence
         // (successful first Back whose own tree is the safe Logistics home
@@ -482,7 +482,7 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
                             "reported from inconsistent evidence.",
                     )
                     isOrders && !searched && searchField != null && searchButton != null -> act(
-                        """{"action":"type","number":${searchField.first},"submit_number":${searchButton.first},"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search as one combined approved action."}""",
+                        """{"action":"type","consequential":false,"number":${searchField.first},"submit_number":${searchButton.first},"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search as one combined approved action."}""",
                     )
                     isOrders && currentUndelivered != null -> backCall()
                     isOrders -> ModelOutput.Text(
@@ -490,7 +490,7 @@ private suspend fun operateDemo(request: ModelRequest, emit: suspend (ModelOutpu
                             "undelivered list is guessed from it.",
                     )
                     browse != null -> act(
-                        """{"action":"click","number":${browse.first},"explanation":"I will open Orders from the Logistics home screen."}""",
+                        """{"action":"click","consequential":false,"number":${browse.first},"explanation":"I will open Orders from the Logistics home screen."}""",
                     )
                     else -> ModelOutput.Text(
                         "The latest approved Logistics screen is neither the home screen with Browse orders " +

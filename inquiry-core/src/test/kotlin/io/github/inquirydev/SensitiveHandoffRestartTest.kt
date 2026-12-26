@@ -33,8 +33,7 @@ class SensitiveHandoffRestartTest {
         val modelCalls = AtomicInteger()
         val first = sensitiveInquiry(records, modelCalls)
         val task = first.submit(
-            TaskRequest("sensitive", "test",
-                limits = TaskLimits(totalTimeoutMillis = 60_000)),
+            sensitiveRequest(limits = TaskLimits(totalTimeoutMillis = 60_000)),
         )
         task.state.first { it.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
 
@@ -87,7 +86,7 @@ class SensitiveHandoffRestartTest {
         val records = root.resolve("records")
         val first = sensitiveInquiry(records, AtomicInteger(), beforeCallMillis = 1_500)
         val task = first.submit(
-            TaskRequest("sensitive", "test", limits = TaskLimits(totalTimeoutMillis = 3_000)),
+            sensitiveRequest(limits = TaskLimits(totalTimeoutMillis = 3_000)),
         )
         task.state.first {
             it.pendingHostUi?.kind == HostUiKind.SensitiveScreen || it.result != null
@@ -110,19 +109,27 @@ class SensitiveHandoffRestartTest {
         assertFalse(saved.contains("hunter2-secret"))
     }
 
+    private fun sensitiveRequest(limits: TaskLimits) = TaskRequest(
+        "sensitive", "test", limits = limits, integrations = setOf("operate_fixture"),
+        allowedApps = setOf("dev.inquiry.logistics"), targetApps = mapOf("operate_fixture" to "dev.inquiry.logistics"),
+    )
+
     private fun sensitiveInquiry(records: File, modelCalls: AtomicInteger, beforeCallMillis: Long = 0): Inquiry {
         val inquiry = Inquiry(mapOf("test" to {
             ToolModelClient { _, emit ->
                 modelCalls.incrementAndGet()
                 delay(beforeCallMillis)
                 emit(ModelOutput.Call(ToolCall("act-1", "operate_fixture",
-                    """{"action":"type","text":"hunter2-secret","explanation":"Enter the secret text"}""")))
+                    """{"action":"type","consequential":false,"text":"hunter2-secret","explanation":"Enter the secret text"}""")))
                 TokenUsage(1, 2)
             }
         }), records)
         // The Android-free seam of the handoff: persist the minimal pending state,
         // then wait as the sensitive prompt does (no Host screen exists in core tests).
-        inquiry.tools.registerScreenOperation("operate_fixture", "Sensitive fixture", "{}") {
+        inquiry.tools.registerScreenOperation(
+            "operate_fixture", "Sensitive fixture", "{}", available = { true },
+            scope = TargetScreenScope("dev.inquiry.logistics", overlay = true),
+        ) {
             val call = checkNotNull(coroutineContext[HostUiCall])
             val pending = call.sensitiveResume
                 ?: SensitiveHandoffPending(call.callId, "verification_code", "dev.inquiry.logistics")

@@ -76,22 +76,23 @@ class HostTools internal constructor(
         name: String,
         description: String,
         available: () -> Boolean,
-        imageTargetPackage: String?,
-        explanation: Boolean,
+        scope: TargetScreenScope,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, if (explanation)
+    ) = registerScreenOperation(name, description, if (scope.overlay)
         """{"type":"object","additionalProperties":false,"properties":{"explanation":{"type":"string","description":"Optional explanation shown to the user as model text."}}}"""
         else """{"type":"object","additionalProperties":false}""",
-        ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler, available = available, targetReader = true,
-        imageTargetPackage = imageTargetPackage)
+        available, scope, handler)
 
     @JvmSynthetic
     internal fun registerScreenOperation(
         name: String,
         description: String,
         schema: String,
+        available: () -> Boolean,
+        scope: TargetScreenScope,
         handler: suspend (JsonObject) -> JsonElement?,
-    ) = add(name, description, schema, ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS, handler = handler)
+    ) = add(name, description, schema, ApprovalPolicy(Approval.None), true, DEFAULT_TOOL_TIMEOUT_MILLIS,
+        available = available, targetScreen = scope, handler = handler)
 
     /** Remove a Host Tool registered by the app. SDK tools remain registered. */
     @Synchronized
@@ -105,8 +106,7 @@ class HostTools internal constructor(
         val handler: suspend (JsonObject) -> JsonElement?,
         val integration: RegisteredAppIntegration? = null,
         val available: () -> Boolean,
-        val targetReader: Boolean,
-        val imageTargetPackage: String?,
+        val targetScreen: TargetScreenScope?,
     ) {
         // Changes to the advertised contract or fixed consequence require a fresh choice.
         val approvalKey by lazy {
@@ -291,8 +291,7 @@ class HostTools internal constructor(
         timeoutMillis: Long,
         integration: RegisteredAppIntegration? = null,
         available: () -> Boolean = { true },
-        targetReader: Boolean = false,
-        imageTargetPackage: String? = null,
+        targetScreen: TargetScreenScope? = null,
         handler: suspend (JsonObject) -> JsonElement?,
     ) {
         require(timeoutMillis > 0)
@@ -301,7 +300,7 @@ class HostTools internal constructor(
         }
         require(Json.parseToJsonElement(schema) is JsonObject)
         entries[name] = Entry(ToolDefinition(name, description, schema), approval, timeoutMillis, screen, handler,
-            integration, available, targetReader, imageTargetPackage)
+            integration, available, targetScreen)
     }
 
     @Synchronized
@@ -312,13 +311,12 @@ class HostTools internal constructor(
         resumingHandoffTool: String? = null,
     ): Map<String, Entry> {
         val offered = entries.filter { (name, entry) ->
-            val integration = entry.integration != null || entry === builtIns[name] || entry.targetReader
-            val imageTarget = entry.imageTargetPackage
+            val integration = entry.integration != null || entry === builtIns[name]
+            val target = entry.targetScreen
             name !in request.disabledHostTools &&
-                (imageTarget == null || supportsImages && request.targetApps[name] == imageTarget &&
-                    request.allowedApps?.contains(imageTarget) == true) &&
                 (!integration || structured && (name == FIND_APPS || request.permitsIntegration(name))) &&
-                (entry.available() || name == resumingHandoffTool && entry.targetReader)
+                (target == null || structured && target.canOffer(request, name) && (!target.screenshot || supportsImages)) &&
+                ((name == resumingHandoffTool && target != null) || entry.available())
         }
         if (FIND_APPS !in builtIns || request.integrations == null || offered.any { (name, entry) ->
                 name != FIND_APPS && (entry.integration != null || entry === builtIns[name])
@@ -333,8 +331,8 @@ class HostTools internal constructor(
         entry: Entry?,
     ): ToolResult {
         val name = call.name
-        val resumingReader = entry?.targetReader == true && task.checkpoint.sensitiveHandoff?.toolCallId == call.id
-        if (entry == null || synchronized(this) { entries[name] !== entry } || (!resumingReader && !entry.available())) {
+        val resumingHandoff = entry?.targetScreen != null && task.checkpoint.sensitiveHandoff?.toolCallId == call.id
+        if (entry == null || synchronized(this) { entries[name] !== entry } || (!resumingHandoff && !entry.available())) {
             return ToolResult(error = "Tool not found")
         }
         val action = name to arguments
@@ -367,7 +365,7 @@ class HostTools internal constructor(
         currentCoroutineContext().ensureActive()
         task.markHandlerStarted(call)
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
-        val attachment = entry.imageTargetPackage?.let { ScreenAttachment() }
+        val attachment = if (entry.targetScreen?.screenshot == true) ScreenAttachment() else null
         val result = try {
             runHandler(entry.timeoutMillis, time) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)

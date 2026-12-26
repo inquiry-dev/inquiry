@@ -20,11 +20,8 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Looper
-import android.os.SystemClock
 import android.util.SparseArray
 import android.view.Display
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -45,6 +42,11 @@ import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -67,9 +69,110 @@ import org.robolectric.util.ReflectionHelpers
 @Suppress("DEPRECATION")
 class LogisticsActorOverlayTest {
     @Test
+    fun operationRequiresAnExplicitBooleanBeforeScreenTakeover() = withActor { host, target ->
+        var schema = ""
+        val inquiry = Inquiry(host, mapOf("fixture" to {
+            ToolModelClient { request, emit ->
+                if (request.history.isEmpty()) {
+                    schema = request.tools.single { it.name == "operate_fixture" }.schema
+                    emit(ModelOutput.Call(ToolCall("act", "operate_fixture", request.instruction)))
+                } else {
+                    emit(ModelOutput.Text(request.history.single().result.value.toString()))
+                }
+                TokenUsage(1, 1)
+            }
+        }))
+        UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+        inquiry.tools.hostUi.attach(host)
+        for (flag in listOf(null, "null", "1", "\"false\"", "\"true\"", "{}", "[]")) {
+            val field = flag?.let { ""","consequential":$it""" }.orEmpty()
+            val arguments = """{"action":"back"$field}"""
+            val task = inquiry.submit(TaskRequest(arguments, "fixture",
+                integrations = setOf("operate_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("operate_fixture" to target.packageName)))
+            await { task.state.value.pendingHostUi != null || task.state.value.result != null }
+            assertNull(arguments, task.state.value.pendingHostUi)
+            assertEquals(arguments, """{"status":"invalid_arguments"}""",
+                (task.state.value.result as TaskResult.Completed).text)
+        }
+        val contract = Json.parseToJsonElement(schema).jsonObject
+        assertTrue(JsonPrimitive("consequential") in contract.getValue("required").jsonArray)
+        assertEquals(JsonPrimitive("boolean"),
+            contract.getValue("properties").jsonObject.getValue("consequential").jsonObject["type"])
+    }
+
+    @Test
+    fun modelOnlySeesInScopeAvailableOperationsAndDispatchRechecksTrust() = withActor { host, target ->
+        val trusted = AtomicBoolean(true)
+        val operation = "operate_fixture"
+        var offered = emptySet<String>()
+        val inquiry = Inquiry(host, mapOf("fixture" to {
+            ToolModelClient { request, emit ->
+                if (request.history.isEmpty()) {
+                    offered = request.tools.map { it.name }.toSet().intersect(setOf(operation, "read_fixture"))
+                    // Lose trust between tool discovery and dispatch, even for a valid request.
+                    trusted.set(false)
+                    emit(ModelOutput.Call(ToolCall("act", operation,
+                        """{"action":"back","consequential":false}""")))
+                } else {
+                    emit(ModelOutput.Text(request.history.single().result.error ?: "Unexpected operation"))
+                }
+                TokenUsage(1, 1)
+            }
+        }))
+        UiOperation.install(host, inquiry, "read_fixture", target, 0, operation, emptySet(), trusted::get)
+        val scoped = TaskRequest("Operate the synthetic orders", "fixture",
+            integrations = setOf(operation), allowedApps = setOf(target.packageName),
+            targetApps = mapOf(operation to target.packageName))
+        fun attempt(request: TaskRequest, available: Boolean = true, visible: Boolean = false) {
+            trusted.set(available)
+            val task = inquiry.submit(request)
+            await { task.state.value.pendingHostUi != null || task.state.value.result != null }
+            assertNull(task.state.value.pendingHostUi)
+            assertEquals(request.toString(), if (visible) setOf(operation) else emptySet(), offered)
+            val expected = if (operation in request.disabledHostTools) "Tool disabled" else "Tool not found"
+            assertEquals(expected, (task.state.value.result as TaskResult.Completed).text)
+        }
+        attempt(scoped, available = false)
+        attempt(scoped.copy(disabledHostTools = setOf(operation)))
+        attempt(scoped.copy(integrations = null))
+        attempt(scoped.copy(integrations = setOf("read_fixture")))
+        attempt(scoped.copy(allowedApps = null))
+        attempt(scoped.copy(allowedApps = emptySet()))
+        attempt(scoped.copy(targetApps = emptyMap()))
+        attempt(scoped.copy(targetApps = mapOf(operation to "other.app")))
+        attempt(scoped, visible = true)
+    }
+
+    private fun withActor(block: (Activity, ComponentName) -> Unit) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                block(host, target)
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun approvedClickRunsOnceAndReturnsAcceptedForegroundAndNewTree() {
+        approveSearchClick(consequential = false, approval = "Approve action")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun declaredConsequentialClickRequiresOnceEvenOnSearch() {
+        approveSearchClick(consequential = true, approval = "Approve once")
+    }
+
+    private fun approveSearchClick(consequential: Boolean, approval: String) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
             val target = installSyntheticTarget(host)
@@ -84,7 +187,7 @@ class LogisticsActorOverlayTest {
                                 """{"explanation":"I need the latest numbered screen before acting."}""")))
                             previous.call.name == "read_fixture" ->
                                 emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                    """{"action":"click","number":2,"explanation":"I will activate the search button."}""")))
+                                    """{"action":"click","consequential":$consequential,"number":2,"explanation":"I will activate the search button."}""")))
                             else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
@@ -125,7 +228,7 @@ class LogisticsActorOverlayTest {
                 showWindow(service, target)
                 await { overlayWindows().isNotEmpty() }
                 exposeOverlayWindows(service)
-                val approve = overlayButton("Approve action")
+                val approve = overlayButton(approval)
                 val panelTexts = overlayWindows().flatMap(::labels).map { it.text }
                 assertTrue(panelTexts.any { it.toString().contains("Search") })
                 assertTrue(panelTexts.any { it.toString().contains("Activate Search") })
@@ -160,7 +263,7 @@ class LogisticsActorOverlayTest {
                                 """{"explanation":"I need the latest numbered screen before acting."}""")))
                             previous.call.name == "read_fixture" ->
                                 emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                    """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"I will search the orders for the not delivered ones."}""")))
+                                    """{"action":"type","consequential":false,"number":2,"submit_number":3,"text":"Not delivered","explanation":"I will search the orders for the not delivered ones."}""")))
                             else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
@@ -286,7 +389,7 @@ class LogisticsActorOverlayTest {
                                 """{"explanation":"I need the latest numbered screen before acting."}""")))
                             previous.call.name == "read_fixture" ->
                                 emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                    """{"action":"type","number":2,$submitArg"text":"Not delivered","explanation":"I will search the orders for the not delivered ones."}""")))
+                                    """{"action":"type","consequential":false,"number":2,$submitArg"text":"Not delivered","explanation":"I will search the orders for the not delivered ones."}""")))
                             else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
@@ -499,7 +602,7 @@ class LogisticsActorOverlayTest {
                         val previous = request.history.lastOrNull()
                         when {
                             previous == null -> emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                """{"action":"open_app","explanation":"I will open the synthetic Logistics app."}""")))
+                                """{"action":"open_app","consequential":false,"explanation":"I will open the synthetic Logistics app."}""")))
                             else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
@@ -592,7 +695,7 @@ class LogisticsActorOverlayTest {
                                 """{"explanation":"I need the latest numbered screen before acting."}""")))
                             previous.call.name == "read_fixture" ->
                                 emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
-                                    """{"action":"click","number":2,"explanation":"I will activate the search button."}""")))
+                                    """{"action":"click","consequential":false,"number":2,"explanation":"I will activate the search button."}""")))
                             else -> emit(ModelOutput.Text(previous.result.value.toString()))
                         }
                         TokenUsage(1, 1)
@@ -671,29 +774,6 @@ class LogisticsActorOverlayTest {
                 }
             }
         })
-    }
-
-    private fun touch(view: View) {
-        val now = SystemClock.uptimeMillis()
-        val pointer = MotionEvent.PointerProperties().apply {
-            id = 0
-            toolType = MotionEvent.TOOL_TYPE_FINGER
-        }
-        val coords = MotionEvent.PointerCoords().apply {
-            x = view.width / 2f
-            y = view.height / 2f
-            pressure = 1f
-            size = 1f
-        }
-        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)) {
-            val event = MotionEvent.obtain(now, now, action, 1, arrayOf(pointer), arrayOf(coords),
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-            try {
-                view.dispatchTouchEvent(event)
-            } finally {
-                event.recycle()
-            }
-        }
     }
 
     private fun installSyntheticTarget(activity: Activity): ComponentName {

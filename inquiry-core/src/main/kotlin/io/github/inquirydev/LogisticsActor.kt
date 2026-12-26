@@ -4,8 +4,6 @@ package io.github.inquirydev
 
 import android.content.ComponentName
 import android.content.Context
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,9 +23,11 @@ internal class LogisticsTargetActor(
     private val actor: SdkLogisticsActor,
     private val extraConsequentialKeywords: Set<String>,
 ) {
+    private val scope = TargetScreenScope(component.packageName, overlay = true)
+
     @JvmSynthetic
     fun register(tools: HostTools, description: String) {
-        tools.registerScreenOperation(name, description, SCHEMA) { arguments -> operate(arguments) }
+        tools.registerScreenOperation(name, description, SCHEMA, available, scope) { arguments -> operate(arguments) }
     }
 
     private suspend fun operate(arguments: JsonObject): JsonObject {
@@ -40,14 +40,14 @@ internal class LogisticsTargetActor(
         val task = call.task
         val taskRequest = task.initial.request
         val targetPackage = component.packageName
-        fun scopeIsCurrent() = taskRequest.permitsIntegration(name) && taskRequest.allowedApps?.contains(targetPackage) == true &&
-            taskRequest.targetApps[name] == targetPackage && taskRequest.integrations?.contains(name) == true
-        if (!scopeIsCurrent()) return status("out_of_scope")
-        if (!available()) return status("unavailable")
-        val target = installedTarget() ?: return status("unavailable")
+        fun scopeIsCurrent() = scope.permits(taskRequest, name)
+        if (!scopeIsCurrent() || (resumed != null && resumed.targetPackage != targetPackage)) return status("out_of_scope")
+        // A parked call only restores the waiting prompt. Continue checks capability again below.
+        if (resumed == null && !available()) return status("unavailable")
+        val target = context.installedTarget(component) ?: return status("unavailable")
         val host = context.applicationInfo.loadLabel(context.packageManager).toString()
         val consent = TargetAppReadConsent(host, target.label, targetPackage, taskRequest.instruction, explanation)
-        fun targetIsCurrent() = available() && target.identity == installedTarget()?.identity
+        fun targetIsCurrent() = available() && target.identity == context.installedTarget(component)?.identity
         val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
 
         suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
@@ -226,7 +226,8 @@ internal class LogisticsTargetActor(
         val submitNumber = int("submit_number")
         val text = string("text")
         val waitMillis = long("wait_millis")
-        val consequential = (arguments["consequential"] as? JsonPrimitive)?.booleanOrNull ?: false
+        val consequential = (arguments["consequential"] as? JsonPrimitive)
+            ?.takeUnless { it.isString }?.booleanOrNull ?: return null
         val needsNumber = kind in setOf(UiActionKind.Click, UiActionKind.LongClick, UiActionKind.Type,
             UiActionKind.ScrollForward, UiActionKind.ScrollBackward)
         if (needsNumber && (number == null || number < 1)) return null
@@ -238,23 +239,10 @@ internal class LogisticsTargetActor(
         return LogisticsActionRequest(kind, number, submitNumber, text, waitMillis, consequential)
     }
 
-    private fun installedTarget(): UrlCandidate? {
-        val manager = context.packageManager
-        val activity = try {
-            manager.getActivityInfo(component, 0)
-        } catch (_: PackageManager.NameNotFoundException) {
-            return null
-        }
-        val app = activity.applicationInfo ?: return null
-        if (!activity.enabled || !app.enabled || app.flags and ApplicationInfo.FLAG_SUSPENDED != 0) return null
-        val info = packageInfo(manager, activity.packageName) ?: return null
-        return targetCandidate(manager, activity, info)
-    }
-
     private fun status(value: String) = buildJsonObject { put("status", value) }
 
     private companion object {
-        const val SCHEMA = """{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["click","long_click","type","scroll_forward","scroll_back","back","open_app","wait"]},"number":{"type":"integer","description":"Latest observed tree number for click, long_click, type and scroll."},"submit_number":{"type":"integer","description":"For type only: latest tree number of the submit control to activate after entering text, as one combined approved action."},"text":{"type":"string","description":"For type only: text to enter into the numbered field."},"wait_millis":{"type":"integer","minimum":0,"maximum":10000,"description":"For wait only."},"consequential":{"type":"boolean","description":"Set when this action may have a consequence outside the screen."},"explanation":{"type":"string","description":"Optional explanation shown to the user as model text."}}}"""
+        const val SCHEMA = """{"type":"object","additionalProperties":false,"required":["action","consequential"],"properties":{"action":{"type":"string","enum":["click","long_click","type","scroll_forward","scroll_back","back","open_app","wait"]},"number":{"type":"integer","description":"Latest observed tree number for click, long_click, type and scroll."},"submit_number":{"type":"integer","description":"For type only: latest tree number of the submit control to activate after entering text, as one combined approved action."},"text":{"type":"string","description":"For type only: text to enter into the numbered field."},"wait_millis":{"type":"integer","minimum":0,"maximum":10000,"description":"For wait only."},"consequential":{"type":"boolean","description":"Declare true if this action may have a consequence outside the screen, otherwise false."},"explanation":{"type":"string","description":"Optional explanation shown to the user as model text."}}}"""
     }
 }
 
