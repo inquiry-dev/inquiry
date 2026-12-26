@@ -72,7 +72,7 @@ private fun inputSchema(schema: String): JsonObject {
 }
 
 private fun ToolResult.wireContent(): JsonArray? {
-    val content = if (format == ToolResult.Format.Full) {
+    val content = if (format == ToolResult.Format.Full && (error == null || value == null)) {
         error ?: value?.toString() ?: return null
     } else buildJsonObject {
         put("format", format.name)

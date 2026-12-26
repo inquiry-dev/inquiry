@@ -39,6 +39,22 @@ import java.util.concurrent.TimeUnit
 
 class OpenAiTaskTest {
     @Test(timeout = 12_000)
+    fun usageOnlyStreamAtTokenLimitStopsBeforeRetry() = runBlocking {
+        LocalEndpoint(
+            { sse("""{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0}}""") },
+        ).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192) { "fake-token" }
+            val inquiry = Inquiry(mapOf("notes" to { client }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.LimitReached, task.awaitResult())
+            assertEquals(1, endpoint.requestCount)
+            val model = inquiry.traces.get(task.id)!!.spans.single { it.operation == SpanOperation.Model }
+            assertEquals(SpanError.PartialResponse, model.error)
+            assertEquals(TokenUsage(100, 0), model.usage)
+        }
+    }
+
+    @Test(timeout = 12_000)
     fun truncatedReplyAtTokenLimitStopsBeforeRetry() = runBlocking {
         LocalEndpoint(
             { json("""{"choices":[{"message":{"content":"Incomplete"},"finish_reason":"length"}],"usage":{"prompt_tokens":70,"completion_tokens":30}}""") },

@@ -39,6 +39,9 @@ internal class AnthropicStream(
         val events = ServerSentEvents(reader)
         return try {
             readMessage(events)
+        } catch (retry: RetryableFailure) {
+            // message_start can spend the Task's budget before the first content block.
+            partial(reportedUsage() ?: throw retry)
         } catch (_: InvalidStream) {
             fail(Reason.Protocol, events.contentEvent)
         }
@@ -199,8 +202,8 @@ internal class AnthropicStream(
             else -> null
         }
 
-    private fun partial(): Nothing = throw PartialModelResponseException(
-        reportedUsage(), truncation ?: PartialModelResponseException.Reason.Incomplete,
+    private fun partial(usage: TokenUsage? = reportedUsage()): Nothing = throw PartialModelResponseException(
+        usage, truncation ?: PartialModelResponseException.Reason.Incomplete,
     )
 
     private suspend fun finish(): TokenUsage {

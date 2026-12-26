@@ -12,6 +12,7 @@ import io.github.inquirydev.PartialModelResponseException
 import io.github.inquirydev.SpanError
 import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.SpanStatus
+import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
@@ -21,6 +22,7 @@ import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.UserAnswer
+import io.github.inquirydev.WaitReason
 import java.net.InetSocketAddress
 import java.time.Instant
 import java.time.ZoneOffset
@@ -224,6 +226,25 @@ class AnthropicModelClientTest {
     }
 
     @Test
+    fun failedSharePreservesStructuredStatusAndReasonInToolError() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(textResponse("File too large.")) }
+            val call = ToolCall("share", "share_file", """{"fileId":"report"}""")
+            val value = json("""{"status":"failed","candidates":null,"reason":"size_limit_exceeded"}""")
+            val history = listOf(ToolExchange(call, ToolResult(value, error = "size_limit_exceeded")))
+            endpoint.client().generate(ModelRequest("Share report", emptyList(), history)) {}
+
+            val message = endpoint.request().body.getValue("messages").jsonArray.last().jsonObject
+            val result = message.getValue("content").jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive(true), result["is_error"])
+            val block = result.getValue("content").jsonArray.single().jsonObject
+            val payload = json(block.getValue("text").jsonPrimitive.content)
+            assertEquals(value, payload["value"])
+            assertEquals(JsonPrimitive("size_limit_exceeded"), payload["error"])
+        }
+    }
+
+    @Test
     fun aDirectUserAnswerFollowsTheToolAcknowledgmentAsUserText() = runBlocking {
         Endpoint().use { endpoint ->
             endpoint.enqueue { it.stream(textResponse("I'll search Friday.")) }
@@ -363,6 +384,31 @@ class AnthropicModelClientTest {
             assertEquals(TokenUsage(12, 1), partial.usage)
             assertTrue(outputs.isEmpty())
             assertEquals(1, lookups.get())
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun interruptedBeforeFirstContentAtTokenLimitStopsBeforeRetry() = assertMessageStartLimit("")
+
+    @Test(timeout = 12_000)
+    fun overloadedBeforeFirstContentAtTokenLimitStopsBeforeRetry() =
+        assertMessageStartLimit(event("error", ""","error":{"type":"overloaded_error"}"""))
+
+    private fun assertMessageStartLimit(ending: String) = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.stream(messageStart("""{"input_tokens":100,"output_tokens":0}""") + ending) }
+            endpoint.enqueue { it.stream(textResponse("Done.")) }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.LimitReached, task.awaitResult())
+            assertEquals(1, endpoint.pendingRequestCount)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            val model = spans.single { it.operation == SpanOperation.Model }
+            assertEquals(1, model.attempt)
+            assertEquals(SpanStatus.Failed, model.status)
+            assertEquals(SpanError.PartialResponse, model.error)
+            assertEquals(TokenUsage(100, 0), model.usage)
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry })
         }
     }
 
@@ -633,6 +679,8 @@ private class Endpoint : AutoCloseable {
     fun enqueue(response: (HttpExchange) -> Unit) {
         responses.add(response)
     }
+
+    val pendingRequestCount: Int get() = requests.size
 
     fun request(): ReceivedRequest = checkNotNull(requests.poll(2, TimeUnit.SECONDS))
 
