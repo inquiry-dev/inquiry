@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.selects.select
@@ -315,7 +316,7 @@ class ScreenObservationService : AccessibilityService() {
             put("app", target.packageName)
             put("executed", false)
             put("launched", launched)
-            put("foreground", foregroundPackage() ?: "unknown")
+            put("foreground", "unknown")
             put("action", action.kind.name)
             action.number?.let { put("number", it) }
         }
@@ -348,7 +349,7 @@ class ScreenObservationService : AccessibilityService() {
             changed?.let { put("changed", it) }
             stable?.let { put("stable", it) }
             // Honest foreground: the real package when known, otherwise "unknown" — never guessed.
-            put("foreground", foregroundPackage() ?: "unknown")
+            put("foreground", if (status == "waiting_for_user") "unknown" else foregroundPackage() ?: "unknown")
             put("action", action.kind.name)
             action.number?.let { put("number", it) }
             reason?.let { put("reason", it) }
@@ -409,7 +410,10 @@ class ScreenObservationService : AccessibilityService() {
                 return@withContext nonObserved(before)
             }
             val preview = ScreenActions.preview(before.entries, action, extraConsequentialKeywords)
-                ?: return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
+                ?: run {
+                    modelSnapshots.invalidate(interaction.taskId)
+                    return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
+                }
             // Both addresses (target and submit) must be known in the current Task's fresh
             // model-visible snapshot and still match the fresh tree. A missing prior number,
             // another Task's snapshot, or approval from an earlier snapshot is never accepted.
@@ -433,120 +437,109 @@ class ScreenObservationService : AccessibilityService() {
                 prompt<Boolean>(request) { reply -> overlay.actionApproval(preview, reply) }
             }
             if (!approved) return@withContext noReply()
-            guardedAct {
-                // Cancellation is honoured between effects (never deferred across the whole
-                // sequence); each individual system action below is a single synchronous call.
-                run {
-                    when {
-                        !sameWindow(request) -> {
-                            modelSnapshots.invalidate(interaction.taskId)
-                            paused(request.reason ?: "unexpected_window")
-                        }
-                        !panelVisible(request) -> {
-                            modelSnapshots.invalidate(interaction.taskId)
-                            paused("overlay_unavailable")
-                        }
-                        else -> {
-                            val pre = observe(target, request.windowId, overlay)
-                            when {
-                                pre.status != "observed" -> {
-                                    modelSnapshots.invalidate(interaction.taskId)
-                                    nonObserved(pre)
-                                }
-                                !currentCoroutineContext().isActive ->
-                                    result("cancelled", accepted = false, executed = false, preview = preview)
-                                ScreenActions.isWholeSnapshotStale(before.entries, pre.entries) -> {
-                                    modelSnapshots.invalidate(interaction.taskId)
-                                    result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
-                                }
-                                addressedNumbers.isNotEmpty() &&
-                                    ScreenActions.missingNumbers(modelSnapshots.recorded(interaction.taskId), addressedNumbers).isNotEmpty() ->
-                                    result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
-                                preview.entry != null && actionNumber != null &&
-                                    ScreenActions.isStale(preview.entry, pre.entries, actionNumber) ->
-                                    result("stale_number", changed = pre.tree != before.tree, reason = "screen_changed_reread", preview = preview)
-                                preview.submitEntry != null && submitNumber != null &&
-                                    ScreenActions.isStale(preview.submitEntry, pre.entries, submitNumber) ->
-                                    result("stale_number", changed = pre.tree != before.tree, reason = "screen_changed_reread", preview = preview)
-                                else -> {
-                                    request.executing = true
-                                    try {
-                                        val accepted = when (action.kind) {
-                                            UiActionKind.Back -> performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                                            UiActionKind.OpenApp -> launched
-                                            UiActionKind.Wait -> { delay(action.waitMillis ?: 1_000L); true }
-                                            UiActionKind.Type -> {
-                                                val typed = performOnTarget(target, request, actionNumber ?: -1, UiActionKind.Type, action.text)
-                                                if (submitNumber == null) {
-                                                    typed
-                                                } else {
-                                                    // Never submit after a failed or cancelled type, a changed
-                                                    // screen, a different/sensitive target, or entered text
-                                                    // that differs from the approved text. The old code
-                                                    // combined the two booleans but still performed submit.
-                                                    val mid = if (typed) observe(target, request.windowId, overlay) else null
-                                                    val targetNow = mid?.entries?.firstOrNull { it.number == actionNumber }
-                                                    val targetFresh = preview.entry != null && targetNow != null &&
-                                                        ScreenActions.identityMatchesTypeTarget(preview.entry, targetNow)
-                                                    val submitFresh = mid?.status == "observed" && preview.submitEntry != null &&
-                                                        !ScreenActions.isStale(preview.submitEntry, mid.entries, submitNumber)
-                                                    val entered = if (typed && mid?.status == "observed") {
-                                                        readEnteredText(target, request, actionNumber ?: -1)
-                                                    } else null
-                                                    val maySubmit = ScreenActions.canSubmitAfterType(
-                                                        typed = typed,
-                                                        cancelled = !currentCoroutineContext().isActive,
-                                                        targetFresh = targetFresh,
-                                                        enteredText = entered,
-                                                        expectedText = action.text,
-                                                        submitFresh = submitFresh,
-                                                    ) && request.reason == null && sameWindow(request)
-                                                    if (!maySubmit) false else {
-                                                        performOnTarget(target, request, submitNumber, UiActionKind.Click, null)
-                                                    }
-                                                }
-                                            }
-                                            else -> performOnTarget(target, request, actionNumber ?: -1, action.kind, null)
-                                        }
-                                        var latest = observe(target, request.windowId, overlay)
-                                        var stable = false
-                                        val deadline = SystemClock.uptimeMillis() + 3_000L
-                                        var previousTree = latest.tree
-                                        while (latest.status == "observed" && SystemClock.uptimeMillis() < deadline) {
-                                            delay(200)
-                                            val next = observe(target, request.windowId, overlay)
-                                            latest = next
-                                            if (next.tree != null && next.tree == previousTree) { stable = true; break }
-                                            previousTree = next.tree
-                                        }
-                                        when {
-                                            latest.status == "waiting_for_user" -> {
-                                                // Failed/sensitive readback: no stale snapshot survives the wait.
-                                                modelSnapshots.invalidate(interaction.taskId)
-                                                result("waiting_for_user", accepted = accepted, executed = true,
-                                                    reason = latest.reason, preview = preview)
-                                            }
-                                            latest.status != "observed" -> {
-                                                modelSnapshots.invalidate(interaction.taskId)
-                                                result("action_failed", accepted = accepted, changed = null,
-                                                    stable = stable, reason = latest.status, executed = true, preview = preview)
-                                            }
-                                            else -> {
-                                                // The returned tree is model-visible; it becomes the
-                                                // only addressable snapshot for this Task.
-                                                modelSnapshots.record(interaction.taskId, latest.entries)
-                                                result(if (accepted) "acted" else "action_failed",
-                                                    accepted = accepted, changed = latest.tree != before.tree,
-                                                    stable = stable, tree = latest.tree, executed = true, preview = preview)
-                                            }
-                                        }
-                                    } finally {
-                                        request.executing = false
-                                    }
-                                }
-                            }
+            guardedAct act@{
+                val owner = currentCoroutineContext().job
+                fun stale(executed: Boolean = false): JsonObject {
+                    modelSnapshots.invalidate(interaction.taskId)
+                    return result("stale_number", changed = true, reason = "screen_changed_reread",
+                        accepted = false, executed = executed, preview = preview)
+                }
+                fun stopped(executed: Boolean, accepted: Boolean): JsonObject {
+                    modelSnapshots.invalidate(interaction.taskId)
+                    return result("waiting_for_user", reason = request.reason ?: "unexpected_window",
+                        executed = executed, accepted = accepted)
+                }
+                if (!canReply(request)) return@act stopped(false, false)
+                request.executing = true
+                try {
+                    // The approved snapshot, the complete current tree and the actual receiver
+                    // are checked together. Never look a number up again in a different root.
+                    var accepted = false
+                    var fresh = false
+                    val operation = VisibleScreen.Operation(actionNumber, action.kind) { screen, node, _ ->
+                        fresh = !ScreenActions.isWholeSnapshotStale(before.entries, screen.entries) &&
+                            (addressedNumbers.isEmpty() || !ScreenActions.isWholeSnapshotStale(
+                                modelSnapshots.recorded(interaction.taskId), screen.entries))
+                        if (!fresh || !canReply(request) || !owner.isActive) return@Operation
+                        accepted = when (action.kind) {
+                            UiActionKind.Back -> performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                            UiActionKind.OpenApp -> launched
+                            UiActionKind.Wait -> true
+                            else -> node?.perform(action.kind, action.text) == true
                         }
                     }
+                    val pre = observe(target, request.windowId, overlay, operation = operation)
+                    if (pre.status != "observed") {
+                        modelSnapshots.invalidate(interaction.taskId)
+                        return@act nonObserved(pre)
+                    }
+                    if (request.reason != null) return@act stopped(false, false)
+                    if (!fresh) return@act stale()
+                    owner.ensureActive()
+                    if (action.kind == UiActionKind.Wait && !request.waitForReadback(action.waitMillis ?: 1_000L)) {
+                        return@act stopped(true, false)
+                    }
+                    if (accepted && action.kind == UiActionKind.Type && submitNumber != null) {
+                        // The typed value may have changed. Check the exact raw text and the
+                        // approved submit receiver in a single fresh, fully inspected tree.
+                        accepted = false
+                        val submit = VisibleScreen.Operation(submitNumber, UiActionKind.Click, actionNumber) { screen, node, entered ->
+                            val field = screen.entries.firstOrNull { it.number == actionNumber }
+                            val targetFresh = preview.entry != null && field != null &&
+                                ScreenActions.identityMatchesTypeTarget(preview.entry, field)
+                            val submitFresh = !ScreenActions.isStale(preview.submitEntry, screen.entries, submitNumber)
+                            fresh = targetFresh && submitFresh && before.entries.filterNot { it.number == actionNumber } ==
+                                screen.entries.filterNot { it.number == actionNumber }
+                            if (fresh && canReply(request) && ScreenActions.canSubmitAfterType(
+                                    typed = true, cancelled = !owner.isActive, targetFresh = targetFresh,
+                                    enteredText = entered, expectedText = action.text, submitFresh = submitFresh,
+                                )) {
+                                accepted = node?.perform(UiActionKind.Click, null) == true
+                            }
+                        }
+                        val mid = observe(target, request.windowId, overlay, operation = submit)
+                        if (mid.status != "observed") {
+                            modelSnapshots.invalidate(interaction.taskId)
+                            return@act result(mid.status, reason = mid.reason, executed = true, accepted = false)
+                        }
+                        if (request.reason != null) return@act stopped(true, false)
+                        if (!fresh) return@act stale(executed = true)
+                        owner.ensureActive()
+                    }
+                    var latest = observe(target, request.windowId, overlay)
+                    var stable = false
+                    val deadline = SystemClock.uptimeMillis() + 3_000L
+                    var previousTree = latest.tree
+                    while (latest.status == "observed" && SystemClock.uptimeMillis() < deadline) {
+                        if (!request.waitForReadback(200)) return@act stopped(true, accepted)
+                        val next = observe(target, request.windowId, overlay)
+                        latest = next
+                        if (next.tree != null && next.tree == previousTree) { stable = true; break }
+                        previousTree = next.tree
+                    }
+                    when {
+                        latest.status == "waiting_for_user" -> {
+                            // Failed/sensitive readback: no stale snapshot survives the wait.
+                            modelSnapshots.invalidate(interaction.taskId)
+                            result("waiting_for_user", accepted = accepted, executed = true,
+                                reason = latest.reason)
+                        }
+                        latest.status != "observed" -> {
+                            modelSnapshots.invalidate(interaction.taskId)
+                            result("action_failed", accepted = accepted, changed = null,
+                                stable = stable, reason = latest.status, executed = true, preview = preview)
+                        }
+                        else -> {
+                            // The returned tree is model-visible; it becomes the
+                            // only addressable snapshot for this Task.
+                            modelSnapshots.record(interaction.taskId, latest.entries)
+                            result(if (accepted) "acted" else "action_failed",
+                                accepted = accepted, changed = latest.tree != before.tree,
+                                stable = stable, tree = latest.tree, executed = true, preview = preview)
+                        }
+                    }
+                } finally {
+                    request.executing = false
                 }
             }
         } finally {
@@ -627,35 +620,6 @@ class ScreenObservationService : AccessibilityService() {
         false
     }
 
-    private fun performOnTarget(
-        target: ComponentName,
-        request: OverlayRead,
-        number: Int,
-        kind: UiActionKind,
-        text: String?,
-    ): Boolean = try {
-        withTargetWindow(request.windowId, request.overlay) { window ->
-            val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
-            if (root == null) false else AndroidNode(root, target.packageName, request.windowId).use { node ->
-                VisibleScreen.perform(node, target.packageName,
-                    packageManager.getApplicationInfo(target.packageName, 0).loadLabel(packageManager).toString(),
-                    number, kind, text)
-            }
-        } ?: false
-    } catch (_: RuntimeException) {
-        false
-    }
-
-    private fun readEnteredText(target: ComponentName, request: OverlayRead, number: Int): String? = try {
-        withTargetWindow(request.windowId, request.overlay) { window ->
-            val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
-            if (root == null) null else AndroidNode(root, target.packageName, request.windowId).use { node ->
-                VisibleScreen.numberedText(node, number)
-            }
-        }
-    } catch (_: RuntimeException) {
-        null
-    }
 
     @Suppress("DEPRECATION")
     private fun foregroundPackage(): String? = try {
@@ -804,6 +768,7 @@ class ScreenObservationService : AccessibilityService() {
         windowId: Int,
         overlay: ConsentOverlay? = null,
         forScreenshot: Boolean = false,
+        operation: VisibleScreen.Operation? = null,
     ): Observation {
         val targetPackage = component.packageName
         return try {
@@ -813,10 +778,12 @@ class ScreenObservationService : AccessibilityService() {
                     Observation("waiting_for_user", "protected_window", targetPackage)
                 } else AndroidNode(root, targetPackage, windowId).use {
                     val app = packageManager.getApplicationInfo(targetPackage, 0)
-                    VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString(), forScreenshot)
+                    VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString(), forScreenshot, operation)
                 }
             } ?: Observation("unexpected_screen")
-            if (result.status != "observed") return result
+            // An operation rechecks the window and overlay immediately before dispatch.
+            // A successful effect can itself change the window.
+            if (operation != null || result.status != "observed") return result
             if (withTargetWindow(windowId, overlay) { true } == true) {
                 result
             } else Observation("unexpected_screen")
@@ -885,6 +852,13 @@ class ScreenObservationService : AccessibilityService() {
         var sawPanel = false
         var reason: String? = null
             private set
+
+        /** Stop ends either delay immediately. The next observation still verifies the target window. */
+        suspend fun waitForReadback(millis: Long): Boolean {
+            withTimeoutOrNull(millis) { stopped.await() }
+            if (overlay?.isShowing != true) stop("overlay_unavailable")
+            return reason == null
+        }
 
         fun stop(reason: String) {
             if (this.reason != null) return

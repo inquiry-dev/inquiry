@@ -71,6 +71,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAccessibilityService
+import org.robolectric.shadows.ShadowAccessibilityWindowInfo
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.util.ReflectionHelpers
 
@@ -78,6 +79,154 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [30], manifest = Config.NONE, shadows = [ConsentedObservationTest.ServiceConnection::class])
 @Suppress("DEPRECATION")
 class ConsentedObservationTest {
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun reorderingIdenticallyLabelledRowsAfterPreviewRequiresRereadWithoutEitherClick() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val clicks = mutableListOf<String>()
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    val previous = request.history.lastOrNull()
+                    when (previous?.call?.name) {
+                        null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture", "{}")))
+                        "read_fixture" -> emit(ModelOutput.Call(ToolCall("open", "operate_fixture",
+                            """{"action":"click","number":2,"consequential":false}""")))
+                        else -> emit(ModelOutput.Text(previous.result.value.toString()))
+                    }
+                    TokenUsage(1, 1)
+                }
+            }))
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Open the first order", "fixture",
+                integrations = setOf("read_fixture", "operate_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName)))
+            try {
+                fun showRows(swapped: Boolean = false) {
+                    await { service.serviceInfo.eventTypes != 0 }
+                    val ids = if (swapped) listOf("blue", "red") else listOf("red", "blue")
+                    showWindow(service, target, "Orders", sendEvent = !swapped, rows = ids) { clicks += it }
+                    await { overlayWindows().isNotEmpty() }
+                    exposeOverlayWindows(service)
+                }
+                click("Read visible screen", "Prepare read")
+                showRows()
+                tapOverlay(service, "Grant for this task")
+                tapOverlay(service, "Order list")
+                tapOverlay(service, "Approve one read")
+                click("Operate Logistics screen", "Prepare action")
+                showRows()
+                await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+                // No accessibility event warns the service. The numbered text is unchanged.
+                showRows(swapped = true)
+                tapOverlay(service, "Approve action")
+                await { task.state.value.result != null }
+                val result = (task.state.value.result as TaskResult.Completed).text
+                assertEquals(emptyList<String>(), clicks)
+                assertTrue(result, result.contains("screen_changed_reread"))
+                assertTrue(result, result.contains("\"executed\":false"))
+            } finally {
+                if (task.state.value.result == null) {
+                    runBlocking { inquiry.cancel(task.id) }
+                    await { task.state.value.result != null }
+                }
+                service.onDestroy()
+            }
+        }
+    }
+
+    private fun tapOverlay(service: AccessibilityService, label: String) {
+        fun button() = overlayWindows().flatMap(::labels).singleOrNull { it.text == label }
+        await { (button()?.width ?: 0) > 0 }
+        exposeOverlayWindows(service)
+        touch(checkNotNull(button()))
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun stopDuringAnApprovedWaitBlocksReadbackAndModelUntilContinue() = checkPause(waitMillis = 3_000)
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun stopWhileWaitingForAStableTreeBlocksModelUntilContinue() = checkPause(waitMillis = 0)
+
+    @Implements(AccessibilityWindowInfo::class)
+    class CountingWindow : ShadowAccessibilityWindowInfo() {
+        companion object { var reads = 0 }
+
+        @Implementation
+        override fun getRoot(): AccessibilityNodeInfo? = super.getRoot()?.also { reads++ }
+    }
+
+    private fun checkPause(waitMillis: Int) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val calls = AtomicInteger()
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    if (calls.incrementAndGet() == 1) {
+                        emit(ModelOutput.Call(ToolCall("act", "operate_fixture",
+                            """{"action":"wait","wait_millis":$waitMillis,"consequential":false}""")))
+                    } else {
+                        emit(ModelOutput.Text(request.history.last().result.value.toString()))
+                    }
+                    TokenUsage(1, 1)
+                }
+            }))
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Wait for the order status", "fixture",
+                integrations = setOf("operate_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("operate_fixture" to target.packageName)))
+            try {
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, "Before pause")
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                tapOverlay(service, "Grant for this task")
+                await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+                val previewReads = CountingWindow.reads
+                tapOverlay(service, "Approve action")
+                // Wait for the pre-effect check, or for the first stability sample as well.
+                val expectedReads = previewReads + if (waitMillis == 0) 2 else 1
+                await { CountingWindow.reads >= expectedReads }
+                tapOverlay(service, "Stop & pause")
+                await { overlayWindows().isEmpty() }
+                showWindow(service, target, "After pause", sendEvent = false)
+                shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+                await { task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused ||
+                    task.state.value.result != null }
+                assertEquals("No model request before Continue", 1, calls.get())
+                assertEquals("No tree read before Continue", expectedReads, CountingWindow.reads)
+                assertEquals("ui_operation_paused", task.state.value.pendingHostUi?.category)
+                assertEquals(0, service.serviceInfo.eventTypes)
+                click("Screen reading paused", "Continue")
+                await { task.state.value.result != null }
+                val result = (task.state.value.result as TaskResult.Completed).text
+                assertTrue(result.contains("\"handoff\":\"completed\""))
+                assertFalse(result.contains("After pause"))
+                assertEquals(2, calls.get())
+            } finally {
+                if (task.state.value.result == null) {
+                    runBlocking { inquiry.cancel(task.id) }
+                    await { task.state.value.result != null }
+                }
+                service.onDestroy()
+            }
+        }
+    }
+
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -549,6 +698,8 @@ class ConsentedObservationTest {
         protectedScreen: Boolean = false,
         includeTree: Boolean = true,
         sendEvent: Boolean = true,
+        rows: List<String> = emptyList(),
+        onClick: (String) -> Unit = {},
     ) {
         val window = AccessibilityWindowInfo.obtain()
         val windowId = 3
@@ -576,6 +727,16 @@ class ConsentedObservationTest {
         })
         if (warning != null) {
             shadowOf(root).addChild(node("neutral", "android.widget.TextView").apply { hintText = warning })
+        }
+        for (id in rows) {
+            val row = node(id, "android.widget.LinearLayout").apply {
+                isEnabled = true
+                isClickable = true
+                addAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            shadowOf(row).setOnPerformActionListener { _, _ -> onClick(id); true }
+            shadowOf(row).addChild(node("details", "android.widget.TextView").apply { this.text = "Details" })
+            shadowOf(root).addChild(row)
         }
         if (includeTree) shadowWindow.setRoot(root)
         shadowOf(service).setWindows(listOf(window))

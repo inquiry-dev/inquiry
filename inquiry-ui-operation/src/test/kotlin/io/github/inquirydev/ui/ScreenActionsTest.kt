@@ -130,6 +130,42 @@ class ScreenActionsTest {
         assertTrue(ScreenActions.isStale(before[0], emptyList(), 1))
     }
 
+    @Test fun missingFirstChildNeverRedirectsTheApprovedClickToTheNextButton() {
+        val red = Node(text = "Red", clickable = true)
+        val blue = Node(text = "Blue", clickable = true)
+        val children = mutableListOf<Node?>(red, blue)
+        val tree = Node(children = children)
+        val approved = VisibleScreen.observe(tree, "dev.inquiry.logistics", "Inquiry Logistics")
+        assertEquals("Red", approved.entries.first().label)
+        children[0] = null
+        assertEquals("unreadable", VisibleScreen.observe(tree, "dev.inquiry.logistics", "Inquiry Logistics").status)
+        val accepted = VisibleScreen.perform(tree, "dev.inquiry.logistics", "Inquiry Logistics", 1, UiActionKind.Click, null)
+        assertTrue(red.performed.isEmpty())
+        assertTrue("Blue must not inherit Red's number", blue.performed.isEmpty())
+        assertFalse(accepted)
+    }
+
+    @Test fun laterInvalidNodeBlocksBothEarlierEffectAndEditableReadback() {
+        for (invalid in listOf(null, Node(sensitive = true), Node(hint = "Verification code"),
+            Node(protectedWindow = true), Node(inTargetWindow = false), Node(unreadableScreen = true))) {
+            val field = Node(text = "B24", editable = true)
+            val tree = Node(children = listOf(field, invalid))
+            assertNull(VisibleScreen.numberedText(tree, 1))
+            assertFalse(VisibleScreen.perform(tree, "dev.inquiry.logistics", "Inquiry Logistics", 1, UiActionKind.Type, "D42"))
+            assertTrue(field.performed.isEmpty())
+        }
+    }
+
+    @Test fun reorderingUnlabelledClickTargetsInvalidatesIdenticalNumberedLabels() {
+        val red = Node("red", clickable = true, children = listOf(Node(text = "Details")))
+        val blue = Node("blue", clickable = true, children = listOf(Node(text = "Details")))
+        fun snapshot(vararg rows: Node) = VisibleScreen.observe(Node(children = rows.toList()),
+            "dev.inquiry.logistics", "Inquiry Logistics").entries
+        val approved = snapshot(red, blue)
+        assertFalse(ScreenActions.isWholeSnapshotStale(approved, snapshot(red, blue)))
+        assertTrue(ScreenActions.isWholeSnapshotStale(approved, snapshot(blue, red)))
+    }
+
     @Test fun performClicksNumberedNodeAndScrollsScrollableAncestor() {
         val button = Node(text = "Search", type = "Button", clickable = true)
         val row = Node(text = "Order B24", clickable = true)
@@ -167,7 +203,7 @@ class ScreenActionsTest {
     private class Node(
         override val id: String? = null,
         override val visible: Boolean = true,
-        val children: List<Node> = emptyList(),
+        val children: List<Node?> = emptyList(),
         override val sensitive: Boolean = false,
         override val inTargetWindow: Boolean = true,
         override val protectedWindow: Boolean = false,
@@ -186,7 +222,7 @@ class ScreenActionsTest {
         val performed = mutableListOf<Pair<UiActionKind, String?>>()
         override val container get() = children.isNotEmpty()
         override val childCount get() = children.size
-        override fun child(index: Int): VisibleNode = children[index]
+        override fun child(index: Int): VisibleNode? = children[index]
         override fun perform(kind: UiActionKind, text: String?): Boolean {
             performed += kind to text
             return enabled
