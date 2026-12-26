@@ -1,8 +1,11 @@
 package io.github.inquirydev.host
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Instrumentation
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -15,6 +18,7 @@ import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -26,13 +30,44 @@ import org.junit.Test
 
 class SharedFileGrantDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val host = instrumentation.targetContext
+    private val receiver = ComponentName(instrumentation.context.packageName, HandoffReceiver::class.java.name)
 
     @Test
-    fun theReceivingAppCannotReopenAfterAndroidRevokesItsReadGrant() {
-        val host = instrumentation.targetContext
+    fun theReceivingAppCannotOpenAgainOnceAndroidEndsItsReadGrant() = withSharedPdf { screen, uri, copy ->
+        // FLAG_GRANT_READ_URI_PERMISSION on the launch belongs to the receiving Activity and ends with it.
+        // Context.revokeUriPermission(packageName, uri, flags) only removes grantUriPermission() grants.
+        openWithoutGrant(screen, uri, "while granted")
+        assertTrue(nodeContaining("probe: while granted", receiver.packageName).text.contains(SAMPLE_SHA256))
+        back()
+        awaitGone("probe: while granted")
+        back()
+        awaitGone("SHA-256:")
+        val receiverUid = host.packageManager.getApplicationInfo(receiver.packageName, 0).uid
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        while (host.checkUriPermission(uri, 0, receiverUid, Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            assertTrue("The grant outlived the receiving Activity", SystemClock.uptimeMillis() < deadline)
+            SystemClock.sleep(50)
+        }
+
+        openWithoutGrant(screen, uri, "after lapse")
+        assertTrue(nodeContaining("probe: after lapse", receiver.packageName).text.contains("PDF unavailable"))
+        assertTrue("The refusal must not come from expiry or cleanup", copy.isFile)
+    }
+
+    @Test
+    fun theReceivingAppCannotOpenAgainAfter24HoursWhileItsReadGrantLasts() = withSharedPdf { _, _, copy ->
+        assertTrue(copy.setLastModified(System.currentTimeMillis() - 25L * 60 * 60 * 1000))
+        click("SHA-256:", receiver.packageName)
+        nodeContaining("PDF unavailable", receiver.packageName)
+    }
+
+    /** Shares the sample PDF with the receiving app and runs [check] once it has read the copy. */
+    private fun withSharedPdf(check: (ActivityScenario<MainActivity>, Uri, File) -> Unit) {
         val asset = "inquiry-sample.pdf"
         assumeTrue("The synthetic PDF is bundled in Core", host.assets.list("").orEmpty().contains(asset))
-        val receiver = ComponentName(instrumentation.context.packageName, HandoffReceiver::class.java.name)
         assertNotEquals(host.applicationInfo.uid,
             host.packageManager.getApplicationInfo(receiver.packageName, 0).uid)
         val sent = AtomicReference<Uri>()
@@ -79,19 +114,40 @@ class SharedFileGrantDeviceTest {
                 click("Allow once")
                 val preview = nodeContaining("SHA-256:", receiver.packageName)
                 assertEquals(receiver.packageName, preview.packageName.toString())
-                assertTrue(preview.text.contains("2b4527e0f9a0e6697616d391f0945ec1a3a414bc5d86cf2665c8f85e9e4cef87"))
+                assertTrue(preview.text.contains(SAMPLE_SHA256))
 
                 val uri = checkNotNull(sent.get())
-                host.revokeUriPermission(receiver.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                click("SHA-256:", receiver.packageName)
-                nodeContaining("PDF unavailable", receiver.packageName)
+                check(screen, uri, host.noBackupFilesDir.resolve("inquiry-shares").resolve(uri.pathSegments[0]))
             } finally {
                 instrumentation.removeMonitor(monitor)
-                sent.get()?.let { host.revokeUriPermission(receiver.packageName, it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                sent.get()?.let { host.revokeUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 source.delete()
-                instrumentation.uiAutomation.performGlobalAction(
-                    android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                back()
             }
+        }
+    }
+
+    /** Starts the receiver again with the same URI but no grant, so only an earlier grant can let it read. */
+    private fun openWithoutGrant(screen: ActivityScenario<MainActivity>, uri: Uri, probe: String) {
+        screen.onActivity {
+            it.startActivity(Intent(Intent.ACTION_SEND).setComponent(receiver).setType("application/pdf")
+                .putExtra(Intent.EXTRA_STREAM, uri).putExtra("probe", probe)
+                // ClipData without the URI stops Android from adding a read grant for EXTRA_STREAM.
+                .apply { clipData = ClipData.newPlainText("", "") })
+        }
+    }
+
+    private fun back() {
+        instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+    }
+
+    private fun awaitGone(text: String) {
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        while (instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
+                ?.any { it.isVisibleToUser && it.packageName.toString() == receiver.packageName } != false
+        ) {
+            assertTrue("Still showing $text", SystemClock.uptimeMillis() < deadline)
+            SystemClock.sleep(50)
         }
     }
 
@@ -109,5 +165,9 @@ class SharedFileGrantDeviceTest {
             SystemClock.sleep(50)
         } while (SystemClock.uptimeMillis() < deadline)
         throw AssertionError("Could not find $text")
+    }
+
+    private companion object {
+        const val SAMPLE_SHA256 = "2b4527e0f9a0e6697616d391f0945ec1a3a414bc5d86cf2665c8f85e9e4cef87"
     }
 }
