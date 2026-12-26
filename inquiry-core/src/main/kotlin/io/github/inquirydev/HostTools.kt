@@ -385,6 +385,8 @@ class HostTools internal constructor(
             throw cancelled
         } catch (failure: ToolFailure) {
             ToolResult(error = failure.publicReason)
+        } catch (failure: ShareFailure) {
+            failedShare(failure.reason)
         } catch (_: DataTransferRejected) {
             rejectedDataTransfer
         } catch (_: ToolRejection) {

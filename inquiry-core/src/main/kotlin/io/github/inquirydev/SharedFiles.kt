@@ -10,7 +10,9 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.provider.Settings
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -41,6 +43,7 @@ internal class SharedFile(
     private val directory = shareDirectory(context)
     private val pending = directory.resolve(".pending-$token")
     private val published = directory.resolve(token)
+    private val lifetime = ShareLifetime(context, published)
     private var handedOff = false
     private lateinit var approvedVersion: Version
 
@@ -121,7 +124,7 @@ internal class SharedFile(
     /** Publish a unique URI only as part of the approved, explicit Activity launch. */
     fun dispatchIntent(intent: Intent): Intent {
         try {
-            Files.setLastModifiedTime(pending.toPath(), FileTime.fromMillis(System.currentTimeMillis()))
+            lifetime.mark(pending)
             Files.move(pending.toPath(), published.toPath(), ATOMIC_MOVE)
         } catch (error: IOException) {
             throw writeSnapshotFailure(error)
@@ -136,16 +139,19 @@ internal class SharedFile(
 
     fun handedOff() {
         handedOff = true
-        // Keep the pre-launch timestamp as a conservative fallback if the update fails.
         // The Activity already has the URI and may have opened the file.
-        published.setLastModified(System.currentTimeMillis())
-        scheduleCleanup(published)
+        try {
+            lifetime.mark(published)
+        } catch (_: IOException) {
+            // The earlier mark still bounds new reads.
+        }
+        lifetime.scheduleCleanup()
     }
 
     suspend fun discardIfUndelivered() = withContext(NonCancellable + Dispatchers.IO) {
         if (!handedOff) {
             pending.delete()
-            published.delete()
+            lifetime.discard()
         }
     }
 }
@@ -153,11 +159,18 @@ internal class SharedFile(
 /** Serves only approved snapshots. Android checks the temporary URI grant before calling this provider. */
 class SharedFileProvider : ContentProvider() {
     override fun onCreate(): Boolean {
-        val directory = shareDirectory(checkNotNull(context))
+        val app = checkNotNull(context)
+        val directory = shareDirectory(app)
         cleanupExecutor.execute {
             for (file in directory.listFiles().orEmpty()) {
-                if (isFileId(file.name)) scheduleCleanup(file)
-                if (file.name.startsWith(".pending-") && expired(file)) file.delete()
+                if (isFileId(file.name)) ShareLifetime(app, file).scheduleCleanup()
+                if (file.name.startsWith(".pending-") && wallRemaining(file) == 0L) file.delete()
+            }
+            // A crash between writing a mark and publishing its copy can orphan the mark.
+            for (stamp in timeDirectory(app).listFiles().orEmpty()) {
+                if (System.currentTimeMillis() - stamp.lastModified() >= maximumShareMillis &&
+                    !directory.resolve(stamp.name).exists()
+                ) stamp.delete()
             }
         }
         return true
@@ -198,7 +211,7 @@ class SharedFileProvider : ContentProvider() {
             !isFileId(segments[0]) || !segments[1].matches(mimeTypePattern)
         ) throw FileNotFoundException("Shared file unavailable")
         val file = shareDirectory(app).resolve(segments[0])
-        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) || expired(file)) {
+        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) || ShareLifetime(app, file).remaining() == 0L) {
             throw FileNotFoundException("Shared file unavailable")
         }
         return file
@@ -208,21 +221,67 @@ class SharedFileProvider : ContentProvider() {
 private const val SHARE_AUTHORITY_SUFFIX = ".inquiry.shared-files"
 private val maximumShareMillis = TimeUnit.HOURS.toMillis(24)
 private fun shareDirectory(context: Context) = context.noBackupFilesDir.resolve("inquiry-shares")
-private fun remainingLifetime(file: File): Long {
+private fun timeDirectory(context: Context) = context.noBackupFilesDir.resolve("inquiry-share-times")
+private fun wallRemaining(file: File): Long {
     val age = System.currentTimeMillis() - file.lastModified()
     return if (age in 0 until maximumShareMillis) maximumShareMillis - age else 0L
 }
 
-private fun expired(file: File) = remainingLifetime(file) == 0L
-
 private val cleanupExecutor = ScheduledThreadPoolExecutor(1) { work ->
     Thread(work, "Inquiry shared file cleanup").apply { isDaemon = true }
 }
-private fun scheduleCleanup(file: File) {
-    val remaining = remainingLifetime(file)
-    if (remaining > 0) {
-        cleanupExecutor.schedule({ scheduleCleanup(file) }, remaining, TimeUnit.MILLISECONDS)
-    } else if (!file.delete() && file.exists()) {
-        cleanupExecutor.schedule({ scheduleCleanup(file) }, 1, TimeUnit.MINUTES)
+
+// If the device hides its boot count, only this process can attest to the same boot.
+private val processKey = UUID.randomUUID().toString()
+private fun bootKey(context: Context): String = try {
+    Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        .takeIf { it >= 0 }?.toString() ?: processKey
+} catch (_: SecurityException) {
+    processKey
+}
+
+/** Each URI has its own elapsed-time origin, even for repeated shares of one File ID. */
+private class ShareLifetime(private val context: Context, private val file: File) {
+    private val stamp = timeDirectory(context).resolve(file.name)
+
+    fun mark(copy: File) {
+        val elapsed = SystemClock.elapsedRealtime()
+        Files.setLastModifiedTime(copy.toPath(), FileTime.fromMillis(System.currentTimeMillis()))
+        val directory = Files.createDirectories(stamp.toPath().parent)
+        val staging = Files.createTempFile(directory, ".pending-", null)
+        try {
+            staging.toFile().writeText("${bootKey(context)}:$elapsed")
+            Files.move(staging, stamp.toPath(), ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(staging)
+        }
+    }
+
+    fun remaining(): Long {
+        val saved = try {
+            stamp.readText()
+        } catch (_: IOException) {
+            // Missing or legacy records cannot establish the elapsed deadline.
+            return 0L
+        }
+        if (saved.substringBefore(':') != bootKey(context)) return 0L
+        val start = saved.substringAfter(':', "").toLongOrNull() ?: return 0L
+        val age = SystemClock.elapsedRealtime() - start
+        if (age !in 0 until maximumShareMillis) return 0L
+        return minOf(maximumShareMillis - age, wallRemaining(file))
+    }
+
+    fun discard(): Boolean {
+        if (!file.delete() && file.exists()) return false
+        return stamp.delete() || !stamp.exists()
+    }
+
+    fun scheduleCleanup() {
+        val remaining = remaining()
+        if (remaining > 0) {
+            cleanupExecutor.schedule({ scheduleCleanup() }, remaining, TimeUnit.MILLISECONDS)
+        } else if (!discard()) {
+            cleanupExecutor.schedule({ scheduleCleanup() }, 1, TimeUnit.MINUTES)
+        }
     }
 }
