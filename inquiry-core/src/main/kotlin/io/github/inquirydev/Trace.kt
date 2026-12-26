@@ -174,6 +174,11 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
         model = null
     }
 
+    suspend fun modelFailed(usage: TokenUsage) = update {
+        close(model, SpanStatus.Failed, SpanError.ModelClientFailure, usage)
+        model = null
+    }
+
     suspend fun modelDetail(kind: TraceDetailKind, text: String) {
         val parent = model ?: return
         store?.reviewDetail(id, parent, kind, JsonPrimitive(text))

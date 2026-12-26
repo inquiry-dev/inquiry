@@ -289,11 +289,17 @@ class Inquiry private constructor(
         } catch (_: SensitiveHandoffExpired) {
             currentCoroutineContext().ensureActive()
             TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired)
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
+            (failure as? ModelFailureWithUsage)?.usage?.let { task.trace.modelFailed(it) }
             TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure)
         }
     }
+}
+
+/** A terminal Model Client exception can report usage for the failed attempt's Trace span. */
+interface ModelFailureWithUsage {
+    val usage: TokenUsage?
 }
 
 fun interface ModelClient {

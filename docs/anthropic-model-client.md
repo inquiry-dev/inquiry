@@ -33,7 +33,7 @@ notes.register(inquiry)
 val task = inquiry.submit(TaskRequest("Find this week's meeting notes", "claude"))
 ```
 
-The client appends `/v1/messages` to the base URL, which defaults to `https://api.anthropic.com`. It gets a credential before each HTTP attempt. Use `ApiKey` for a runtime-provided API key or `BearerToken` for an endpoint that accepts bearer authentication. Keep long-lived developer keys out of the app. Errors expose only a failure category and the HTTP status when available.
+The client appends `/v1/messages` to the base URL, which defaults to `https://api.anthropic.com`. It gets a credential before each HTTP attempt. Use `ApiKey` for a runtime-provided API key or `BearerToken` for an endpoint that accepts bearer authentication. Keep long-lived developer keys out of the app. `AnthropicModelException` exposes the failure category, HTTP status when available and any reported usage. A terminal stream error fails the Task immediately. Its model Trace span retains the usage.
 
 Prompt caching is enabled by default. Set `promptCaching = false` to omit the Messages API cache setting. Returned `TokenUsage.inputTokens` includes regular input, cache reads, and cache writes. Inquiry counts the latest reported usage once per attempt, including partial responses. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
@@ -41,7 +41,9 @@ The client exposes `supportsImages` and `contextWindowTokens` through `ToolModel
 
 Direct replies to the built-in User Question follow the tool acknowledgment as user text. [Anthropic tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)
 
-The client streams text and releases tool calls only after a complete response. Before model content arrives, it retries eligible connection failures, HTTP 429 and 5xx responses up to twice. A response with `x-should-retry: false` ends the HTTP attempt immediately. The client honors `Retry-After` up to a 30-second wait per retry and returns the error when the server requests more time. Without that header, retries wait 250 ms and 500 ms. Interrupted responses that already carry model content surface as `PartialModelResponseException` for the Harness to handle. [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [Anthropic errors and retries](https://platform.claude.com/docs/en/api/errors)
+The client streams text and releases tool calls only after a complete response. Before model content or usage arrives, it retries eligible connection failures, HTTP 429 and 5xx responses up to twice. A response with `x-should-retry: false` ends the HTTP attempt immediately. The client honors `Retry-After` up to a 30-second wait per retry and returns the error when the server requests more time. Without that header, retries wait 250 ms and 500 ms. [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [Anthropic errors and retries](https://platform.claude.com/docs/en/api/errors)
+
+An interruption after content or usage arrives raises `PartialModelResponseException`. If `message_start` reports usage before the first content block, the Harness counts it against the Task limits before retrying a connection failure or eligible stream error. It waits at least as long as `Retry-After` requests and declines waits over 30 seconds.
 
 The stop reasons `max_tokens` and `model_context_window_exceeded` raise `PartialModelResponseException` with reason `OutputLimit` and `ContextLimit` respectively, even when the stream ends cleanly. The Harness discards partial text and calls, records available usage on the attempt's Trace span and checks the Task limits before retrying the whole step up to three times.
 

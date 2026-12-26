@@ -365,10 +365,12 @@ private suspend fun runModelLoop(
             retries++
             val limited = step == limits.maxSteps || tokenLimitReached()
             task.abandonModelResponse(step, retries, total, previousUsage)
-            task.trace.partial(!limited && retries <= 3, partial.usage)
+            val retryAfter = partial.retryAfterMillis ?: 0L
+            val retry = !limited && retries <= 3 && retryAfter <= 30_000L
+            task.trace.partial(retry, partial.usage)
             if (limited) return TaskResult.LimitReached
-            if (retries > 3) throw partial
-            delay(100L shl (retries - 1))
+            if (!retry) throw partial
+            delay(maxOf(retryAfter, 100L shl (retries - 1)))
             continue
         }
         currentCoroutineContext().ensureActive()

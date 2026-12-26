@@ -38,7 +38,11 @@ When the model asks a question, Inquiry sends a tool acknowledgment followed by 
 
 Streaming is enabled by default and expects an SSE Chat Completions response that includes token usage. Set `streaming = false` for a JSON response with usage. The client emits the complete text as a single delta in that mode. For either mode, a tool call is delivered after the response finishes and all its arguments have been validated.
 
-The client makes up to two retries for connection failures before any model content, HTTP 429, and HTTP 5xx. It honors `Retry-After` in seconds or as an HTTP date. If the requested delay exceeds 30 seconds, the request ends with the HTTP failure. For a terminal HTTP failure, `OpenAiModelException.statusCode` supplies the status code.
+The client makes up to two retries for connection failures before any model content or usage, HTTP 429, and HTTP 5xx. It honors `Retry-After` in seconds or as an HTTP date. If the requested delay exceeds 30 seconds, the request ends with the failure. For a terminal HTTP failure, `OpenAiModelException.statusCode` supplies the status code.
+
+If a stream disconnects after reporting usage but before content arrives, the Harness checks the Task limits with that usage included. It waits at least as long as `Retry-After` requests and declines waits over 30 seconds.
+
+A terminal response such as `content_filter` fails the Task immediately. `OpenAiModelException.usage` and the failed model Trace span retain any reported token counts.
 
 A `length` finish or a stream interrupted after text or tool fragments raises `PartialModelResponseException`. The Harness discards the partial response, records any reported usage on the attempt's Trace span and counts it toward the Task token limit. It retries the whole model step up to three times within the remaining Task limits. Completed tool results and direct answers stay in the history.
 

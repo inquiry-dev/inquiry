@@ -23,6 +23,7 @@ import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.UserAnswer
 import io.github.inquirydev.WaitReason
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.time.Instant
 import java.time.ZoneOffset
@@ -388,15 +389,77 @@ class AnthropicModelClientTest {
     }
 
     @Test(timeout = 12_000)
+    fun terminalAuthenticationErrorKeepsMessageStartUsageWithoutRetrying() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue {
+                it.stream(
+                    messageStart("""{"input_tokens":10,"output_tokens":0}""") +
+                        event("error", ""","error":{"type":"authentication_error","message":"Invalid fixture-key"}"""),
+                )
+            }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 10)))
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure), task.awaitResult())
+            assertEquals(1, endpoint.pendingRequestCount)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry || it.operation == SpanOperation.Tool })
+            val model = spans.single { it.operation == SpanOperation.Model }
+            assertEquals(SpanStatus.Failed, model.status)
+            assertEquals(SpanError.ModelClientFailure, model.error)
+            val export = ByteArrayOutputStream()
+            assertTrue(inquiry.traces.export(task.id, export))
+            assertFalse(export.toString("UTF-8").contains("fixture-key"))
+            assertEquals(TokenUsage(10, 0), model.usage)
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun overloadAfterMessageStartChargesUsageAndHonorsRetryAfter() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.overloadAfterMessageStart("5") }
+            endpoint.enqueue { it.stream(textResponse("Done.")) }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.Completed("Done.", emptyList(), emptyList(), 2, TokenUsage(19, 7)), task.awaitResult())
+            val first = endpoint.request()
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(endpoint.request().receivedAt - first.receivedAt) >= 4_950)
+            val models = inquiry.traces.get(task.id)!!.spans.filter { it.operation == SpanOperation.Model }
+            assertEquals(listOf(TokenUsage(1, 0), TokenUsage(18, 7)), models.map { it.usage })
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun overloadAfterMessageStartDeclinesRetryAfterBeyondTheWaitBudget() = runBlocking {
+        Endpoint().use { endpoint ->
+            endpoint.enqueue { it.overloadAfterMessageStart("31") }
+            endpoint.enqueue { it.stream(textResponse("Done.")) }
+            val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure), task.awaitResult())
+            assertEquals(1, endpoint.pendingRequestCount)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            assertEquals(TokenUsage(1, 0), spans.single { it.operation == SpanOperation.Model }.usage)
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry })
+        }
+    }
+
+    @Test(timeout = 12_000)
     fun interruptedBeforeFirstContentAtTokenLimitStopsBeforeRetry() = assertMessageStartLimit("")
 
     @Test(timeout = 12_000)
     fun overloadedBeforeFirstContentAtTokenLimitStopsBeforeRetry() =
         assertMessageStartLimit(event("error", ""","error":{"type":"overloaded_error"}"""))
 
-    private fun assertMessageStartLimit(ending: String) = runBlocking {
+    @Test(timeout = 12_000)
+    fun messageStartTokenLimitTakesPrecedenceOverExcessiveRetryAfter() =
+        assertMessageStartLimit(event("error", ""","error":{"type":"overloaded_error"}"""), retryAfter = "31")
+
+    private fun assertMessageStartLimit(ending: String, retryAfter: String? = null) = runBlocking {
         Endpoint().use { endpoint ->
-            endpoint.enqueue { it.stream(messageStart("""{"input_tokens":100,"output_tokens":0}""") + ending) }
+            endpoint.enqueue { exchange ->
+                retryAfter?.let { exchange.responseHeaders.set("Retry-After", it) }
+                exchange.stream(messageStart("""{"input_tokens":100,"output_tokens":0}""") + ending)
+            }
             endpoint.enqueue { it.stream(textResponse("Done.")) }
             val inquiry = Inquiry(mapOf("notes" to { endpoint.client() }))
             val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
@@ -708,6 +771,14 @@ private inline fun <reified T : Exception> expectFailure(block: () -> Unit): T {
         throw AssertionError("Expected ${T::class.simpleName}", failure)
     }
     throw AssertionError("Expected ${T::class.simpleName}")
+}
+
+private fun HttpExchange.overloadAfterMessageStart(retryAfter: String) {
+    responseHeaders.set("Retry-After", retryAfter)
+    stream(
+        messageStart("""{"input_tokens":1,"output_tokens":0}""") +
+            event("error", ""","error":{"type":"overloaded_error"}"""),
+    )
 }
 
 private fun HttpExchange.stream(body: String) {

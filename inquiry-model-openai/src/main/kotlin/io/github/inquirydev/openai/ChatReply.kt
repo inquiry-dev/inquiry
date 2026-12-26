@@ -16,12 +16,14 @@ import okio.BufferedSource
 
 internal class ChatReply(
     private val offeredTools: Boolean,
+    private val retryAfterMillis: Long?,
     private val emit: suspend (ModelOutput) -> Unit,
 ) {
     private val tools = sortedMapOf<Int, ToolFragments>()
     private var started = false
     private var finish: String? = null
-    private var usage: TokenUsage? = null
+    var usage: TokenUsage? = null
+        private set
 
     suspend fun read(source: BufferedSource, streaming: Boolean): TokenUsage {
         val finalText = if (streaming) {
@@ -88,11 +90,11 @@ internal class ChatReply(
             if (started) throw PartialModelResponseException(usage)
             invalidReply("Invalid model response")
         }
-        if (frame.error != null) invalidReply("Model endpoint reported an error")
         frame.usage?.let {
-            if (it.input < 0 || it.output < 0) invalidReply("Invalid token usage")
-            usage = TokenUsage(it.input, it.output)
+            if (it.input >= 0 && it.output >= 0) usage = TokenUsage(it.input, it.output)
+            else if (frame.error == null) invalidReply("Invalid token usage")
         }
+        if (frame.error != null) invalidReply("Model endpoint reported an error")
         if (frame.choices.isEmpty()) return ""
         if (frame.choices.size != 1 || frame.choices.single().index != 0 || finish != null) {
             invalidReply("Unexpected model response choices")
@@ -128,8 +130,11 @@ internal class ChatReply(
 
     private suspend fun interrupted(pendingData: Boolean = false): Nothing {
         currentCoroutineContext().ensureActive()
-        if (started || pendingData || usage != null) throw PartialModelResponseException(usage)
-        throw RetryRequest(connectionFailure())
+        if (started || pendingData) throw PartialModelResponseException(usage)
+        if (usage != null) {
+            throw PartialModelResponseException(usage, PartialModelResponseException.Reason.Incomplete, retryAfterMillis)
+        }
+        throw RetryRequest(connectionFailure(), retryAfterMillis)
     }
 }
 

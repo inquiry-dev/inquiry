@@ -9,6 +9,7 @@ import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.PartialModelResponseException
 import io.github.inquirydev.SpanError
 import io.github.inquirydev.SpanOperation
+import io.github.inquirydev.SpanStatus
 import io.github.inquirydev.TaskEvent
 import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskRequest
@@ -32,25 +33,90 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class OpenAiTaskTest {
     @Test(timeout = 12_000)
-    fun usageOnlyStreamAtTokenLimitStopsBeforeRetry() = runBlocking {
+    fun terminalContentFilterKeepsUsageWithoutRetryingOrRunningTools() = runBlocking {
+        val call = """{"id":"fake-token","type":"function","function":{"name":"search_notes","arguments":"{}"}}"""
+        LocalEndpoint({
+            json(
+                """{
+                    "choices":[{"message":{"tool_calls":[$call]},"finish_reason":"content_filter"}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":2}
+                }""",
+            )
+        }).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192, streaming = false) { "fake-token" }
+            val inquiry = Inquiry(mapOf("notes" to { client }))
+            var searches = 0
+            inquiry.tools.register("search_notes", "Search notes", "{}") {
+                searches++
+                JsonPrimitive("Note")
+            }
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 12)))
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure), task.awaitResult())
+            assertEquals(1, endpoint.requestCount)
+            assertEquals(0, searches)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry || it.operation == SpanOperation.Tool })
+            val model = spans.single { it.operation == SpanOperation.Model }
+            assertEquals(SpanStatus.Failed, model.status)
+            assertEquals(SpanError.ModelClientFailure, model.error)
+            val export = ByteArrayOutputStream()
+            assertTrue(inquiry.traces.export(task.id, export))
+            assertFalse(export.toString("UTF-8").contains("fake-token"))
+            assertEquals(TokenUsage(10, 2), model.usage)
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun usageOnlyDisconnectDeclinesRetryAfterBeyondTheWaitBudget() = runBlocking {
         LocalEndpoint(
-            { sse("""{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0}}""") },
+            {
+                responseHeaders.set("Retry-After", "31")
+                sse("""{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0}}""")
+            },
+        ).use { endpoint ->
+            val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192) { "fake-token" }
+            val inquiry = Inquiry(mapOf("notes" to { client }))
+            val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientFailure), task.awaitResult())
+            assertEquals(1, endpoint.requestCount)
+            val spans = inquiry.traces.get(task.id)!!.spans
+            assertEquals(TokenUsage(1, 0), spans.single { it.operation == SpanOperation.Model }.usage)
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry })
+        }
+    }
+
+    @Test(timeout = 12_000)
+    fun usageOnlyStreamAtTokenLimitStopsBeforeRetry() = assertUsageOnlyLimit(null)
+
+    @Test(timeout = 12_000)
+    fun usageOnlyTokenLimitTakesPrecedenceOverExcessiveRetryAfter() = assertUsageOnlyLimit("31")
+
+    private fun assertUsageOnlyLimit(retryAfter: String?) = runBlocking {
+        LocalEndpoint(
+            {
+                retryAfter?.let { responseHeaders.set("Retry-After", it) }
+                sse("""{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0}}""")
+            },
         ).use { endpoint ->
             val client = OpenAiModelClient(endpoint.baseUrl, "fixture", 8_192) { "fake-token" }
             val inquiry = Inquiry(mapOf("notes" to { client }))
             val task = inquiry.submit(TaskRequest("Find notes", "notes", limits = TaskLimits(maxTokens = 100)))
             assertEquals(TaskResult.LimitReached, task.awaitResult())
             assertEquals(1, endpoint.requestCount)
-            val model = inquiry.traces.get(task.id)!!.spans.single { it.operation == SpanOperation.Model }
+            val spans = inquiry.traces.get(task.id)!!.spans
+            val model = spans.single { it.operation == SpanOperation.Model }
             assertEquals(SpanError.PartialResponse, model.error)
             assertEquals(TokenUsage(100, 0), model.usage)
+            assertTrue(spans.none { it.waitReason == WaitReason.Retry })
         }
     }
 

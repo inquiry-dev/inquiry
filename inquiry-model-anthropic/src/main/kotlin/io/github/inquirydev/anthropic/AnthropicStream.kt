@@ -41,7 +41,7 @@ internal class AnthropicStream(
             readMessage(events)
         } catch (retry: RetryableFailure) {
             // message_start can spend the Task's budget before the first content block.
-            partial(reportedUsage() ?: throw retry)
+            partial(reportedUsage() ?: throw retry, retry.retryAfterMillis)
         } catch (_: InvalidStream) {
             fail(Reason.Protocol, events.contentEvent)
         }
@@ -186,7 +186,7 @@ internal class AnthropicStream(
         usage.optionalCount("cache_read_input_tokens")?.let { cacheReadTokens = it }
     }
 
-    private fun reportedUsage(): TokenUsage? {
+    fun reportedUsage(): TokenUsage? {
         if (inputTokens == null && outputTokens == null && cacheCreationTokens == 0L && cacheReadTokens == 0L) return null
         val input = inputTokens ?: 0L
         if (input > Long.MAX_VALUE - cacheCreationTokens ||
@@ -202,9 +202,10 @@ internal class AnthropicStream(
             else -> null
         }
 
-    private fun partial(usage: TokenUsage? = reportedUsage()): Nothing = throw PartialModelResponseException(
-        usage, truncation ?: PartialModelResponseException.Reason.Incomplete,
-    )
+    private fun partial(usage: TokenUsage? = reportedUsage(), retryAfter: Long? = null): Nothing =
+        throw PartialModelResponseException(
+            usage, truncation ?: PartialModelResponseException.Reason.Incomplete, retryAfter,
+        )
 
     private suspend fun finish(): TokenUsage {
         verify(started && openBlock == null)

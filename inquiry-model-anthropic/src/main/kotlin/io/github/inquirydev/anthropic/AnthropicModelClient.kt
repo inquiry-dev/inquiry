@@ -1,5 +1,6 @@
 package io.github.inquirydev.anthropic
 
+import io.github.inquirydev.ModelFailureWithUsage
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.NetworkModelClient
@@ -127,8 +128,17 @@ class AnthropicModelClient(
                     else -> throw RetryableFailure(sanitized)
                 }
             }
+            val stream = AnthropicStream(retryAfter, emit)
             try {
-                return AnthropicStream(retryAfter, emit).read(reader)
+                return stream.read(reader)
+            } catch (failure: AnthropicModelException) {
+                failure.usage = try {
+                    stream.reportedUsage()
+                } catch (_: AnthropicModelException) {
+                    // An overflowing cache total must not replace the original provider error.
+                    null
+                }
+                throw failure
             } finally {
                 runCatching { reader.close() }
             }
@@ -140,7 +150,11 @@ class AnthropicModelClient(
 
 /** Structured failure with no provider body, credential, or endpoint in its message. */
 class AnthropicModelException internal constructor(val reason: Reason, val statusCode: Int? = null) :
-    Exception(if (statusCode == null) "Anthropic model failure ($reason)" else "Anthropic HTTP $statusCode") {
+    Exception(if (statusCode == null) "Anthropic model failure ($reason)" else "Anthropic HTTP $statusCode"),
+    ModelFailureWithUsage {
+    override var usage: TokenUsage? = null
+        internal set
+
     enum class Reason { Credentials, Http, Connection, Protocol }
 }
 

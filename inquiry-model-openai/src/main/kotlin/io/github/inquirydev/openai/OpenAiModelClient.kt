@@ -1,5 +1,6 @@
 package io.github.inquirydev.openai
 
+import io.github.inquirydev.ModelFailureWithUsage
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.NetworkModelClient
@@ -131,10 +132,15 @@ class OpenAiModelClient(
                         throw failure
                     }
                     val reply = it.body ?: throw OpenAiModelException("Missing model response body")
-                    val parser = ChatReply(offeredTools) { output ->
+                    val parser = ChatReply(offeredTools, retryAfterMillis(it.header("Retry-After"))) { output ->
                         withContext(emissionContext) { emit(output) }
                     }
-                    parser.read(reply.source(), streaming)
+                    try {
+                        parser.read(reply.source(), streaming)
+                    } catch (failure: OpenAiModelException) {
+                        failure.usage = parser.usage
+                        throw failure
+                    }
                 }
             }
         } finally {
@@ -158,7 +164,10 @@ class OpenAiModelClient(
 class OpenAiModelException internal constructor(
     message: String,
     val statusCode: Int? = null,
-) : Exception(message)
+) : Exception(message), ModelFailureWithUsage {
+    override var usage: TokenUsage? = null
+        internal set
+}
 
 internal class RetryRequest(val failure: OpenAiModelException, val afterMillis: Long? = null) : Exception()
 
