@@ -1,9 +1,11 @@
 package io.github.inquirydev
 
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
@@ -110,8 +112,13 @@ class ApprovalTest {
         assertNotEquals(first.id, second.id)
         assertEquals(AnswerResult.NoLongerPending, task.respond(first.id, ApprovalDecision.Allow()))
         assertEquals(1, writes.get())
+        val events = async(start = CoroutineStart.UNDISPATCHED) { task.events.toList() }
         assertEquals(AnswerResult.Applied, task.respond(second.id, ApprovalDecision.Reject))
         assertTrue(task.awaitResult() is TaskResult.Completed)
+        assertEquals(listOf(
+            TaskEvent.ApprovalResolved(second.id, ApprovalDecision.Reject, second.toolCallId, 1),
+            TaskEvent.Tool.Result(1, second.toolCallId, ToolResult(error = "Rejected", rejected = true)),
+        ), events.await().filterIsInstance<TaskEvent.Tool>())
         assertEquals(1, writes.get())
         assertNull(inquiry.record(task.id)?.pendingApproval)
         assertEquals(listOf(null, "Rejected"), history.map { it.result.error })

@@ -854,8 +854,17 @@ class TaskHandle internal constructor(
 
     private suspend fun resolve(wait: WaitingApproval, decision: ApprovalDecision, expired: Boolean = false) {
         val request = wait.request
-        val next = current.copy(pendingApproval = null)
-        save(next)
+        val resolved = TaskEvent.ApprovalResolved(request.id, decision, request.toolCallId, current.step)
+        val rejection = if (decision == ApprovalDecision.Reject) {
+            // The rejection is the call's final outcome. Commit it with removal of the wait
+            // so a process stopped by an ApprovalResolved observer cannot ask again.
+            ToolExchange(checkpoint.calls.first(), ToolResult(error = "Rejected", rejected = true))
+        } else null
+        val answered = if (rejection == null) current else updateStep(current.step) {
+            copy(exchanges = exchanges + rejection)
+        }
+        val next = answered.copy(pendingApproval = null)
+        save(next, if (rejection == null) checkpoint else afterTool(request.toolCallId))
         waitingApproval = null
         if (decision is ApprovalDecision.Allow) {
             try {
@@ -866,7 +875,11 @@ class TaskHandle internal constructor(
             }
         }
         trace.approvalResolved(decision, expired)
-        deliver(next, TaskEvent.ApprovalResolved(request.id, decision, request.toolCallId, current.step))
+        val result = rejection?.let {
+            trace.toolFinished(it.result)
+            TaskEvent.Tool.Result(current.step, request.toolCallId, it.result)
+        }
+        deliver(next, resolved, result)
         wait.reply.complete(decision)
     }
 
@@ -1029,6 +1042,10 @@ class TaskHandle internal constructor(
         execution.ensureActive()
         if (current.result != null) throw CancellationException("The Task has finished")
         val event = if (update is TaskEvent.TextDelta) update.copy(stepId = current.step) else update
+        // Dispatch returns the same result to the model loop after resolve has published it.
+        if (event is TaskEvent.Tool.Result && event.result.rejected && exchange != null &&
+            current.steps.last().exchanges.lastOrNull() == exchange
+        ) return@mutate
         val next = when (event) {
             is TaskEvent.Step -> current.copy(steps = current.steps + TaskStep(event.stepId, ""))
             is TaskEvent.TextDelta -> updateStep(event.stepId) { copy(text = text + event.text) }
@@ -1062,14 +1079,18 @@ class TaskHandle internal constructor(
             authorizations.persistTaskTargetGrants(id, sensitiveHandoff.targetPackage)
             checkpoint.copy(sensitiveHandoff = sensitiveHandoff)
         } else if (event is TaskEvent.Tool.Result) {
-            check(checkpoint.calls.first().id == event.toolCallId)
-            checkpoint.copy(
-                calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
-                generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
-                handoffLaunched = false, sensitiveHandoff = null,
-            )
+            afterTool(event.toolCallId)
         } else checkpoint
         persist(next, event, progress = progress)
+    }
+
+    private fun afterTool(callId: String): TaskCheckpoint {
+        check(checkpoint.calls.first().id == callId)
+        return checkpoint.copy(
+            calls = checkpoint.calls.drop(1), handlerStarted = false, renewApproval = false,
+            generatedFiles = synchronized(generatedFiles) { generatedFiles.toList() },
+            handoffLaunched = false, sensitiveHandoff = null,
+        )
     }
 
     internal suspend fun saveModelResponse(step: Int, calls: List<ToolCall>, usage: TokenUsage, total: TokenUsage) =

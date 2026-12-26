@@ -5,9 +5,12 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -224,6 +227,34 @@ class ProcessRecoveryTest {
     }
 
     @Test(timeout = 30_000)
+    fun aRejectionSurvivesProcessDeathAtApprovalResolvedAndSuppressesEquivalentCalls() = runBlocking {
+        val root = directory.root
+        val (id) = killWriter(root, "reject")
+        val client = ToolModelClient { request, _ ->
+            check(request.history.map { it.call.id } == listOf("effect-1", "effect-2"))
+            check(request.history.all { it.result == ToolResult(error = "Rejected", rejected = true) })
+            TokenUsage(1, 2)
+        }
+        val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+        inquiry.tools.register("count", "Increment the counter", "{}", Approval.Required) {
+            increment(root)
+            null
+        }
+        val saved = requireNotNull(inquiry.record(id))
+        assertNull(saved.pendingApproval)
+        val resumed = requireNotNull(inquiry.resume(id))
+        try {
+            val state = resumed.state.first { it.pendingApproval != null || it.result != null }
+            assertNull(state.pendingApproval)
+            assertTrue(state.result is TaskResult.Completed)
+            assertTrue(saved.steps.single().exchanges.single().result.rejected)
+            assertFalse(root.resolve("counter").exists())
+        } finally {
+            inquiry.cancel(id)
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun aSavedApprovalCanOnlyBeAnsweredWithTheNewRequestId() = runBlocking {
         val root = directory.root
         val (id) = killWriter(root, "approval")
@@ -415,6 +446,7 @@ object RecoveryWriter {
                 emit(ModelOutput.Call(ToolCall("question-1", "ask_user", """{"prompt":"Which day?"}""")))
             }
             emit(ModelOutput.Call(ToolCall("effect-1", "count", "{}")))
+            if (scenario == "reject") emit(ModelOutput.Call(ToolCall("effect-2", "count", "{ }")))
             if (scenario == "model") {
                 emit(ModelOutput.Text("Partial"))
                 interrupted.complete(Unit)
@@ -423,7 +455,7 @@ object RecoveryWriter {
             TokenUsage(1, 2)
         }
         val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
-        val approval = if (scenario == "approval") Approval.Required else Approval.None
+        val approval = if (scenario == "approval" || scenario == "reject") Approval.Required else Approval.None
         inquiry.tools.register("count", "Increment the counter", "{}", approval) {
             increment(root)
             interrupted.complete(Unit)
@@ -432,6 +464,17 @@ object RecoveryWriter {
         val disabled = if (scenario == "question") setOf("count") else emptySet()
         val task = inquiry.submit(TaskRequest(scenario, "test", disabledHostTools = disabled))
         when (scenario) {
+            "reject" -> {
+                val request = requireNotNull(task.state.first { it.pendingApproval != null }.pendingApproval)
+                // Stop in the event callback, before respond can return or the model loop can advance.
+                launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    task.events.first { it is TaskEvent.ApprovalResolved && it.decision == ApprovalDecision.Reject }
+                    println("ready ${task.id}")
+                    kotlin.system.exitProcess(0)
+                }
+                task.respond(request.id, ApprovalDecision.Reject)
+                awaitCancellation()
+            }
             "approval" -> task.state.first { it.pendingApproval != null }
             "question" -> task.state.first { it.pendingQuestion != null }
             else -> interrupted.await()
