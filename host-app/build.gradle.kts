@@ -41,6 +41,8 @@ android {
         }
     }
 
+    sourceSets.named("core") { kotlin.directories.add("src/noUiDemo/kotlin") }
+    sourceSets.named("native") { kotlin.directories.add("src/noUiDemo/kotlin") }
     sourceSets.named("automation") {
         kotlin.srcDir("src/native/kotlin")
         kotlin.srcDir("src/uiDemo/kotlin")

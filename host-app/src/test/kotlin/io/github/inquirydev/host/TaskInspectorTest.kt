@@ -43,6 +43,7 @@ import io.github.inquirydev.ApprovalDecision
 import io.github.inquirydev.ApprovalScope
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.TaskHandle
 import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
@@ -204,16 +205,15 @@ class TaskInspectorTest {
         }
     }
 
-    @Test
-    @Config(sdk = [30], shadows = [ServiceConnection::class])
+    private val target = ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity")
+
     @Suppress("DEPRECATION")
-    fun inspectorLeavesLogisticsConsentWithTheSdkAndPreservesQueueOrder() {
+    private fun connectLogistics(): AccessibilityService {
         val reader = runCatching {
             Class.forName("io.github.inquirydev.ui.ScreenObservationService").asSubclass(AccessibilityService::class.java)
         }.getOrNull()
         assumeTrue("The Host packages UI Operation", reader != null)
         val serviceType = checkNotNull(reader)
-        val target = ComponentName("dev.inquiry.logistics", "dev.inquiry.logistics.LogisticsActivity")
         val packages = shadowOf(host.packageManager)
         val signer = Signature(byteArrayOf(1))
         packages.getInternalMutablePackageInfo(host.packageName).signatures = arrayOf(signer)
@@ -253,6 +253,14 @@ class TaskInspectorTest {
         shadowOf(host).grantPermissions("android.permission.HIDE_OVERLAY_WINDOWS", "android.permission.POST_NOTIFICATIONS")
         val service = Robolectric.setupService(serviceType)
         ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+        return service
+    }
+
+    @Test
+    @Config(sdk = [30], shadows = [ServiceConnection::class])
+    @Suppress("DEPRECATION")
+    fun inspectorLeavesLogisticsConsentWithTheSdkAndPreservesQueueOrder() {
+        val service = connectLogistics()
         val fixture = "inspector-logistics"
         val privateScreen = "Synthetic protected delivery details"
         val recorded = host.noBackupFilesDir.resolve("inspector-logistics")
@@ -308,49 +316,7 @@ class TaskInspectorTest {
                 }
                 shadowOf(service).setWindows(listOf(window))
                 switchTo(target, 3)
-                fun overlayLabel(text: String): TextView {
-                    fun panels(): List<View> {
-                        val type = Class.forName("android.view.WindowManagerGlobal")
-                        val global = type.getMethod("getInstance").invoke(null)
-                        return ReflectionHelpers.getField<List<View>>(global, "mViews").filter {
-                            (it.layoutParams as? WindowManager.LayoutParams)?.type ==
-                                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-                        }
-                    }
-                    var match: TextView? = null
-                    await("SDK overlay shows $text") {
-                        val panels = panels()
-                        if (task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused || task.state.value.result != null) {
-                            testInquiry.tools.hostUi.attach(main.get())
-                            await("SDK pause diagnostic") { dialogHas("Screen reading paused") }
-                            error("Logistics left the overlay while waiting for $text: ${dialogLabels().map { it.text }.toList()}")
-                        }
-                        for (panel in panels) {
-                            val params = panel.layoutParams as WindowManager.LayoutParams
-                            if (panel.isLayoutRequested) {
-                                panel.measure(View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
-                                    View.MeasureSpec.makeMeasureSpec(params.height, View.MeasureSpec.EXACTLY))
-                                panel.layout(0, 0, params.width, params.height)
-                            }
-                        }
-                        shadowOf(service).setWindows(listOf(window) + panels.mapIndexed { index, view ->
-                            val params = view.layoutParams as WindowManager.LayoutParams
-                            AccessibilityWindowInfo.obtain().also {
-                                shadowOf(it).apply {
-                                    setId(20 + index)
-                                    setType(AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
-                                    setLayer(20 + index)
-                                    setTitle(params.title)
-                                    setBoundsInScreen(Rect(params.x, params.y, params.x + params.width, params.y + params.height))
-                                }
-                            }
-                        })
-                        match = panels.asSequence().flatMap { it.descendants() }.filterIsInstance<TextView>()
-                            .firstOrNull { it.text == text && it.width > 0 }
-                        match != null
-                    }
-                    return checkNotNull(match)
-                }
+                fun overlayLabel(text: String) = overlayLabel(service, window, task, main.get(), text)
 
                 val grant = overlayLabel("Grant for this task")
                 openInspector(task.id).use { inspector ->
@@ -477,6 +443,182 @@ class TaskInspectorTest {
             host.inquiry = previous
             service.onDestroy()
         }
+    }
+
+    @Test
+    @Config(sdk = [30], shadows = [ServiceConnection::class])
+    @Suppress("DEPRECATION")
+    fun logisticsReaderRestartsInInspectorAndRequiresFreshConsent() {
+        val variant = System.getProperty("inquiryTestVariant")
+        val hasReader = variant == "automation" || variant == "full"
+        assertEquals(hasReader, "logistics" in host.modelClientIds)
+        assertEquals(hasReader, "logistics-text" in host.modelClientIds)
+        val readerName = "io.github.inquirydev.host.LogisticsObservationActivity"
+        if (!hasReader) {
+            assertTrue(runCatching { Class.forName(readerName) }.exceptionOrNull() is ClassNotFoundException)
+            return
+        }
+        val readerType = Class.forName(readerName).asSubclass(Activity::class.java)
+        val service = connectLogistics()
+        val records = host.noBackupFilesDir.resolve("tasks")
+        val snapshot = host.noBackupFilesDir.resolve("logistics-restart")
+
+        fun showOrders(sensitive: Boolean): AccessibilityWindowInfo {
+            val window = AccessibilityWindowInfo.obtain()
+            shadowOf(window).apply {
+                setId(3)
+                setBoundsInScreen(Rect(0, 0, 400, 800))
+                setActive(true)
+                setFocused(true)
+                setType(AccessibilityWindowInfo.TYPE_APPLICATION)
+            }
+            val root = AccessibilityNodeInfo.obtain().apply {
+                packageName = target.packageName
+                className = if (sensitive) "android.widget.EditText" else "android.widget.TextView"
+                isVisibleToUser = true
+                isPassword = sensitive
+                text = if (sensitive) "protected-canary" else "Order B24"
+                shadowOf(this).setAccessibilityWindowInfo(window)
+            }
+            shadowOf(window).setRoot(root)
+            shadowOf(service).setWindows(listOf(window))
+            service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                packageName = target.packageName
+                className = target.className
+                ReflectionHelpers.setField(this, "mSourceWindowId", 3)
+            })
+            return window
+        }
+
+        fun prepareRead(activity: Activity, task: TaskHandle, sensitive: Boolean): View {
+            await("Host requests a read") { dialogHas("Prepare read") }
+            dialogLabel("Prepare read").performClick()
+            await("Reader awaits Logistics") { service.serviceInfo.eventTypes != 0 }
+            inquiry.tools.hostUi.detach(activity)
+            val window = showOrders(sensitive)
+            fun choice(text: String) = overlayLabel(service, window, task, activity, text)
+            if (sensitive) touchOverlay(choice("Grant for this task"))
+            touchOverlay(choice("Order list"))
+            return choice("Approve one read")
+        }
+
+        try {
+            val id = Robolectric.buildActivity(readerType).setup().use { reader ->
+                reader.get().tap("Read logistics screen")
+                await("Demo requests takeover") { dialogHas("Prepare read") }
+                val saved = sdk { inquiry.unfinished() }
+                assertEquals("Inspector must see the reader Task", 1, saved.size)
+                val tools = if (variant == "full") setOf("read_logistics_screen", "capture_logistics_screen")
+                    else setOf("read_logistics_screen")
+                assertEquals(tools, saved.single().request.integrations)
+                assertEquals(tools.associateWith { target.packageName }, saved.single().request.targetApps)
+                val task = checkNotNull(sdk { inquiry.get(saved.single().id) })
+                reader.recreate()
+                await("Reader reattaches") {
+                    reader.get().buttons("Cancel read").single().isEnabled && reader.get().labels().any { task.id in it }
+                }
+                assertEquals(listOf(task.id), sdk { inquiry.unfinished().map { it.id } })
+                touchOverlay(prepareRead(reader.get(), task, sensitive = true))
+                await("Sensitive screen handed to User") {
+                    task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen
+                }
+                task.id
+            }
+            assertEquals(HostUiKind.SensitiveScreen, sdk { inquiry.record(id)?.pendingHostUi?.kind })
+            // Freeze the waiting store, release the process-wide queue, and rebuild from that snapshot.
+            assertTrue(records.copyRecursively(snapshot))
+            val original = checkNotNull(sdk { inquiry.get(id) })
+            assertTrue(sdk { inquiry.cancel(id) })
+            assertEquals(TaskResult.Cancelled, sdk { original.awaitResult() })
+            assertTrue(snapshot.copyRecursively(records, overwrite = true))
+            host.onCreate()
+            val parked = checkNotNull(sdk { inquiry.get(id) })
+            assertTrue(parked.state.value.isInterrupted)
+            assertFalse(parked.state.value.toString().contains("protected-canary"))
+            openInspector().use { inspector ->
+                val screen = inspector.get()
+                await("Saved reader Task listed") { screen.has("Interrupted") }
+                screen.tap("Inspect Task")
+                await("Inspector offers explicit resume") { screen.has("Resume Task") }
+                assertEquals(listOf(id), sdk { inquiry.awaitingResume().map { it.id } })
+                assertEquals(0, service.serviceInfo.eventTypes)
+                screen.tap("Resume Task")
+                confirm(AlertDialog.BUTTON_POSITIVE)
+                await("Only the User may continue") { screen.has("Waiting for sensitive screen handoff") }
+                val resumed = checkNotNull(sdk { inquiry.get(id) })
+                assertEquals(HostUiKind.SensitiveScreen, resumed.state.value.pendingHostUi?.kind)
+                assertEquals(0, service.serviceInfo.eventTypes)
+                screen.tap("Continue in Host")
+                val intent = shadowOf(screen).nextStartedActivity
+                assertEquals(id, intent.getStringExtra(INSPECTOR_TASK_ID))
+                Robolectric.buildActivity(MainActivity::class.java, intent).setup().use { main ->
+                    await("SDK handoff prompt") { dialogHas("Sensitive screen") }
+                    showOrders(sensitive = false)
+                    dialogLabel("Continue").performClick()
+                    val approval = prepareRead(main.get(), resumed, sensitive = false)
+                    assertNull(resumed.state.value.result)
+                    assertFalse(resumed.state.value.toString().contains("Order B24"))
+                    touchOverlay(approval)
+                    await("Fresh read completed") { resumed.state.value.result != null }
+                    val result = resumed.state.value.result as TaskResult.Completed
+                    assertTrue(result.text.contains("Order B24"))
+                    assertFalse(sdk { inquiry.record(id) }.toString().contains("protected-canary"))
+                }
+            }
+        } finally {
+            sdk { inquiry.unfinished().forEach { inquiry.cancel(it.id) } }
+            service.onDestroy()
+        }
+    }
+
+    private fun overlayLabel(
+        service: AccessibilityService,
+        window: AccessibilityWindowInfo,
+        task: TaskHandle,
+        activity: Activity,
+        text: String,
+    ): TextView {
+        fun panels(): List<View> {
+            val type = Class.forName("android.view.WindowManagerGlobal")
+            val global = type.getMethod("getInstance").invoke(null)
+            return ReflectionHelpers.getField<List<View>>(global, "mViews").filter {
+                (it.layoutParams as? WindowManager.LayoutParams)?.type ==
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            }
+        }
+        var match: TextView? = null
+        await("SDK overlay shows $text") {
+            val panels = panels()
+            if (task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused || task.state.value.result != null) {
+                inquiry.tools.hostUi.attach(activity)
+                await("SDK pause diagnostic") { dialogHas("Screen reading paused") }
+                error("Logistics left the overlay while waiting for $text: ${dialogLabels().map { it.text }.toList()}")
+            }
+            for (panel in panels) {
+                val params = panel.layoutParams as WindowManager.LayoutParams
+                if (panel.isLayoutRequested) {
+                    panel.measure(View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(params.height, View.MeasureSpec.EXACTLY))
+                    panel.layout(0, 0, params.width, params.height)
+                }
+            }
+            shadowOf(service).setWindows(listOf(window) + panels.mapIndexed { index, view ->
+                val params = view.layoutParams as WindowManager.LayoutParams
+                AccessibilityWindowInfo.obtain().also {
+                    shadowOf(it).apply {
+                        setId(20 + index)
+                        setType(AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
+                        setLayer(20 + index)
+                        setTitle(params.title)
+                        setBoundsInScreen(Rect(params.x, params.y, params.x + params.width, params.y + params.height))
+                    }
+                }
+            })
+            match = panels.asSequence().flatMap { it.descendants() }.filterIsInstance<TextView>()
+                .firstOrNull { it.text == text && it.width > 0 }
+            match != null
+        }
+        return checkNotNull(match)
     }
 
     @Implements(AccessibilityService::class)

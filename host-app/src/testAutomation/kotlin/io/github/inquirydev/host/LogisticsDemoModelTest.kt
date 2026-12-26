@@ -9,6 +9,7 @@ import io.github.inquirydev.TaskResult
 import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolDefinition
 import io.github.inquirydev.ToolExchange
+import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -90,9 +91,20 @@ class LogisticsDemoModelTest {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         try {
             val env = FakeLogistics(standardOrders(), signedIn = false)
-            val inquiry = Inquiry(controller.get(), mapOf("logistics" to { demoModel(false) }))
-            inquiry.tools.register(READ_LOGISTICS_SCREEN, "read", """{"type":"object"}""") { env.readResult() }
-            inquiry.tools.register(OPERATE_LOGISTICS_SCREEN, "operate", """{"type":"object"}""") { args ->
+            val model = demoModel(false)
+            val actions = mutableListOf<String>()
+            var oldScreensOmitted = false
+            val inquiry = Inquiry(controller.get(), mapOf("logistics" to {
+                ToolModelClient { request, emit ->
+                    oldScreensOmitted = request.history.size > 1 && request.history.dropLast(1).all {
+                        it.result.format == ToolResult.Format.ScreenOmitted && it.result.value == null
+                    }
+                    model.generate(request, emit)
+                }
+            }))
+            inquiry.tools.registerScreen(READ_LOGISTICS_SCREEN, "read", """{"type":"object"}""") { env.readResult() }
+            inquiry.tools.registerScreen(OPERATE_LOGISTICS_SCREEN, "operate", """{"type":"object"}""") { args ->
+                actions += args.getValue("action").jsonPrimitive.content
                 env.operateResult(args)
             }
             val handle = inquiry.submit(
@@ -103,8 +115,11 @@ class LogisticsDemoModelTest {
             )
             val result = runBlocking { handle.awaitResult() }
             val completed = result as TaskResult.Completed
+            assertEquals(listOf("open_app", "click", "type", "back", "back"), actions)
+            assertTrue(oldScreensOmitted)
             assertTrue(completed.text.contains("B24"))
             assertTrue(completed.text.contains("D42"))
+            assertTrue(completed.text.contains("Returned to the Host app"))
         } finally {
             controller.destroy()
         }
@@ -165,6 +180,32 @@ class LogisticsDemoModelTest {
         assertTrue("sensitive handoff must be explicit: $text", text.contains("will not"))
         assertFalse(text.contains("Opened order detail"))
         assertFalse(text.contains("B24"))
+    }
+
+    @Test
+    fun restartedReadAndUnexecutedActionBothNeedAFreshReadAfterHandoff() = runBlocking {
+        for (tool in listOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)) {
+            val before = exchange("read", tool, "{}", buildJsonObject {
+                put("status", "handoff_completed")
+                put("handoff", "completed")
+                put("target", "dev.inquiry.logistics")
+                put("executed", false)
+                put("launched", false)
+                put("foreground", "unknown")
+                put("tree", JsonPrimitive(null as String?))
+            })
+            val outputs = mutableListOf<ModelOutput>()
+            val request = ModelRequest(
+                if (tool == READ_LOGISTICS_SCREEN) "Read the current synthetic logistics screen." else instruction,
+                tools, listOf(before),
+            )
+            demoModel(false).generate(request) { outputs += it }
+            val next = outputs.single()
+            assertTrue("Expected a fresh read after $tool, got $next", next is ModelOutput.Call)
+            val call = (next as ModelOutput.Call).call
+            assertEquals(READ_LOGISTICS_SCREEN, call.name)
+            assertFalse(call.id == before.call.id)
+        }
     }
 
     @Test
