@@ -283,28 +283,32 @@ internal class TaskTrace(private val id: String, private val store: Traces?, rec
     }
 
     suspend fun finish(result: TaskResult) = update {
-        val status = when (result) {
-            is TaskResult.Completed -> SpanStatus.Succeeded
-            is TaskResult.Failed -> SpanStatus.Failed
-            TaskResult.Cancelled -> SpanStatus.Cancelled
-            TaskResult.LimitReached -> SpanStatus.LimitReached
-        }
-        val error = when ((result as? TaskResult.Failed)?.reason) {
-            TaskResult.Failed.Reason.ModelClientMissing -> SpanError.ModelClientMissing
-            TaskResult.Failed.Reason.ModelClientFailure -> SpanError.ModelClientFailure
-            TaskResult.Failed.Reason.RecordUnavailable -> SpanError.RecordUnavailable
-            TaskResult.Failed.Reason.QuestionExpired -> SpanError.QuestionExpired
-            TaskResult.Failed.Reason.RecoveryUnavailable -> SpanError.RecoveryUnavailable
-            TaskResult.Failed.Reason.SensitiveHandoffExpired -> SpanError.SensitiveHandoffExpired
-            null -> null
-        }
         // A stopped handler may already have committed a side effect.
         if (handlerStarted) {
             close(tool, SpanStatus.Interrupted, SpanError.Interrupted)
         }
-        starts.keys.toList().asReversed().forEach { close(it, status, error) }
+        starts.keys.toList().asReversed().forEach { close(it, result.spanStatus, result.spanError) }
     }
 }
+
+internal val TaskResult.spanStatus: SpanStatus
+    get() = when (this) {
+        is TaskResult.Completed -> SpanStatus.Succeeded
+        is TaskResult.Failed -> SpanStatus.Failed
+        TaskResult.Cancelled -> SpanStatus.Cancelled
+        TaskResult.LimitReached -> SpanStatus.LimitReached
+    }
+
+internal val TaskResult.spanError: SpanError?
+    get() = when ((this as? TaskResult.Failed)?.reason) {
+        TaskResult.Failed.Reason.ModelClientMissing -> SpanError.ModelClientMissing
+        TaskResult.Failed.Reason.ModelClientFailure -> SpanError.ModelClientFailure
+        TaskResult.Failed.Reason.RecordUnavailable -> SpanError.RecordUnavailable
+        TaskResult.Failed.Reason.QuestionExpired -> SpanError.QuestionExpired
+        TaskResult.Failed.Reason.RecoveryUnavailable -> SpanError.RecoveryUnavailable
+        TaskResult.Failed.Reason.SensitiveHandoffExpired -> SpanError.SensitiveHandoffExpired
+        null -> null
+    }
 
 private val identifier = Regex("[A-Za-z0-9_.-]{1,64}")
 private fun String.identifier() = takeIf { matches(identifier) }

@@ -106,6 +106,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
                     val terminal = saved.parked().record.copy(result = result, queueOrder = null)
                     records.save(terminal)
                     records.authorizations.endTask(id)
+                    records.traces.finishSaved(id, result)
                     TaskHandle(terminal)
                 }
             }
@@ -180,7 +181,6 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
                 val paused = parked[id] ?: return cancelSaved(id)
                 return try {
                     paused.task.finish(TaskResult.Cancelled)
-                    records.traces.cancelSaved(id)
                     parked.remove(id)
                     paused.onSaved()
                     true
@@ -217,7 +217,7 @@ internal class TaskQueue private constructor(val records: TaskRecords) {
                     queueOrder = null, pendingApproval = null, pendingNetworkWait = null, networkCheckpoint = null,
                 ),
             )
-            records.traces.cancelSaved(id)
+            records.traces.finishSaved(id, TaskResult.Cancelled)
             true
         } catch (_: TaskRecords.WriteFailure) {
             false

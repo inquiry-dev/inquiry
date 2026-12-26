@@ -5,10 +5,15 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -25,6 +30,29 @@ import org.junit.rules.TemporaryFolder
 
 class ProcessRecoveryTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test(timeout = 30_000)
+    fun aQueuedFollowUpRetainsUnspecifiedAppScopeAfterRestart() = runBlocking {
+        val root = directory.root
+        val (id, parentId) = killWriter(root, "follow-up")
+        val inquiry = Inquiry(mapOf("test" to { ToolModelClient { _, _ -> TokenUsage(1, 2) } }), root.resolve("records"))
+        val queued = inquiry.queue().single()
+        assertEquals(id, queued.id)
+        assertEquals(parentId, queued.previousTaskId)
+        assertNull(queued.request.allowedApps)
+        assertTrue(requireNotNull(inquiry.resume(id)).awaitResult() is TaskResult.Completed)
+        assertNull(requireNotNull(inquiry.record(id)).request.allowedApps)
+    }
+
+    @Test(timeout = 10_000)
+    fun anUnversionedTaskWithoutExplicitTargetsStillResumesWithNoAllowedApps() = runBlocking {
+        val id = UUID.randomUUID().toString()
+        val legacy = TaskRecord(id, TaskRequest("Legacy", "test"), queueOrder = 1)
+        directory.root.resolve("$id.json").writeText(Json.encodeToString(legacy))
+        val inquiry = Inquiry(mapOf("test" to { ModelClient { _, _ -> TokenUsage(1, 2) } }), directory.root)
+        assertTrue(requireNotNull(inquiry.resume(id)).awaitResult() is TaskResult.Completed)
+        assertEquals(emptySet<String>(), requireNotNull(inquiry.record(id)).request.allowedApps)
+    }
 
     @Test(timeout = 30_000)
     fun processDeathLeavesTheEffectUnknownAndReopeningDoesNotReplayIt() = runBlocking {
@@ -164,12 +192,23 @@ class ProcessRecoveryTest {
     @Test(timeout = 30_000)
     fun aMissingModelLeavesTheUnknownOutcomeReadable() = runBlocking {
         val root = directory.root
-        val (id) = killWriter(root, "effect")
+        val (id, queuedId) = killWriter(root, "effect")
         val inquiry = Inquiry(mapOf("other" to { error("Must not switch models") }), root.resolve("records"))
+        inquiry.traces.retention = TraceRetention(maxTasks = 1)
         val task = requireNotNull(inquiry.resume(id))
         assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing), task.awaitResult())
         assertTrue(requireNotNull(inquiry.record(id)).steps.single().exchanges.single().result.interrupted)
         assertEquals("1", root.resolve("counter").readText())
+        val trace = requireNotNull(inquiry.traces.get(id))
+        assertEquals(SpanStatus.Failed, trace.spans.first().status)
+        assertEquals(SpanError.ModelClientMissing, trace.spans.first().error)
+        assertEquals(SpanStatus.Interrupted, trace.spans.single { it.operation == SpanOperation.Tool }.status)
+        assertTrue(trace.finishedAtEpochMillis != null)
+
+        assertEquals(task.awaitResult(), requireNotNull(inquiry.resume(queuedId)).awaitResult())
+        assertNull(inquiry.traces.get(id))
+        assertEquals(SpanError.ModelClientMissing, inquiry.traces.get(queuedId)?.spans?.first()?.error)
+        assertEquals(task.awaitResult(), inquiry.record(id)?.result)
     }
 
     @Test(timeout = 30_000)
@@ -187,6 +226,55 @@ class ProcessRecoveryTest {
         val resumed = requireNotNull(inquiry.resume(id))
         assertTrue(resumed.awaitResult() is TaskResult.Completed)
         assertFalse(root.resolve("counter").exists())
+    }
+
+    @Test(timeout = 30_000)
+    fun anOrdinaryApprovalCannotRestartTheTotalTimeoutAfterProcessDeath() = runBlocking {
+        val root = directory.root
+        val (id) = killWriter(root, "deadline")
+        val inquiry = Inquiry(mapOf("test" to { ToolModelClient { _, _ -> TokenUsage(1, 2) } }), root.resolve("records"))
+        inquiry.tools.register("count", "Increment the counter", "{}", Approval.Required) {
+            increment(root)
+            null
+        }
+        assertTrue(requireNotNull(inquiry.record(id)).pendingApproval != null)
+        val task = requireNotNull(inquiry.resume(id))
+        try {
+            // At least 2.4 seconds of the four-second budget elapsed in the writer.
+            assertEquals(TaskResult.LimitReached, withTimeoutOrNull(2_800) { task.awaitResult() })
+            assertNull(task.state.value.pendingApproval)
+            assertFalse(root.resolve("counter").exists())
+        } finally {
+            inquiry.cancel(id)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun aRejectionSurvivesProcessDeathAtApprovalResolvedAndSuppressesEquivalentCalls() = runBlocking {
+        val root = directory.root
+        val (id) = killWriter(root, "reject")
+        val client = ToolModelClient { request, _ ->
+            check(request.history.map { it.call.id } == listOf("effect-1", "effect-2"))
+            check(request.history.all { it.result == ToolResult(error = "Rejected", rejected = true) })
+            TokenUsage(1, 2)
+        }
+        val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+        inquiry.tools.register("count", "Increment the counter", "{}", Approval.Required) {
+            increment(root)
+            null
+        }
+        val saved = requireNotNull(inquiry.record(id))
+        assertNull(saved.pendingApproval)
+        val resumed = requireNotNull(inquiry.resume(id))
+        try {
+            val state = resumed.state.first { it.pendingApproval != null || it.result != null }
+            assertNull(state.pendingApproval)
+            assertTrue(state.result is TaskResult.Completed)
+            assertTrue(saved.steps.single().exchanges.single().result.rejected)
+            assertFalse(root.resolve("counter").exists())
+        } finally {
+            inquiry.cancel(id)
+        }
     }
 
     @Test(timeout = 30_000)
@@ -289,6 +377,10 @@ class ProcessRecoveryTest {
         val failed = TaskResult.Failed(TaskResult.Failed.Reason.RecoveryUnavailable)
         assertEquals(failed, resumed.awaitResult())
         assertEquals(saved.copy(result = failed, queueOrder = null), inquiry.record(id))
+        val trace = requireNotNull(inquiry.traces.get(id))
+        assertEquals(SpanStatus.Failed, trace.spans.first().status)
+        assertEquals(SpanError.RecoveryUnavailable, trace.spans.first().error)
+        assertTrue(trace.finishedAtEpochMillis != null)
         assertNull(resumed.state.value.pendingApproval)
         assertEquals(AnswerResult.NoLongerPending, resumed.respond(approval.id, ApprovalDecision.Allow()))
         assertEquals(0, modelStarts)
@@ -353,16 +445,32 @@ object RecoveryWriter {
     fun main(args: Array<String>) = runBlocking<Unit> {
         val root = File(args[0])
         val scenario = args[1]
+        if (scenario == "follow-up") {
+            val client = ModelClient { instruction, _ ->
+                if (instruction == "Hold the queue") awaitCancellation()
+                TokenUsage(1, 2)
+            }
+            val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+            val parent = inquiry.submit(TaskRequest("Start", "test", allowedApps = emptySet()))
+            check(parent.awaitResult() is TaskResult.Completed)
+            inquiry.submit(TaskRequest("Hold the queue", "test"))
+            val child = (inquiry.followUp(parent.id, TaskRequest("Details", "test")) as FollowUpResult.Started).task
+            check(inquiry.queue().single().id == child.id)
+            println("ready ${child.id} ${parent.id}")
+            awaitCancellation()
+        }
         if (scenario == "network") {
             queueNetworkResume(root)
             return@runBlocking
         }
         val interrupted = CompletableDeferred<Unit>()
         val client = ToolModelClient { _, emit ->
+            if (scenario == "deadline") delay(2_400)
             if (scenario == "question") {
                 emit(ModelOutput.Call(ToolCall("question-1", "ask_user", """{"prompt":"Which day?"}""")))
             }
             emit(ModelOutput.Call(ToolCall("effect-1", "count", "{}")))
+            if (scenario == "reject") emit(ModelOutput.Call(ToolCall("effect-2", "count", "{ }")))
             if (scenario == "model") {
                 emit(ModelOutput.Text("Partial"))
                 interrupted.complete(Unit)
@@ -371,16 +479,31 @@ object RecoveryWriter {
             TokenUsage(1, 2)
         }
         val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
-        val approval = if (scenario == "approval") Approval.Required else Approval.None
+        val approval = if (scenario in setOf("approval", "reject", "deadline")) Approval.Required else Approval.None
         inquiry.tools.register("count", "Increment the counter", "{}", approval) {
             increment(root)
             interrupted.complete(Unit)
             awaitCancellation()
         }
         val disabled = if (scenario == "question") setOf("count") else emptySet()
-        val task = inquiry.submit(TaskRequest(scenario, "test", disabledHostTools = disabled))
+        val limits = if (scenario == "deadline") TaskLimits(totalTimeoutMillis = 4_000) else TaskLimits()
+        val task = inquiry.submit(TaskRequest(scenario, "test", disabledHostTools = disabled, limits = limits))
         when (scenario) {
-            "approval" -> task.state.first { it.pendingApproval != null }
+            "reject" -> {
+                val request = requireNotNull(task.state.first { it.pendingApproval != null }.pendingApproval)
+                // Stop in the event callback, before respond can return or the model loop can advance.
+                launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    task.events.first { it is TaskEvent.ApprovalResolved && it.decision == ApprovalDecision.Reject }
+                    println("ready ${task.id}")
+                    kotlin.system.exitProcess(0)
+                }
+                task.respond(request.id, ApprovalDecision.Reject)
+                awaitCancellation()
+            }
+            "approval", "deadline" -> {
+                val state = task.state.first { it.pendingApproval != null || it.result != null }
+                check(state.pendingApproval != null)
+            }
             "question" -> task.state.first { it.pendingQuestion != null }
             else -> interrupted.await()
         }

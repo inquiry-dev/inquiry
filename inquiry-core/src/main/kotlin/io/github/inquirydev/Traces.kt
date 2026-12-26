@@ -326,10 +326,11 @@ class Traces internal constructor(private val directory: File?) {
         }
     }
 
-    internal suspend fun cancelSaved(taskId: String) = locked {
+    internal suspend fun finishSaved(taskId: String, result: TaskResult) = locked {
         val trace = read(taskId) ?: return@locked
+        // Recovery can fail before execution reopens the root. Child outcomes remain interrupted.
         complete(trace.copy(spans = trace.spans.map {
-            if (it.parentId == null) it.copy(status = SpanStatus.Cancelled, error = null) else it
+            if (it.parentId == null) it.copy(status = result.spanStatus, error = result.spanError) else it
         }))
     }
 
