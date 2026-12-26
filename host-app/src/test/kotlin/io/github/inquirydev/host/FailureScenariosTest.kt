@@ -136,21 +136,27 @@ class FailureScenariosTest {
             captureView(dialog.window!!.decorView, "60-failure-menu")
             val index = titles.indexOf("Background wait for an answer")
             assertTrue(index >= 0)
-            list.performItemClick(null, index, index.toLong())
-            shadowOf(Looper.getMainLooper()).idle()
-            await("Background wait started from menu") {
-                sdk { inquiry.unfinished() }.any { it.request.modelClientId == SCRIPTED_QUESTION }
-            }
-            val waiting = sdk { inquiry.unfinished() }.single { it.request.modelClientId == SCRIPTED_QUESTION }
-            openInspector(waiting.id).use { inspector ->
-                await("Inspector lists the waiting task") { inspector.get().buttons("Inspect Task").isNotEmpty() }
-                inspector.get().tap("Inspect Task")
-                await("Inspector observes the background wait") {
-                    inspector.get().has("Waiting for an answer")
+            try {
+                list.performItemClick(null, index, index.toLong())
+                shadowOf(Looper.getMainLooper()).idle()
+                await("Background wait started from menu") {
+                    sdk { inquiry.unfinished() }.any { it.request.modelClientId == SCRIPTED_QUESTION }
                 }
-                captureView(inspector.get().window.decorView, "60-background-wait-inspector")
+                val waiting = sdk { inquiry.unfinished() }.single { it.request.modelClientId == SCRIPTED_QUESTION }
+                openInspector(waiting.id).use { inspector ->
+                    await("Inspector lists the waiting task") { inspector.get().buttons("Inspect Task").isNotEmpty() }
+                    inspector.get().tap("Inspect Task")
+                    await("Inspector observes the background wait") {
+                        inspector.get().has("Waiting for an answer")
+                    }
+                    captureView(inspector.get().window.decorView, "60-background-wait-inspector")
+                }
+            } finally {
+                // The waiting Task holds the process-wide FIFO slot until cancelled. The screen saves
+                // the launched ID, so cleanup does not depend on the queries that may have failed.
+                val launched = Bundle().also { controller.saveInstanceState(it) }.getString("taskId")
+                launched?.let { sdk { inquiry.cancel(it) } }
             }
-            sdk { inquiry.cancel(waiting.id) }
         }
     }
 
