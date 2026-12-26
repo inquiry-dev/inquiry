@@ -44,8 +44,13 @@ import io.github.inquirydev.ToolModelClient
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -72,6 +77,27 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [30], manifest = Config.NONE, shadows = [SensitiveHandoffRestartTest.ServiceConnection::class])
 @Suppress("DEPRECATION")
 class SensitiveHandoffRestartTest {
+
+    @Test
+    fun cancelledResultWaitLetsCleanupRunOnMain() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val running = AtomicBoolean()
+            val inquiry = Inquiry(controller.get(), mapOf("fixture" to {
+                ToolModelClient { _, _ ->
+                    try {
+                        running.set(true)
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.Main) {}
+                    }
+                }
+            }), recordDirectory = Files.createTempDirectory("inquiry-sensitive-cleanup").toFile())
+            val task = inquiry.submit(TaskRequest("Wait until cancelled", "fixture"))
+            await { running.get() }
+            assertTrue(runBlockingSdk { inquiry.cancel(task.id) })
+            assertEquals(TaskResult.Cancelled, terminalResult(task))
+        }
+    }
 
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
@@ -358,7 +384,7 @@ class SensitiveHandoffRestartTest {
                 // The copied records are now the only surviving state (as after process
                 // death); stopping the first instance must not rewrite the copy.
                 runBlockingSdk { firstInquiry.cancel(task.id) }
-                runBlockingSdk { task.awaitResult() }
+                terminalResult(task)
                 val secondModelCalls = AtomicInteger()
                 val secondHistories = mutableListOf<String>()
                 val secondInquiry = Inquiry(host, mapOf("fixture" to {
@@ -438,6 +464,18 @@ class SensitiveHandoffRestartTest {
     private fun <T> runBlockingSdk(block: suspend () -> T): T =
         kotlinx.coroutines.runBlocking { block() }
 
+    // The result is published only after cancellation cleanup unwinds, which can need Main.
+    // Blocking Main on awaitResult() would deadlock, so idle it (bounded by await) until done.
+    private fun terminalResult(task: TaskHandle): TaskResult {
+        val result = CoroutineScope(Dispatchers.Unconfined).async { task.awaitResult() }
+        try {
+            await { result.isCompleted }
+            return runBlockingSdk { result.await() }
+        } finally {
+            result.cancel()
+        }
+    }
+
     private fun withFixture(block: (Activity, ComponentName, ScreenObservationService) -> Unit) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
@@ -506,7 +544,7 @@ class SensitiveHandoffRestartTest {
         val restarted = Files.createTempDirectory("inquiry-sensitive-restarted").toFile()
         records.copyRecursively(restarted, overwrite = true)
         assertTrue(runBlockingSdk { inquiry.cancel(task.id) })
-        assertEquals(TaskResult.Cancelled, runBlockingSdk { task.awaitResult() })
+        assertEquals(TaskResult.Cancelled, terminalResult(task))
         return restarted
     }
 
