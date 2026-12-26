@@ -5,7 +5,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 
-internal fun touch(view: View) {
+internal fun touch(view: View, flags: Int = 0, obscuredMove: Boolean = false) {
     val now = SystemClock.uptimeMillis()
     val pointer = MotionEvent.PointerProperties().apply {
         id = 0
@@ -17,9 +17,11 @@ internal fun touch(view: View) {
         pressure = 1f
         size = 1f
     }
-    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)) {
+    val actions = listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)
+    for (action in actions) {
+        val eventFlags = if (!obscuredMove || action == MotionEvent.ACTION_MOVE) flags else 0
         val event = MotionEvent.obtain(now, now, action, 1, arrayOf(pointer), arrayOf(coords),
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, eventFlags)
         try {
             view.dispatchTouchEvent(event)
         } finally {
