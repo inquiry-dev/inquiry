@@ -161,6 +161,33 @@ class FailureScenariosTest {
     }
 
     @Test
+    fun networkLossMenuCanRestoreWhileTheTaskIsWaiting() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val restore = activity.findViewById<Button>(R.id.restore_network)
+            assertFalse(restore.isShown)
+            activity.window.decorView.descendants().filterIsInstance<Button>()
+                .single { it.text == "Failure scenarios" }.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val list = (ShadowDialog.getLatestDialog() as AlertDialog).listView
+            val index = (0 until list.count).single { list.adapter.getItem(it).toString() == "Network loss and restore" }
+            try {
+                list.performItemClick(null, index, index.toLong())
+                await("Scenario is waiting for a connection") {
+                    activity.findViewById<TextView>(R.id.progress).text == "Waiting for a connection"
+                }
+                assertTrue("A user must be able to restore the simulated connection", restore.isShown && restore.isEnabled)
+                assertTrue(restore.performClick())
+                await("Connection is restored and control is hidden") { host.reviewOnline.value && !restore.isShown }
+            } finally {
+                host.reviewOnline.value = true
+                val id = Bundle().also { controller.saveInstanceState(it) }.getString("taskId")
+                id?.let { sdk { inquiry.cancel(it) } }
+            }
+        }
+    }
+
+    @Test
     fun networkLossWaitsThenRestoresOnceThroughTheMenuLauncher() {
         host.reviewOnline.value = true
         val task = launchFailureScenario(host, FailureScenario.NETWORK_LOSS)!!

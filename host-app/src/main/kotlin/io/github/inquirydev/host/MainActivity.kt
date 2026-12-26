@@ -346,9 +346,18 @@ class MainActivity : Activity() {
             resetScenarios.isEnabled = enabled
             modelSelection.isEnabled = enabled
         }
+        // A menu-launched network wait has no ReviewService state.
+        var waitingForNetwork = false
+        fun renderRestoreControl() {
+            val review = host.review.value
+            val controlled = review is Review.Running && review.controlledNetwork
+            restoreNetwork.visibility = if (controlled || waitingForNetwork) View.VISIBLE else View.GONE
+        }
         fun showTask(id: String) {
             if (taskId == id && taskObservation?.isActive == true) return
             taskObservation?.cancel()
+            waitingForNetwork = false
+            renderRestoreControl()
             refreshQuestion = null
             taskId = id
             resumeTask.visibility = View.GONE
@@ -424,6 +433,9 @@ class MainActivity : Activity() {
 
                 refreshQuestion = { renderQuestion(task.state.value.pendingQuestion) }
                 task.observe().collect { event ->
+                    val state = task.state.value
+                    waitingForNetwork = state.pendingNetworkWait != null && !state.isInterrupted && !host.reviewOnline.value
+                    renderRestoreControl()
                     when (event) {
                         is TaskEvent.Snapshot -> {
                             if (task.state.value.isQueued) {
@@ -629,8 +641,7 @@ class MainActivity : Activity() {
                 cancel.setOnClickListener(null)
                 launchers.forEach { it.visibility = if (busy) View.GONE else View.VISIBLE }
                 offlineReview.visibility = if (busy || reviewState is Review.Paused) View.GONE else View.VISIBLE
-                restoreNetwork.visibility =
-                    if (reviewState is Review.Running && reviewState.controlledNetwork) View.VISIBLE else View.GONE
+                renderRestoreControl()
                 resumeReview.visibility = if (reviewState is Review.Paused) View.VISIBLE else View.GONE
                 export?.isEnabled = !busy
                 when (reviewState) {
