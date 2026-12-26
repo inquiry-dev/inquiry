@@ -43,7 +43,7 @@ class LiveWiringTest {
             )
             val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI)
             assertEquals(null, LiveModelRegistry.unavailableReason(selection))
-            val inquiry = Inquiry(mapOf(LIVE_OPENAI_MODEL to { LiveModelRegistry.createClient(selection) }))
+            val inquiry = Inquiry(LiveModelRegistry.models())
             Notes().register(inquiry)
             val report = ComparisonRunner.run(
                 listOf(ComparisonScenarios.all.first()),

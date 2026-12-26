@@ -6,6 +6,9 @@ import io.github.inquirydev.TaskResult
 import java.util.Base64
 import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,11 +59,22 @@ class LiveVsScriptedTest {
             credentialProvider = { "fixture-token" },
         )
         val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI)
-        assertEquals(LIVE_OPENAI_MODEL, selection.modelClientId)
+        assertTrue(selection.modelClientId.startsWith("$LIVE_OPENAI_MODEL-"))
         assertEquals("fixture-model", selection.modelId)
         assertEquals("http://127.0.0.1:9/v1", selection.endpoint)
         assertTrue(selection.supportsImages)
         assertEquals(null, LiveModelRegistry.unavailableReason(selection))
+        val original = checkNotNull(LiveModelRegistry.openAiConfig)
+        for (changed in listOf(
+            original.copy(endpoint = "http://127.0.0.1:9/v2"),
+            original.copy(modelId = "another-model"),
+            original.copy(contextWindowTokens = 32_000),
+            original.copy(supportsImages = false),
+        )) {
+            LiveModelRegistry.configure(openAi = changed, credentialProvider = { "fixture-token" })
+            assertFalse(selection.modelClientId in LiveModelRegistry.models())
+            assertNotNull(LiveModelRegistry.unavailableReason(selection))
+        }
     }
 
     @Test fun scriptedT1ThroughRunnerMatchesExpectedFactsFromToolEvidence() = runBlocking {
@@ -94,21 +108,53 @@ class LiveVsScriptedTest {
         assertTrue(differences("No screenshot is available. The status is delivered.").isNotEmpty())
     }
 
-    @Test fun reportsFromDifferentAdaptersWithTheSameModelAreBothKept() = runBlocking {
+    @Test fun reportsWithTheSameModelAreKeptForEachVariantAndAdapter() = runBlocking {
         val directory = Files.createTempDirectory("inquiry-comparison-reports").toFile()
         try {
             val scenario = ComparisonScenarios.all.first()
+            val variants = setOf("core", "native", "automation", "full")
             for (kind in listOf(ComparisonModelKind.LIVE_OPENAI, ComparisonModelKind.LIVE_ANTHROPIC)) {
-                val selection = LiveModelRegistry.selection(kind).copy(modelId = "same-model")
+                val config = LiveModelConfig("http://127.0.0.1:9/v1", "same-model")
+                LiveModelRegistry.configure(config, config, credentialProvider = { error("report only") })
+                val selection = LiveModelRegistry.selection(kind)
                 val report = ComparisonRunner.run(listOf(scenario), ComparisonAcceptanceKind.LIVE_ACCEPTANCE, selection) {
                     ComparisonOutcome("test reply")
                 }
-                LiveReportWriter.writeReports(directory, report)
+                val entry = report.entries.single()
+                assertEquals(System.getProperty("inquiryTestVariant") ?: "core", entry.variant)
+                LiveReportWriter.writeReports(directory, ComparisonReport(variants.map { entry.copy(variant = it) }))
             }
-            assertEquals(
-                setOf("T1-LIVE_ACCEPTANCE-live-openai-same-model.json", "T1-LIVE_ACCEPTANCE-live-anthropic-same-model.json"),
-                directory.list().orEmpty().toSet(),
-            )
+            assertEquals(variants, directory.list().orEmpty().toSet())
+            for (variant in variants) {
+                assertEquals(
+                    setOf("T1-LIVE_ACCEPTANCE-live-openai-same-model.json", "T1-LIVE_ACCEPTANCE-live-anthropic-same-model.json"),
+                    directory.resolve(variant).list().orEmpty().toSet(),
+                )
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun liveReportsDistinguishFixtureEvidenceFromDeviceChecksEvenForContrasts() = runBlocking {
+        val directory = Files.createTempDirectory("inquiry-comparison-evidence").toFile()
+        try {
+            val scenarios = ComparisonScenarios.all.filter { it.id in listOf("T5", "T6") } + ComparisonScenarios.contrasts
+            val report = ComparisonRunner.run(
+                scenarios, ComparisonAcceptanceKind.LIVE_ACCEPTANCE, LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI),
+            ) { ComparisonOutcome("fixture reply") }
+            val sources = LiveReportWriter.writeReports(directory, report).associate { file ->
+                val entry = Json.parseToJsonElement(file.readText()).jsonObject
+                assertTrue(entry.getValue("isLiveAcceptance").jsonPrimitive.content.toBoolean())
+                assertEquals("false", entry.getValue("deviceVerified").jsonPrimitive.content)
+                entry.getValue("scenarioId").jsonPrimitive.content to entry.getValue("evidenceSource").jsonPrimitive.content
+            }
+            assertEquals(mapOf(
+                "T5" to "SYNTHETIC_SCREEN_TREES",
+                "T6" to "INJECTED_BITMAP_WITHOUT_OCR",
+                "T6-nonimage" to "IMAGE_CAPABILITY_DISABLED",
+                "T6-automation" to "NO_CAPTURE_TOOL",
+            ), sources)
         } finally {
             directory.deleteRecursively()
         }
@@ -236,8 +282,7 @@ class LiveVsScriptedTest {
     }
 
     @Test fun t6FixtureImageIsAndroidBitmapPng() {
-        // T6 runs through the checked screenshot Task path in LiveFullPathWiringTest /
-        // LiveComparisonTest; here only the Robolectric-appropriate fixture is checked.
+        // LiveFullPathWiringTest checks attachment of this generated fixture without OCR.
         val image = RealToolComparison.t6FixtureImage()
         assertEquals("image/png", image.mimeType)
         assertTrue(image.base64.isNotBlank())

@@ -2,10 +2,18 @@ package io.github.inquirydev.host
 
 import com.sun.net.httpserver.HttpServer
 import io.github.inquirydev.Inquiry
+import io.github.inquirydev.ModelClient
+import io.github.inquirydev.NetworkModelClient
+import io.github.inquirydev.TaskLimits
+import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
+import io.github.inquirydev.TokenUsage
 import java.net.InetSocketAddress
 import java.util.concurrent.LinkedBlockingQueue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -13,14 +21,91 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * Plain-JVM Anthropic wiring verification against a loopback Messages endpoint.
  */
 class LiveWiringAnthropicTest {
+    @get:Rule val directory = TemporaryFolder()
     @After fun reset() = LiveModelRegistry.reset()
+
+    @Test(timeout = 20_000) fun resumeRequiresTheSameConfigurationButAcceptsFreshCredentials() = runBlocking {
+        FakeServer().use { server ->
+            val original = LiveModelConfig("http://127.0.0.1:${server.port}/fixture", "fixture", supportsImages = true)
+            LiveModelRegistry.configure(anthropic = original, credentialProvider = { error("offline") })
+            val locked = LiveModelRegistry.selection(ComparisonModelKind.LIVE_ANTHROPIC)
+            // The HTTP adapters bypass connectivity checks on loopback. Park via a network-only client.
+            val offline = Inquiry(
+                mapOf(locked.modelClientId to { NetworkModelClient { _, _ -> error("offline") } }),
+                directory.root, MutableStateFlow(false),
+            )
+            suspend fun pausedTask(): String {
+                val task = offline.submit(TaskRequest("test", locked.modelClientId, limits = TaskLimits(networkWaitTimeoutMillis = 100)))
+                task.state.first { it.pauseReason == TaskPauseReason.NetworkTimeout }
+                return task.id
+            }
+            val missing = pausedTask()
+            val available = pausedTask()
+            LiveModelRegistry.reset()
+            LiveModelRegistry.configure(anthropic = original.copy(supportsImages = false), credentialProvider = { "other-key" })
+            server.enqueueRaw("text/event-stream", AnthropicSse.text("fixture"))
+            val changed = Inquiry(LiveModelRegistry.models(), directory.root)
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.ModelClientMissing),
+                changed.resume(missing)!!.awaitResult())
+            assertEquals(0, server.requestCount())
+            LiveModelRegistry.configure(anthropic = original, credentialProvider = { "fresh-key" })
+            val restored = Inquiry(LiveModelRegistry.models(), directory.root)
+            assertTrue(restored.resume(available)!!.awaitResult() is TaskResult.Completed)
+            assertEquals(1, server.requestCount())
+            val record = restored.record(available)!!
+            assertEquals(locked.modelClientId, record.request.modelClientId)
+            assertFalse(record.toString().contains("fresh-key"))
+            assertFalse(record.toString().contains(original.endpoint))
+        }
+    }
+
+    @Test(timeout = 20_000) fun queuedTaskKeepsItsEndpointModelAndCredentialSource() = runBlocking {
+        FakeServer().use { original ->
+            FakeServer().use { replacement ->
+                original.enqueueRaw("text/event-stream", AnthropicSse.text("original"))
+                replacement.enqueueRaw("text/event-stream", AnthropicSse.text("replacement"))
+                val release = CompletableDeferred<Unit>()
+                val started = CompletableDeferred<Unit>()
+                var calls = 0
+                LiveModelRegistry.configure(
+                    anthropic = LiveModelConfig("http://127.0.0.1:${original.port}/first", "first-model"),
+                    credentialProvider = { calls++; "first-key" },
+                )
+                val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_ANTHROPIC)
+                val inquiry = Inquiry(LiveModelRegistry.models() + ("block" to {
+                    ModelClient { _, _ -> started.complete(Unit); release.await(); TokenUsage(0, 0) }
+                }))
+                inquiry.submit(TaskRequest("block", "block"))
+                started.await()
+                val queued = inquiry.submit(TaskRequest("test", selection.modelClientId))
+                try {
+                    assertEquals(queued.id, inquiry.queue().single().id)
+                    assertEquals(0, calls)
+                    LiveModelRegistry.configure(
+                        anthropic = LiveModelConfig("http://127.0.0.1:${replacement.port}/second", "second-model"),
+                        credentialProvider = { "second-key" },
+                    )
+                } finally {
+                    release.complete(Unit)
+                }
+                assertTrue(queued.awaitResult() is TaskResult.Completed)
+                assertEquals(0, replacement.requestCount())
+                assertEquals(1, calls)
+                assertEquals("/first/v1/messages", original.lastPath())
+                assertEquals("first-model", Json.parseToJsonElement(original.lastBody()).jsonObject["model"]!!.jsonPrimitive.content)
+            }
+        }
+    }
 
     @Test(timeout = 20_000) fun anthropicLiveWiringThroughInquiryWithFakeEndpoint() = runBlocking {
         FakeServer().use { server ->
@@ -32,7 +117,7 @@ class LiveWiringAnthropicTest {
             )
             val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_ANTHROPIC)
             assertEquals(null, LiveModelRegistry.unavailableReason(selection))
-            val inquiry = Inquiry(mapOf(LIVE_ANTHROPIC_MODEL to { LiveModelRegistry.createClient(selection) }))
+            val inquiry = Inquiry(LiveModelRegistry.models())
             Notes().register(inquiry)
             val result = inquiry.submit(TaskRequest(FIND_MEETINGS, selection.modelClientId)).awaitResult()
             assertTrue("result was $result", result is TaskResult.Completed)
@@ -53,7 +138,7 @@ class LiveWiringAnthropicTest {
                 credentialProvider = { "fixture-key" },
             )
             val selection = LiveModelRegistry.selection(ComparisonModelKind.LIVE_ANTHROPIC)
-            val inquiry = Inquiry(mapOf(LIVE_ANTHROPIC_MODEL to { LiveModelRegistry.createClient(selection) }))
+            val inquiry = Inquiry(LiveModelRegistry.models())
             Notes().register(inquiry)
             val result = inquiry.submit(TaskRequest(FIND_MEETINGS, selection.modelClientId)).awaitResult()
             assertTrue("result was $result", result is TaskResult.Completed)
