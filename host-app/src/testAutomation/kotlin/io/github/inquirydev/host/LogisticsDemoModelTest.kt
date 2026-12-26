@@ -53,6 +53,10 @@ class LogisticsDemoModelTest {
             calls.map { env.actionOf(it) },
         )
         assertEquals("call ids must be unique", calls.size, calls.map { it.id }.toSet().size)
+        calls.filter { it.name == OPERATE_LOGISTICS_SCREEN }.forEach { call ->
+            val arguments = Json.parseToJsonElement(call.arguments) as JsonObject
+            assertEquals(call.id, JsonPrimitive(false), arguments["consequential"])
+        }
         assertTrue("expected B24 in: $finalText", finalText.contains("B24"))
         assertTrue("expected D42 in: $finalText", finalText.contains("D42"))
         assertFalse("delivered orders must not be reported undelivered: $finalText",
@@ -114,7 +118,7 @@ class LogisticsDemoModelTest {
     fun declinedActionStopsWithoutGuessingAList() {
         val history = listOf(
             exchange("t5-open", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"open_app","explanation":"open"}""", result("rejected")),
+                """{"action":"open_app","consequential":false,"explanation":"open"}""", result("rejected")),
         )
         val out = nextOutput(history)
         assertTrue(out is ModelOutput.Text)
@@ -183,7 +187,7 @@ class LogisticsDemoModelTest {
         }
         val completed = nextOutput(listOf(
             exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"open_app","explanation":"open"}""",
+                """{"action":"open_app","consequential":false,"explanation":"open"}""",
                 launchedResult("launched", "completed")),
         ))
         assertTrue("completed launched handoff must trigger a fresh read, was $completed",
@@ -194,7 +198,7 @@ class LogisticsDemoModelTest {
 
         val observed = nextOutput(listOf(
             exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"open_app","explanation":"open"}""",
+                """{"action":"open_app","consequential":false,"explanation":"open"}""",
                 launchedResult("observed", "completed")),
         ))
         assertTrue("observed launched handoff must trigger a fresh read, was $observed",
@@ -204,7 +208,7 @@ class LogisticsDemoModelTest {
         // A genuinely still-waiting payload (no completed handoff) stays terminal.
         val waiting = nextOutput(listOf(
             exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"open_app","explanation":"open"}""",
+                """{"action":"open_app","consequential":false,"explanation":"open"}""",
                 launchedResult("waiting_for_user", null)),
         ))
         assertTrue("still-waiting must not automate, was $waiting", waiting is ModelOutput.Text)
@@ -216,7 +220,7 @@ class LogisticsDemoModelTest {
             exchange("read", READ_LOGISTICS_SCREEN, """{"explanation":"read"}""",
                 result("observed", tree = FakeLogistics.homeTree())),
             exchange("act-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"click","number":2,"explanation":"browse"}""", result("stale_number")),
+                """{"action":"click","consequential":false,"number":2,"explanation":"browse"}""", result("stale_number")),
         )
         val out = nextOutput(history)
         assertTrue(out is ModelOutput.Call)
@@ -388,12 +392,12 @@ class LogisticsDemoModelTest {
             7 Text: Not delivered [enabled]
         """.trimIndent()
         val history = listOf(
-            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+            exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","consequential":false,"explanation":"open"}""",
                 result("acted", tree = FakeLogistics.homeTree())),
-            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","consequential":false,"number":2,"explanation":"browse"}""",
                 result("acted", tree = mixedOrdersTree())),
             exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                """{"action":"type","consequential":false,"number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
                 result("acted", tree = malformedFiltered)),
         )
         val out = nextOutput(history)
@@ -424,12 +428,12 @@ class LogisticsDemoModelTest {
         """.trimIndent()
         for (filtered in listOf(missingRowFiltered, truncatedFiltered)) {
             val history = listOf(
-                exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+                exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","consequential":false,"explanation":"open"}""",
                     result("acted", tree = FakeLogistics.homeTree())),
-                exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+                exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","consequential":false,"number":2,"explanation":"browse"}""",
                     result("acted", tree = mixedOrdersTree())),
                 exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
-                    """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                    """{"action":"type","consequential":false,"number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
                     result("acted", tree = filtered)),
             )
             val out = nextOutput(history)
@@ -451,10 +455,10 @@ class LogisticsDemoModelTest {
             5 Text: Not delivered [enabled]
         """.trimIndent()
         val history = listOf(
-            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+            exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","consequential":false,"number":2,"explanation":"browse"}""",
                 result("acted", tree = mixedOrdersTree())),
             exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
-                """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+                """{"action":"type","consequential":false,"number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
                 result("acted", tree = filteredOther)),
         )
         val out = nextOutput(history)
@@ -489,15 +493,15 @@ class LogisticsDemoModelTest {
     }
 
     private fun backExchange(value: JsonObject, id: String = "t5-back-1") =
-        exchange(id, OPERATE_LOGISTICS_SCREEN, """{"action":"back","explanation":"back"}""", value)
+        exchange(id, OPERATE_LOGISTICS_SCREEN, """{"action":"back","consequential":false,"explanation":"back"}""", value)
 
     private fun completeHistoryUpToSearch(): List<ToolExchange> = listOf(
-        exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","explanation":"open"}""",
+        exchange("t5-open-1", OPERATE_LOGISTICS_SCREEN, """{"action":"open_app","consequential":false,"explanation":"open"}""",
             result("acted", tree = FakeLogistics.homeTree())),
-        exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","number":2,"explanation":"browse"}""",
+        exchange("t5-click-1", OPERATE_LOGISTICS_SCREEN, """{"action":"click","consequential":false,"number":2,"explanation":"browse"}""",
             result("acted", tree = mixedOrdersTree())),
         exchange("t5-type-1", OPERATE_LOGISTICS_SCREEN,
-            """{"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+            """{"action":"type","consequential":false,"number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
             result("acted", tree = filteredOrdersTree())),
     )
 
