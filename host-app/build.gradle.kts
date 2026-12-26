@@ -6,6 +6,8 @@ plugins {
 android {
     namespace = "io.github.inquirydev.host"
     compileSdk = 37
+    // AGP needs the NDK to strip native libraries, whose debug information records build paths.
+    ndkVersion = "25.2.9519653"
 
     defaultConfig {
         applicationId = "io.github.inquirydev.host"
