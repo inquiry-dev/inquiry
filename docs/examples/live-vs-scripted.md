@@ -45,7 +45,7 @@ substitute fixtures for parts of the registered Android UI Operation and screens
 | T2 | Background PDF | native, automation, full | Summary Task then CREATE_WEEKLY_PDF follow-up in the same Conversation through the real native `weekly_pdf` tool (desktop JNI fixture), reusing the `WeeklyPdfTest` seam |
 | T3 | Approved share | core, native, automation, full | Sample PDF registered in the Conversation, SDK `share_file` integration, real share approval flow (`UrlOpenTest` seam) |
 | T4 | A17 lookup | core, native, automation, full | `OrderTrackingDemo` registration (identical `appIntegration` where a flavor stubs the demo out) handing off to a same-signed synthetic Logistics fixture; result is `unconfirmed`, never completed |
-| T5 | Undelivered list | automation, full | Test Host Tools registered with `registerScreen` supply synthetic numbered trees. The model must filter the orders, open B24 and report B24 and D42. Each action requires a JSON boolean `consequential`. Earlier screens are omitted from later model requests. |
+| T5 | Undelivered list | automation, full | Test Host Tools registered with `registerScreen` supply synthetic numbered trees. The model must filter the orders, open B24 and report B24 and D42. Each action requires a JSON boolean `consequential`. Earlier screens are omitted from later model requests. From an order detail, Back restores the filtered list so the model can check the IDs again. |
 | T6 | Delivery image recognition | full | A test reader supplies an Android Bitmap rendered as a PNG and marked checked. The Harness exercises consent and attaches the fixture to the next image-capable model request. A Live reply can demonstrate recognition of the fixture text. |
 
 The test records the dialogs it accepts in `approvalsPerformed`. T3 and T4 exercise
@@ -118,6 +118,23 @@ is skipped, not failed, when its configuration is absent:
 ./gradlew :host-app:testAutomationDebugUnitTest --tests "*LiveComparisonTest*" # T1, T2, T3, T4, T5 + T6-automation contrast
 ./gradlew :host-app:testFullDebugUnitTest --tests "*LiveComparisonTest*"       # T1–T6 + T6-nonimage contrast
 ```
+
+To verify only T5 on both applicable variants, use the same endpoint settings
+and a fresh report directory. Each configured adapter runs once per variant.
+This selection does not require the T2 desktop PDF fixture.
+
+```sh
+./gradlew :host-app:testAutomationDebugUnitTest --tests '*LiveComparisonTest.live*T5WhenExplicitlyConfigured' --rerun \
+          :host-app:testFullDebugUnitTest --tests '*LiveComparisonTest.live*T5WhenExplicitlyConfigured' --rerun
+```
+
+T5 keeps the fixed user request unchanged. The simulated tool describes how
+to return from a detail to the filtered list. No order IDs are supplied in
+that description. The model chooses the actions. The check requires opening
+the first filtered match and naming every expected ID in the final model
+turn. Earlier narration and tool results cannot satisfy the reply check.
+Inspect the action sequence and the final text together. ID matching alone
+cannot establish that a claim is accurate.
 
 Set `INQUIRY_LIVE_REPORT_DIR` to choose the report root. The default is
 `<java.io.tmpdir>/inquiry-live-reports`. All four commands can share a root. Each Live report

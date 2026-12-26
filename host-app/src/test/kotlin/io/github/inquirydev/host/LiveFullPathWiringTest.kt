@@ -34,6 +34,14 @@ import org.robolectric.annotation.GraphicsMode
 class LiveFullPathWiringTest {
     @After fun reset() = LiveModelRegistry.reset()
 
+    private suspend fun runT5(server: FakeServer): ComparisonOutcome {
+        LiveModelRegistry.configure(
+            openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
+            credentialProvider = { "fixture-token" },
+        )
+        return RealToolComparison.executeT5(LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI))
+    }
+
     @Test(timeout = 60_000)
     fun simulatedActionsRequireABooleanAndOnlyTheLatestTreeReachesTheModel() = runBlocking {
         FakeServer().use { server ->
@@ -46,11 +54,7 @@ class LiveFullPathWiringTest {
                 """{"action":"click","number":2,"consequential":true}""",
             )) server.enqueueSse(toolCallSse(OPERATE, args))
             server.enqueueSse(textSse("Stopped on the orders screen."))
-            LiveModelRegistry.configure(
-                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
-                credentialProvider = { "fixture-token" },
-            )
-            val outcome = RealToolComparison.executeT5(LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI))
+            val outcome = runT5(server)
             assertEquals(4, outcome.actualToolResults.count { "invalid_arguments" in it })
             assertEquals(2, outcome.actualToolResults.count { "acted" in it })
             val requests = server.bodies()
@@ -63,6 +67,19 @@ class LiveFullPathWiringTest {
     }
 
     @Test(timeout = 60_000)
+    fun reopeningTheAppDoesNotCountAsOpeningAnOrderEvenWithTheRightIds() = runBlocking {
+        FakeServer().use { server ->
+            for (action in orderActions.take(3) + orderActions.first()) {
+                server.enqueueSse(toolCallSse(OPERATE, action))
+            }
+            server.enqueueSse(textSse("B24 and D42"))
+            val outcome = runT5(server)
+            assertTrue("Browse orders" in outcome.actualToolResults.last())
+            assertEquals(listOf("first filtered order was not opened"), outcome.differences)
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun t5DoesNotCreditIdsFromThePlanOrTheToolInsteadOfTheFinalAnswer() = runBlocking {
         FakeServer().use { server ->
             orderActions.take(3).forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
@@ -70,11 +87,7 @@ class LiveFullPathWiringTest {
             server.enqueueSse(plan + "\r\n\r\ndata: " + toolCallSse(OPERATE, orderActions[3]))
             val reply = "Only B24 was in the filtered list."
             server.enqueueSse(textSse(reply))
-            LiveModelRegistry.configure(
-                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
-                credentialProvider = { "fixture-token" },
-            )
-            val outcome = RealToolComparison.executeT5(LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI))
+            val outcome = runT5(server)
             val requests = server.bodies()
             assertTrue("D42" in requests[3])
             assertFalse("The detail request must omit the old list", "D42" in requests.last())

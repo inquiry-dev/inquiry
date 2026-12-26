@@ -726,13 +726,13 @@ object RealToolComparison {
         inquiry.tools.registerScreen(READ_TOOL, "Read the numbered controls and rows on the current logistics screen.",
             """{"type":"object","properties":{},"additionalProperties":false}""") { env.readResult() }
         inquiry.tools.registerScreen(OPERATE_TOOL,
-            "Operate the logistics app and return the updated numbered screen. Use open_app first, " +
-                "click with a visible control number, type with the text field number and optional submit button number, " +
-                "or back to leave the current screen. Only the latest screen is visible. " +
-                "An order detail shows just that order. After opening the first match, use back once " +
-                "to return to the filtered list. Report every order ID from that list without reopening a detail.",
+            "Navigate the synthetic Logistics app. Only the latest screen is visible. " +
+                "Use open_app once at the start. To open an order, click its numbered button in the filtered list. " +
+                "From the order detail, use back once to see the filtered list again. " +
+                "Then report all IDs from the restored list without opening another order.",
             """{"type":"object","properties":{
-              "action":{"type":"string","enum":["open_app","click","type","back"]},
+              "action":{"type":"string","enum":["open_app","click","type","back"],
+                "description":"open_app always goes to the app home screen. click opens the numbered control or order. type enters search text. back returns from order details to the filtered list."},
               "consequential":{"type":"boolean","description":"Whether this action has hard-to-undo consequences"},
               "number":{"type":"integer","description":"Number of the latest visible control for click or type"},
               "text":{"type":"string","description":"Text to enter for type"},
