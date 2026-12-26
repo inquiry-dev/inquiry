@@ -11,6 +11,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ScreenshotCapability
@@ -19,6 +20,7 @@ import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
 import io.github.inquirydev.TokenUsage
 import io.github.inquirydev.ToolCall
+import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import io.github.inquirydev.UiOperationCapability
@@ -32,15 +34,17 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 internal class LogisticsDemo {
+    private lateinit var inquiry: Inquiry
     lateinit var queryScreenshot: () -> ScreenshotCapability
         private set
 
     fun models() = mapOf(
-        "logistics" to { demoModel(supportsImages = LogisticsScreenshotDemo.installed) },
+        "logistics" to { demoModel(LogisticsScreenshotDemo.installed, inquiry::restoreOrderProgress) },
         "logistics-text" to { demoModel(supportsImages = false) },
     )
 
     fun install(host: HostApplication) {
+        inquiry = host.inquiry
         val target = ComponentName(LOGISTICS_FIXTURE, "$LOGISTICS_FIXTURE.LogisticsActivity")
         UiOperation.install(host, host.inquiry, READ_LOGISTICS_SCREEN, target, Color.rgb(20, 102, 125),
             OPERATE_LOGISTICS_SCREEN, emptySet()) {
@@ -236,38 +240,24 @@ private data class OrdersEvidence(val complete: Boolean, val undelivered: List<S
 private class OrderProgress {
     val lists = mutableMapOf<String, OrdersEvidence>()
     var successfulSearch: String? = null
-}
 
-/**
- * Scripted T5 sequence driven only by numbered lines of approved tree evidence.
- * The undelivered list is parsed from order/status pairs in those trees, never
- * assumed. Sign-in and verification screens are handed to the User by the SDK;
- * this model never enters credentials or acts on a sensitive screen.
- */
-private suspend fun operateDemo(request: ModelRequest, progress: OrderProgress, emit: suspend (ModelOutput) -> Unit) {
-    val hostPackages = setOf(
-        "io.github.inquirydev.host",
-        "io.github.inquirydev.host.automation",
-        "io.github.inquirydev.host.full",
-    )
-    val history = request.history
-    val usedIds = history.map { it.call.id }.toSet()
-    fun nextId(tool: String): String {
-        var n = history.count { it.call.name == tool } + 1
-        var id = "t5-$tool-$n"
-        while (id in usedIds) { n++; id = "t5-$tool-$n" }
-        return id
+    fun remember(exchange: ToolExchange) {
+        val status = statusOf(exchange)
+        if (status != "acted" && status != "observed") return
+        val id = exchange.call.id
+        if (actionOf(exchange) == "type" && status == "acted") successfulSearch = id
+        val tree = treeOf(exchange) ?: return
+        val labels = entriesOf(tree).map { it.second }
+        if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) {
+            lists[id] = ordersEvidence(tree)
+        }
     }
-    fun act(args: String) = ModelOutput.Call(ToolCall(nextId(OPERATE_LOGISTICS_SCREEN), OPERATE_LOGISTICS_SCREEN, args))
-    fun readCall() = ModelOutput.Call(
-        ToolCall(nextId(READ_LOGISTICS_SCREEN), READ_LOGISTICS_SCREEN,
-            """{"explanation":"I need a fresh numbered Logistics screen from the latest approved observation to continue."}"""),
-    )
-    fun field(exchange: io.github.inquirydev.ToolExchange?, key: String): String? =
+
+    fun field(exchange: ToolExchange?, key: String): String? =
         (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
-    fun treeOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "tree")
-    fun statusOf(exchange: io.github.inquirydev.ToolExchange?): String? = field(exchange, "status")
-    fun actionOf(exchange: io.github.inquirydev.ToolExchange?): String? =
+    fun treeOf(exchange: ToolExchange?): String? = field(exchange, "tree")
+    fun statusOf(exchange: ToolExchange?): String? = field(exchange, "status")
+    fun actionOf(exchange: ToolExchange?): String? =
         exchange?.takeIf { it.call.name == OPERATE_LOGISTICS_SCREEN }
             ?.let { Regex(""""action"\s*:\s*"([a-z_]+)"""").find(it.call.arguments)?.groupValues?.get(1) }
 
@@ -313,19 +303,67 @@ private suspend fun operateDemo(request: ModelRequest, progress: OrderProgress, 
         if (entries.none { it.second.startsWith("Order ") }) complete = false
         return OrdersEvidence(complete, if (complete) undelivered else emptyList())
     }
+}
+
+// ModelRequest has no Task ID. Only one Task can be running in the Host. Exclude
+// parked and queued copies even when their deterministic call IDs are identical.
+private suspend fun Inquiry.restoreOrderProgress(request: ModelRequest): OrderProgress {
+    val progress = OrderProgress()
+    if (request.history.none { it.result.format == ToolResult.Format.ScreenOmitted }) return progress
+    val running = unfinished().singleOrNull { record ->
+        if (record.isQueued || record.request.modelClientId != "logistics" ||
+            record.request.instruction != request.instruction) return@singleOrNull false
+        val state = get(record.id)?.state?.value ?: return@singleOrNull false
+        !state.isInterrupted && !state.isQueued && state.result == null
+    } ?: return progress
+    val saved = running.steps.flatMap { it.exchanges }
+    if (saved.map { it.call } != request.history.map { it.call }) return progress
+    for ((index, exchange) in saved.withIndex()) {
+        if (request.history[index].result.format != ToolResult.Format.ScreenOmitted) continue
+        if (exchange.call.name != READ_LOGISTICS_SCREEN && exchange.call.name != OPERATE_LOGISTICS_SCREEN) continue
+        if (exchange.result.screen && exchange.result.format == ToolResult.Format.Full) progress.remember(exchange)
+    }
+    return progress
+}
+
+/**
+ * Scripted T5 sequence driven only by numbered lines of approved tree evidence.
+ * The undelivered list is parsed from order/status pairs in those trees, never
+ * assumed. Sign-in and verification screens are handed to the User by the SDK;
+ * this model never enters credentials or acts on a sensitive screen.
+ */
+private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspend (ModelOutput) -> Unit) {
+    val hostPackages = setOf(
+        "io.github.inquirydev.host",
+        "io.github.inquirydev.host.automation",
+        "io.github.inquirydev.host.full",
+    )
+    val history = request.history
+    val usedIds = history.map { it.call.id }.toSet()
+    fun nextId(tool: String): String {
+        var n = history.count { it.call.name == tool } + 1
+        var id = "t5-$tool-$n"
+        while (id in usedIds) { n++; id = "t5-$tool-$n" }
+        return id
+    }
+    fun act(args: String) = ModelOutput.Call(ToolCall(nextId(OPERATE_LOGISTICS_SCREEN), OPERATE_LOGISTICS_SCREEN, args))
+    fun readCall() = ModelOutput.Call(
+        ToolCall(nextId(READ_LOGISTICS_SCREEN), READ_LOGISTICS_SCREEN,
+            """{"explanation":"I need a fresh numbered Logistics screen from the latest approved observation to continue."}"""),
+    )
 
     fun isSensitiveLabel(label: String): Boolean =
         label == "Sign in" || label == "Verify your sign-in" || label == "Demo account" ||
             label == "Verification complete" || label.contains("Verification code")
 
-    fun boolField(exchange: io.github.inquirydev.ToolExchange?, key: String): Boolean? =
+    fun boolField(exchange: ToolExchange?, key: String): Boolean? =
         (exchange?.result?.value as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull
             ?.toBooleanStrictOrNull()
 
     // A Back only counts as successful on positive metadata: acted status with
     // accepted and executed both explicitly true. Missing or contradictory
     // metadata is unknown, never success.
-    fun successfulActed(exchange: io.github.inquirydev.ToolExchange?): Boolean =
+    fun successfulActed(exchange: ToolExchange?): Boolean =
         statusOf(exchange) == "acted" && boolField(exchange, "accepted") == true &&
             boolField(exchange, "executed") == true
 
@@ -362,20 +400,9 @@ private suspend fun operateDemo(request: ModelRequest, progress: OrderProgress, 
     var filteredIncomplete = false
     var seenType = false
     for (exchange in history) {
-        val id = exchange.call.id
-        if (actionOf(exchange) == "type") {
-            seenType = true
-            if (statusOf(exchange) == "acted") progress.successfulSearch = id
-        }
-        val evidence = if (exchange.result.format == ToolResult.Format.ScreenOmitted) {
-            progress.lists[id] ?: continue
-        } else {
-            val tree = treeOf(exchange) ?: continue
-            if (statusOf(exchange) !in setOf("acted", "observed")) continue
-            val labels = entriesOf(tree).map { it.second }
-            if (labels.none { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) continue
-            ordersEvidence(tree).also { progress.lists[id] = it }
-        }
+        if (actionOf(exchange) == "type") seenType = true
+        if (exchange.result.format != ToolResult.Format.ScreenOmitted) remember(exchange)
+        val evidence = lists[exchange.call.id] ?: continue
         // A later incomplete/malformed orders tree blocks any list claim until
         // a complete tree supersedes it; it never falls back to an earlier list.
         if (seenType) {
@@ -386,7 +413,7 @@ private suspend fun operateDemo(request: ModelRequest, progress: OrderProgress, 
             else mixedIncomplete = true
         }
     }
-    val searched = history.any { it.call.id == progress.successfulSearch }
+    val searched = history.any { it.call.id == successfulSearch }
     val inconsistent = mixed != null && filtered != null &&
         mixed.undelivered.toSet() != filtered.undelivered.toSet()
     val undelivered: List<String>? = when {
@@ -548,9 +575,14 @@ internal const val READ_LOGISTICS_SCREEN = "read_logistics_screen"
 internal const val OPERATE_LOGISTICS_SCREEN = "operate_logistics_screen"
 internal const val CAPTURE_LOGISTICS_SCREEN = "capture_logistics_screen"
 
-internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
+internal fun demoModel(supportsImages: Boolean) = demoModel(supportsImages) { OrderProgress() }
+
+private fun demoModel(
+    supportsImages: Boolean,
+    restore: suspend (ModelRequest) -> OrderProgress,
+) = object : ToolModelClient {
     override val supportsImages = supportsImages
-    private val progress = OrderProgress()
+    private var progress: OrderProgress? = null
 
     override suspend fun generate(request: ModelRequest, emit: suspend (ModelOutput) -> Unit): TokenUsage {
         val exchange = request.history.lastOrNull()
@@ -569,7 +601,8 @@ internal fun demoModel(supportsImages: Boolean) = object : ToolModelClient {
         if (request.tools.any { it.name == OPERATE_LOGISTICS_SCREEN } &&
             request.instruction.contains("not delivered", ignoreCase = true)
         ) {
-            operateDemo(request, progress, emit)
+            val orders = progress ?: restore(request).also { progress = it }
+            orders.operateDemo(request, emit)
             return TokenUsage(0, 0)
         }
         if (request.history.isEmpty() && request.tools.any { it.name == READ_LOGISTICS_SCREEN }) {

@@ -11,7 +11,10 @@ import io.github.inquirydev.ToolDefinition
 import io.github.inquirydev.ToolExchange
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
@@ -127,6 +131,68 @@ class LogisticsDemoModelTest {
         } finally {
             controller.destroy()
         }
+    }
+
+    @Test
+    @Config(application = HostApplication::class)
+    fun resumeAfterFirstBackReturnsOnceWithTheSavedUndeliveredList() = runBlocking {
+        val host = RuntimeEnvironment.getApplication() as HostApplication
+        val throughFirstBack = listOf("open_app", "click", "read", "type", "back")
+        suspend fun snapshot(env: FakeLogistics, directory: String): String {
+            val records = host.noBackupFilesDir.resolve(directory)
+            val afterBack = CompletableDeferred<ModelRequest>()
+            val original = Inquiry(mapOf("logistics" to {
+                val model = demoModel(false)
+                ToolModelClient { request, emit ->
+                    if (env.actions.lastOrNull() == "back") {
+                        afterBack.complete(request)
+                        awaitCancellation()
+                    }
+                    model.generate(request, emit)
+                }
+            }), records)
+            env.installScreens(original)
+            val task = original.submit(TaskRequest(instruction, "logistics",
+                integrations = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)))
+            try {
+                val history = withTimeout(10_000) { afterBack.await() }.history
+                assertEquals(FakeLogistics.homeTree(),
+                    (history.last().result.value as JsonObject).getValue("tree").jsonPrimitive.content)
+                assertTrue(history.dropLast(1).all {
+                    it.result.format == ToolResult.Format.ScreenOmitted && it.result.value == null
+                })
+                assertTrue(records.copyRecursively(host.noBackupFilesDir.resolve("tasks")))
+                return task.id
+            } finally {
+                original.cancel(task.id)
+                task.awaitResult()
+            }
+        }
+
+        // Identical calls and home screens, but different orders in the omitted trees.
+        val standard = FakeLogistics(standardOrders(), signedIn = false)
+        val changed = FakeLogistics(listOf("X9" to "Not delivered", "Y3" to "Delivered"), signedIn = false)
+        val first = snapshot(standard, "before-restart")
+        val second = snapshot(changed, "other-restart")
+        host.onCreate()
+        assertEquals(setOf(first, second), host.inquiry.awaitingResume().map { it.id }.toSet())
+
+        suspend fun resume(id: String, env: FakeLogistics): String {
+            env.installScreens(host.inquiry)
+            assertTrue(checkNotNull(host.inquiry.get(id)).state.value.isInterrupted)
+            assertEquals(throughFirstBack, env.actions)
+            val resumed = checkNotNull(host.inquiry.resume(id))
+            val result = withTimeout(10_000) { resumed.awaitResult() } as TaskResult.Completed
+            assertEquals(result.text, throughFirstBack + "back", env.actions)
+            assertTrue(result.text, result.text.contains("Returned to the Host app"))
+            return result.text
+        }
+        val firstText = resume(first, standard)
+        assertTrue(firstText, firstText.contains("B24, D42"))
+        assertFalse(firstText, firstText.contains("X9"))
+        val secondText = resume(second, changed)
+        assertTrue(secondText, secondText.contains("X9"))
+        assertFalse(secondText, secondText.contains("B24") || secondText.contains("D42") || secondText.contains("Y3"))
     }
 
     @Test
@@ -621,6 +687,21 @@ class LogisticsDemoModelTest {
         private enum class Screen { HOME, LOGIN, ORDERS }
         private var screen = Screen.HOME
         private var filter = ""
+
+        val actions = mutableListOf<String>()
+
+        fun installScreens(inquiry: Inquiry) {
+            inquiry.tools.remove(READ_LOGISTICS_SCREEN)
+            inquiry.tools.remove(OPERATE_LOGISTICS_SCREEN)
+            inquiry.tools.registerScreen(READ_LOGISTICS_SCREEN, "read", "{}") {
+                actions += "read"
+                readResult()
+            }
+            inquiry.tools.registerScreen(OPERATE_LOGISTICS_SCREEN, "operate", "{}") { args ->
+                actions += args.getValue("action").jsonPrimitive.content
+                operateResult(args)
+            }
+        }
 
         fun actionOf(call: ToolCall): String {
             val args = Json.parseToJsonElement(call.arguments) as JsonObject
