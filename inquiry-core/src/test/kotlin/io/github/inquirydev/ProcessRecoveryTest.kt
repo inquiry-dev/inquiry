@@ -27,6 +27,29 @@ class ProcessRecoveryTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test(timeout = 30_000)
+    fun aQueuedFollowUpRetainsUnspecifiedAppScopeAfterRestart() = runBlocking {
+        val root = directory.root
+        val (id, parentId) = killWriter(root, "follow-up")
+        val inquiry = Inquiry(mapOf("test" to { ToolModelClient { _, _ -> TokenUsage(1, 2) } }), root.resolve("records"))
+        val queued = inquiry.queue().single()
+        assertEquals(id, queued.id)
+        assertEquals(parentId, queued.previousTaskId)
+        assertNull(queued.request.allowedApps)
+        assertTrue(requireNotNull(inquiry.resume(id)).awaitResult() is TaskResult.Completed)
+        assertNull(requireNotNull(inquiry.record(id)).request.allowedApps)
+    }
+
+    @Test(timeout = 10_000)
+    fun anUnversionedTaskWithoutExplicitTargetsStillResumesWithNoAllowedApps() = runBlocking {
+        val id = UUID.randomUUID().toString()
+        val legacy = TaskRecord(id, TaskRequest("Legacy", "test"), queueOrder = 1)
+        directory.root.resolve("$id.json").writeText(Json.encodeToString(legacy))
+        val inquiry = Inquiry(mapOf("test" to { ModelClient { _, _ -> TokenUsage(1, 2) } }), directory.root)
+        assertTrue(requireNotNull(inquiry.resume(id)).awaitResult() is TaskResult.Completed)
+        assertEquals(emptySet<String>(), requireNotNull(inquiry.record(id)).request.allowedApps)
+    }
+
+    @Test(timeout = 30_000)
     fun processDeathLeavesTheEffectUnknownAndReopeningDoesNotReplayIt() = runBlocking {
         val root = directory.root
         val (id, parkedQueueId) = killWriter(root, "effect")
@@ -353,6 +376,20 @@ object RecoveryWriter {
     fun main(args: Array<String>) = runBlocking<Unit> {
         val root = File(args[0])
         val scenario = args[1]
+        if (scenario == "follow-up") {
+            val client = ModelClient { instruction, _ ->
+                if (instruction == "Hold the queue") awaitCancellation()
+                TokenUsage(1, 2)
+            }
+            val inquiry = Inquiry(mapOf("test" to { client }), root.resolve("records"))
+            val parent = inquiry.submit(TaskRequest("Start", "test", allowedApps = emptySet()))
+            check(parent.awaitResult() is TaskResult.Completed)
+            inquiry.submit(TaskRequest("Hold the queue", "test"))
+            val child = (inquiry.followUp(parent.id, TaskRequest("Details", "test")) as FollowUpResult.Started).task
+            check(inquiry.queue().single().id == child.id)
+            println("ready ${child.id} ${parent.id}")
+            awaitCancellation()
+        }
         if (scenario == "network") {
             queueNetworkResume(root)
             return@runBlocking

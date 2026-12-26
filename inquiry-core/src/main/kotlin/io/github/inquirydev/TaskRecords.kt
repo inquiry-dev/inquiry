@@ -117,7 +117,7 @@ internal class TaskRecords(private val directory: File?) {
             conversationId = parent.conversationId, previousTaskId = parent.id,
         )
         return withContext(NonCancellable) {
-            save(child.copy(queueOrder = order))
+            save(child.copy(queueOrder = order), TaskCheckpoint())
             FollowUpResult.Started(start(child))
         }
     }
