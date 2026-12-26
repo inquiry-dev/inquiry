@@ -728,7 +728,9 @@ object RealToolComparison {
         inquiry.tools.registerScreen(OPERATE_TOOL,
             "Operate the logistics app and return the updated numbered screen. Use open_app first, " +
                 "click with a visible control number, type with the text field number and optional submit button number, " +
-                "or back to leave the current screen.",
+                "or back to leave the current screen. Only the latest screen is visible. " +
+                "An order detail shows just that order. After opening the first match, use back once " +
+                "to return to the filtered list. Report every order ID from that list without reopening a detail.",
             """{"type":"object","properties":{
               "action":{"type":"string","enum":["open_app","click","type","back"]},
               "consequential":{"type":"boolean","description":"Whether this action has hard-to-undo consequences"},
@@ -737,7 +739,8 @@ object RealToolComparison {
               "submit_number":{"type":"integer","description":"Optional submit button number to click after type"},
               "explanation":{"type":"string","description":"Optional reason for this action"}
             },"required":["action","consequential"],"additionalProperties":false}""") { args -> env.operateResult(args) }
-        val instruction = ComparisonScenarios.all.single { it.id == "T5" }.instruction
+        val scenario = ComparisonScenarios.all.single { it.id == "T5" }
+        val instruction = scenario.instruction
         val handle = inquiry.submit(bounded(
             TaskRequest(instruction,
                 selection.modelClientId,
@@ -745,15 +748,18 @@ object RealToolComparison {
             ),
         ))
         val result = awaitCompleted(handle, "T5", previous = ComparisonOutcome("", taskInstructions = listOf(instruction)))
+        // Completed.text includes narration from earlier tool calls. Score only the answer after navigation.
+        val answer = handle.state.value.steps.last().text
         return ComparisonOutcome(
-            finalText = result.text,
+            finalText = answer,
             actualToolResults = toolResults(handle),
             fileIds = result.fileIds,
             differences = buildList {
                 if (!env.openedFirstMatch) add("first filtered order was not opened")
-                if (!listOf("B24", "D42").all { result.text.contains(it, ignoreCase = true) }) {
-                    add("reply omits one or more undelivered orders")
+                val missing = scenario.expectedFacts.any { id ->
+                    !Regex("""\b${Regex.escape(id)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(answer)
                 }
+                if (missing) add("reply omits one or more undelivered orders")
             },
             taskInstructions = listOf(instruction),
             toolCalls = toolCalls(handle),

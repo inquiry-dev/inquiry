@@ -29,14 +29,26 @@ import org.robolectric.annotation.GraphicsMode
 class LiveComparisonTest {
     @After fun reset() = LiveModelRegistry.reset()
 
-    @Test(timeout = 900_000) fun liveOpenAiAllApplicableScenariosWhenExplicitlyConfigured() = runBlocking {
-        val selection = openAiSelection() ?: assumeOpenAiConfigured()
-        runApplicable(selection)
+    @Test(timeout = 900_000) fun liveOpenAiT1ThroughT4WhenExplicitlyConfigured() = runBlocking {
+        runApplicable(openAiSelection() ?: assumeOpenAiConfigured())
     }
 
-    @Test(timeout = 900_000) fun liveAnthropicAllApplicableScenariosWhenExplicitlyConfigured() = runBlocking {
-        val selection = anthropicSelection() ?: assumeAnthropicConfigured()
-        runApplicable(selection)
+    @Test(timeout = 900_000) fun liveAnthropicT1ThroughT4WhenExplicitlyConfigured() = runBlocking {
+        runApplicable(anthropicSelection() ?: assumeAnthropicConfigured())
+    }
+
+    @Test(timeout = 300_000) fun liveOpenAiT5WhenExplicitlyConfigured() = runBlocking {
+        runT5(openAiSelection() ?: assumeOpenAiConfigured())
+    }
+
+    @Test(timeout = 300_000) fun liveAnthropicT5WhenExplicitlyConfigured() = runBlocking {
+        runT5(anthropicSelection() ?: assumeAnthropicConfigured())
+    }
+
+    private suspend fun runT5(selection: LockedModelSelection) {
+        val scenario = ComparisonScenarios.all.single { it.id == "T5" }
+        assumeTrue("T5 requires the logistics variant", currentVariant() in scenario.variants)
+        runSingle(selection, scenario)
     }
 
     @Test(timeout = 300_000)
@@ -92,8 +104,8 @@ class LiveComparisonTest {
             variant != "native" && variant != "automation" && variant != "full" ||
                 java.lang.Boolean.getBoolean("weeklyPdfNativeFixture"),
         )
-        // The dedicated T6 methods use native graphics to render the bitmap's text.
-        val scenarios = ComparisonScenarios.forVariant(variant).filterNot { it.id == "T6" }
+        // T5 runs independently of the PDF fixture. T6 requires native graphics.
+        val scenarios = ComparisonScenarios.forVariant(variant).filterNot { it.id == "T5" || it.id == "T6" }
         assumeTrue("no applicable scenarios for variant $variant", scenarios.isNotEmpty())
         val entries = scenarios.map { runScenario(selection, it) }
         val differences = entries.filter { it.differences.isNotEmpty() }.associate { it.scenarioId to it.differences }

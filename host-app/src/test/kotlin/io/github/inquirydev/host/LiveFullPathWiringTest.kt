@@ -62,6 +62,28 @@ class LiveFullPathWiringTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun t5DoesNotCreditIdsFromThePlanOrTheToolInsteadOfTheFinalAnswer() = runBlocking {
+        FakeServer().use { server ->
+            orderActions.take(3).forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
+            val plan = """{"choices":[{"delta":{"content":"I see B24 and D42. Opening the first one."}}]}"""
+            server.enqueueSse(plan + "\r\n\r\ndata: " + toolCallSse(OPERATE, orderActions[3]))
+            val reply = "Only B24 was in the filtered list."
+            server.enqueueSse(textSse(reply))
+            LiveModelRegistry.configure(
+                openAi = LiveModelConfig("http://127.0.0.1:${server.port}/test/v1", "fixture-model"),
+                credentialProvider = { "fixture-token" },
+            )
+            val outcome = RealToolComparison.executeT5(LiveModelRegistry.selection(ComparisonModelKind.LIVE_OPENAI))
+            val requests = server.bodies()
+            assertTrue("D42" in requests[3])
+            assertFalse("The detail request must omit the old list", "D42" in requests.last())
+            assertTrue("ScreenOmitted" in requests.last())
+            assertEquals(reply, outcome.finalText)
+            assertEquals(listOf("reply omits one or more undelivered orders"), outcome.differences)
+        }
+    }
+
     @Test(timeout = 300_000)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun openAiFullT1ToT6LivePathWritesSixRedactedReportsWithoutCredentialCanary() = runBlocking {
@@ -202,6 +224,14 @@ class LiveFullPathWiringTest {
         assertEquals(listOf("search_notes", "weekly_pdf"), byId.getValue("T2").toolCalls.map { it.name })
         assertEquals(listOf("open_app", "click", "type", "click", "back"),
             byId.getValue("T5").toolCalls.map { it.parseArguments().getValue("action").toString().trim('"') })
+        // The detail must not reveal the omitted list. Back must actually restore it
+        // for both wire formats, without the expected IDs appearing in the tool description.
+        val orders = requestBodies.filter { OPERATE in it }
+        assertEquals(6, orders.size)
+        assertFalse("B24" in orders.first() || "D42" in orders.first())
+        assertTrue("D42" in orders[3])
+        assertTrue("ScreenOmitted" in orders[4] && "D42" !in orders[4])
+        assertTrue("D42" in orders.last() && "B24" in orders.last())
         // A Live model can only drive the logistics tool when the request names its actions.
         assertTrue(requestBodies.any { """"enum":["open_app","click","type","back"]""" in it })
         assertTrue("T3 approvals: ${byId.getValue("T3").approvalsPerformed}",
