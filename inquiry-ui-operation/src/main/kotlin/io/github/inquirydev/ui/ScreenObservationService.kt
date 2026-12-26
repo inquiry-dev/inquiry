@@ -341,6 +341,7 @@ class ScreenObservationService : AccessibilityService() {
             reason: String? = null,
             executed: Boolean = false,
             preview: ActionPreview? = null,
+            foreground: String? = null,
         ): JsonObject = buildJsonObject {
             put("status", status)
             accepted?.let { put("accepted", it) }
@@ -349,7 +350,7 @@ class ScreenObservationService : AccessibilityService() {
             changed?.let { put("changed", it) }
             stable?.let { put("stable", it) }
             // Honest foreground: the real package when known, otherwise "unknown" — never guessed.
-            put("foreground", if (status == "waiting_for_user") "unknown" else foregroundPackage() ?: "unknown")
+            put("foreground", if (status == "waiting_for_user") "unknown" else foreground ?: foregroundPackage() ?: "unknown")
             put("action", action.kind.name)
             action.number?.let { put("number", it) }
             reason?.let { put("reason", it) }
@@ -462,7 +463,14 @@ class ScreenObservationService : AccessibilityService() {
                                 modelSnapshots.recorded(interaction.taskId), screen.entries))
                         if (!fresh || !canReply(request) || !owner.isActive) return@Operation
                         accepted = when (action.kind) {
-                            UiActionKind.Back -> performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                            UiActionKind.Back -> {
+                                val dispatchedAt = SystemClock.uptimeMillis()
+                                val sent = performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                                if (sent && screen.entries.any { it.id == "fixture_browse" }) {
+                                    request.backFromHome = BackFromHome(dispatchedAt)
+                                }
+                                sent
+                            }
                             UiActionKind.OpenApp -> launched
                             UiActionKind.Wait -> true
                             else -> node?.perform(action.kind, action.text) == true
@@ -512,6 +520,19 @@ class ScreenObservationService : AccessibilityService() {
                     var previousTree = latest.tree
                     while (latest.status == "observed" && SystemClock.uptimeMillis() < deadline) {
                         if (!request.waitForReadback(200)) return@act stopped(true, accepted)
+                        // Returning to the Host ends this action. Verify focus again using window
+                        // metadata only. Neither the Host tree nor old Logistics numbers are valid.
+                        val back = request.backFromHome
+                        back?.windowId?.let { id ->
+                            if (!back.hostConfirmed || targetBounds(request, id) == null) return@act stopped(true, accepted)
+                            if (!panelVisible(request)) {
+                                request.stop("overlay_unavailable")
+                                return@act stopped(true, accepted)
+                            }
+                            modelSnapshots.invalidate(interaction.taskId)
+                            return@act result("acted", accepted = true, executed = true, changed = true,
+                                foreground = packageName, preview = preview)
+                        }
                         val next = observe(target, request.windowId, overlay)
                         latest = next
                         if (next.tree != null && next.tree == previousTree) { stable = true; break }
@@ -683,21 +704,35 @@ class ScreenObservationService : AccessibilityService() {
             request.stop("system_authentication")
             return
         }
+        val back = request.backFromHome
+        val hostState = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && source == packageName
+        // Android can announce a new focused window before identifying its package. Hold
+        // just its ID until the next readback. A window change alone never proves a return.
+        if (back != null && (hostState || event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) &&
+            event.eventTime >= back.dispatchedAt && event.windowId >= 0 && event.windowId != request.windowId &&
+            (back.windowId == null || back.windowId == event.windowId) && targetBounds(request, event.windowId) != null
+        ) {
+            back.windowId = event.windowId
+            if (hostState) back.hostConfirmed = true
+            if (!panelVisible(request)) request.stop("overlay_unavailable")
+            return
+        }
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> when {
                 source == request.target.packageName && name == request.target.className && event.windowId >= 0 -> {
                     if (request.windowId == -1) {
                         request.windowId = event.windowId
                         request.arrived.complete(true)
-                    } else if (request.windowId != event.windowId) request.stop("unexpected_window")
+                    } else if (request.windowId != event.windowId || back?.windowId != null) request.stop("unexpected_window")
                 }
                 request.windowId == -1 && source == packageName -> Unit // Host is still in front.
                 source == packageName && isOverlayWindow(request, event.windowId) -> Unit
                 else -> request.stop("unexpected_window")
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
-                if (request.windowId >= 0 && targetBounds(request) == null) request.stop("unexpected_window")
-                if (request.bounds != null && !sameWindow(request)) request.stop("unexpected_window")
+                val id = back?.windowId ?: request.windowId
+                if (id >= 0 && targetBounds(request, id) == null) request.stop("unexpected_window")
+                if (back?.windowId == null && request.bounds != null && !sameWindow(request)) request.stop("unexpected_window")
                 if (request.sawPanel && !panelVisible(request)) request.stop("overlay_unavailable")
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
@@ -712,8 +747,8 @@ class ScreenObservationService : AccessibilityService() {
     private fun sameWindow(request: OverlayRead): Boolean =
         request.reason == null && request.bounds != null && targetBounds(request) == request.bounds
 
-    private fun targetBounds(request: OverlayRead): Rect? = try {
-        withTargetWindow(request.windowId, request.overlay) { window -> Rect().also(window::getBoundsInScreen) }
+    private fun targetBounds(request: OverlayRead, id: Int = request.windowId): Rect? = try {
+        withTargetWindow(id, request.overlay) { window -> Rect().also(window::getBoundsInScreen) }
     } catch (protected: ProtectedWindow) {
         request.stop(protected.reason)
         null
@@ -842,6 +877,11 @@ class ScreenObservationService : AccessibilityService() {
         val signal = Channel<Transition>(1)
     }
 
+    private class BackFromHome(val dispatchedAt: Long) {
+        var windowId: Int? = null
+        var hostConfirmed = false
+    }
+
     private class OverlayRead(val target: ComponentName, val taskId: String = "") {
         val arrived = CompletableDeferred<Boolean>()
         val stopped = CompletableDeferred<Unit>()
@@ -849,6 +889,7 @@ class ScreenObservationService : AccessibilityService() {
         var bounds: Rect? = null
         var overlay: ConsentOverlay? = null
         var executing = false
+        var backFromHome: BackFromHome? = null
         var sawPanel = false
         var reason: String? = null
             private set

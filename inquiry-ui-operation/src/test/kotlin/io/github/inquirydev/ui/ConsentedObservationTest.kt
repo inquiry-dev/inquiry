@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.util.SparseArray
 import android.view.Display
@@ -54,6 +55,8 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -481,6 +484,152 @@ class ConsentedObservationTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackReturnsToHostDuringStabilityDelayWithoutReadingItsTree() = checkBack { host, service ->
+        sendTransition(service, host, 4)
+        windowsChanged(service)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackCanReceiveWindowsChangedBeforeTheHostStateEvent() = checkBack { host, service ->
+        windowsChanged(service)
+        sendTransition(service, host, 4)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackStillPausesForAnUnexpectedApp() = checkBack("unexpected_window") { _, service ->
+        val other = ComponentName("other.app", "other.app.Activity")
+        showWindow(service, other, "Private content", windowId = 5)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackRejectsAHostEventFromBeforeDispatch() = checkBack("unexpected_window") { host, service ->
+        sendTransition(service, host, 4, eventTime = 0L)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackFromOrdersStillPausesOnAHostSwitch() =
+        checkBack("unexpected_window", fromHome = false) { host, service -> sendTransition(service, host, 4) }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackRequiresHostEvidenceForTheNewWindow() = checkBack("unexpected_window") { _, service ->
+        windowsChanged(service)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackRechecksFocusAfterTheHostEvent() = checkBack("unexpected_window") { host, service ->
+        sendTransition(service, host, 4)
+        showWindow(service, ComponentName("other.app", "other.app.Activity"), "Private", sendEvent = false, windowId = 5)
+        exposeOverlayWindows(service)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackCannotOverrideAnExplicitPause() = checkBack("ui_operation_paused") { host, service ->
+        sendTransition(service, host, 4)
+        touch(overlayWindows().flatMap(::labels).single { it.text == "Stop & pause" })
+    }
+
+    private fun windowsChanged(service: AccessibilityService) {
+        service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOWS_CHANGED).apply {
+            eventTime = SystemClock.uptimeMillis()
+            ReflectionHelpers.setField(this, "mSourceWindowId", 4)
+        })
+    }
+
+    private fun checkBack(
+        expectedPause: String? = null,
+        fromHome: Boolean = true,
+        transition: (ComponentName, AccessibilityService) -> Unit,
+    ) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val calls = AtomicInteger()
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    if (calls.incrementAndGet() == 1) {
+                        emit(ModelOutput.Call(ToolCall("act", "operate_fixture", """{"action":"back","consequential":false}""")))
+                    } else {
+                        emit(ModelOutput.Text(request.history.last().result.value.toString()))
+                    }
+                    TokenUsage(1, 1)
+                }
+            }))
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Operate Logistics", "fixture",
+                integrations = setOf("operate_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("operate_fixture" to target.packageName)))
+            try {
+                click("Operate Logistics screen", "Prepare action")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, if (fromHome) "Browse orders" else "Orders", home = fromHome)
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                tapOverlay(service, "Grant for this task")
+                await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+                val previewReads = CountingWindow.reads
+                val connection = shadowOf(service) as ServiceConnection
+                var readsAtTransition = 0
+                connection.afterBack = {
+                    readsAtTransition = CountingWindow.reads
+                    showWindow(service, host.componentName, "Private Host content", sendEvent = false, windowId = 4)
+                    exposeOverlayWindows(service)
+                    transition(host.componentName, service)
+                }
+                tapOverlay(service, "Approve action")
+                await { task.state.value.pendingHostUi?.kind in setOf(HostUiKind.UiOperationPaused, HostUiKind.SensitiveScreen) ||
+                    task.state.value.result != null }
+                assertEquals("Only the pre-effect check and first stability sample", previewReads + 2, readsAtTransition)
+                if (expectedPause == null) {
+                    assertNull(task.state.value.pendingHostUi)
+                    val text = (task.state.value.result as TaskResult.Completed).text
+                    val result = Json.parseToJsonElement(text).jsonObject
+                    assertEquals(JsonPrimitive("acted"), result["status"])
+                    assertEquals(JsonPrimitive(true), result["accepted"])
+                    assertEquals(JsonPrimitive(true), result["executed"])
+                    assertEquals(JsonPrimitive(true), result["changed"])
+                    assertEquals(JsonPrimitive(host.packageName), result["foreground"])
+                    assertNull(result["tree"])
+                    assertFalse(text.contains("Private Host content"))
+                    assertEquals(2, calls.get())
+                } else {
+                    assertEquals(HostUiKind.UiOperationPaused, task.state.value.pendingHostUi?.kind)
+                    assertEquals(expectedPause, task.state.value.pendingHostUi?.category)
+                    assertEquals(1, calls.get())
+                }
+                assertEquals(readsAtTransition, CountingWindow.reads)
+                assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), connection.globalActionsPerformed)
+                assertEquals(0, service.serviceInfo.eventTypes)
+                assertTrue(overlayWindows().isEmpty())
+            } finally {
+                if (task.state.value.result == null) {
+                    runBlocking { inquiry.cancel(task.id) }
+                    await { task.state.value.result != null }
+                }
+                service.onDestroy()
+            }
+        }
+    }
+
     private fun windowViews(): List<View> {
         val global = Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null)
         return ReflectionHelpers.getField(global, "mViews")
@@ -719,10 +868,11 @@ class ConsentedObservationTest {
         includeTree: Boolean = true,
         sendEvent: Boolean = true,
         rows: List<String> = emptyList(),
+        windowId: Int = 3,
+        home: Boolean = false,
         onClick: (String) -> Unit = {},
     ) {
         val window = AccessibilityWindowInfo.obtain()
-        val windowId = 3
         val shadowWindow = shadowOf(window)
         shadowWindow.setId(windowId)
         shadowWindow.setBoundsInScreen(Rect(0, 0, 400, 800))
@@ -738,12 +888,13 @@ class ConsentedObservationTest {
             shadowOf(this).setAccessibilityWindowInfo(window)
         }
 
-        val root = node("new_page", "android.widget.LinearLayout").apply {
+        val root = node(if (home) "fixture_home" else "new_page", "android.widget.LinearLayout").apply {
             extras.putBoolean(UiOperation.PROTECTED_WINDOW_EXTRA, protectedScreen)
         }
-        shadowOf(root).addChild(node("fixture_delivered_a17", "android.widget.Button").apply {
+        shadowOf(root).addChild(node(if (home) "fixture_browse" else "fixture_delivered_a17", "android.widget.Button").apply {
             this.text = text
-            isEnabled = false
+            isEnabled = home
+            isClickable = home
         })
         if (warning != null) {
             shadowOf(root).addChild(node("neutral", "android.widget.TextView").apply { hintText = warning })
@@ -763,8 +914,11 @@ class ConsentedObservationTest {
         if (sendEvent) sendTransition(service, target, windowId)
     }
 
-    private fun sendTransition(service: AccessibilityService, target: ComponentName, windowId: Int) {
+    private fun sendTransition(
+        service: AccessibilityService, target: ComponentName, windowId: Int, eventTime: Long = SystemClock.uptimeMillis(),
+    ) {
         service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            this.eventTime = eventTime
             packageName = target.packageName
             className = target.className
             ReflectionHelpers.setField(this, "mSourceWindowId", windowId)
@@ -801,6 +955,17 @@ class ConsentedObservationTest {
     @Implements(AccessibilityService::class)
     class ServiceConnection : ShadowAccessibilityService() {
         private var info = AccessibilityServiceInfo()
+        var afterBack: (() -> Unit)? = null
+
+        @Implementation
+        override fun performGlobalAction(action: Int): Boolean {
+            val accepted = super.performGlobalAction(action)
+            if (accepted && action == AccessibilityService.GLOBAL_ACTION_BACK) {
+                // Deliver the window event on the next main loop turn, inside the stability delay.
+                Handler(Looper.getMainLooper()).post { afterBack?.invoke() }
+            }
+            return accepted
+        }
 
         @Implementation
         fun getServiceInfo(): AccessibilityServiceInfo = info
