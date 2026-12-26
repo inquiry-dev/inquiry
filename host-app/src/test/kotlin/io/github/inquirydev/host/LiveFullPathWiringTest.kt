@@ -271,6 +271,14 @@ class LiveFullPathWiringTest {
     // T6: capture call, image status text.
     // T6-nonimage: cannot-determine text. T6-automation: cannot-determine text.
 
+    private val orderActions = listOf(
+        """{"consequential":false,"action":"open_app","explanation":"open"}""",
+        """{"consequential":false,"action":"click","number":2,"explanation":"browse"}""",
+        """{"consequential":false,"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""",
+        """{"consequential":false,"action":"click","number":4,"explanation":"open first match"}""",
+        """{"consequential":false,"action":"back","explanation":"back"}""",
+    )
+
     private fun enqueueOpenAiScript(server: FakeServer) {
         server.enqueueSse(toolCallSse("search_notes", """{"from":"2026-12-07","until":"2026-12-14","query":"meeting"}"""))
         server.enqueueSse(textSse("2026-12-07 · Planning meeting — review sketches\n2026-12-13 · Team meeting — confirm delivery"))
@@ -283,11 +291,7 @@ class LiveFullPathWiringTest {
         server.enqueueSse(textSse("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome."))
         server.enqueueSse(toolCallSse("track_order", """{"orderId":"A17"}"""))
         server.enqueueSse(textSse("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page."))
-        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"open_app","explanation":"open"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"click","number":2,"explanation":"browse"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"click","number":4,"explanation":"open first match"}"""))
-        server.enqueueSse(toolCallSse(OPERATE, """{"consequential":false,"action":"back","explanation":"back"}"""))
+        orderActions.forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
         server.enqueueSse(textSse("Undelivered orders from the simulated Logistics list: B24, D42"))
         server.enqueueSse(toolCallSse(CAPTURE, "{}"))
         server.enqueueSse(textSse("The delivery status shown in the image is: Out for delivery."))
@@ -317,11 +321,7 @@ class LiveFullPathWiringTest {
         text("Opened the receiving app with a read-only copy. Delivery status is unconfirmed; check that app to confirm the outcome.")
         tool("track_order", """{"orderId":"A17"}""")
         text("Opened Inquiry Logistics for order A17. Delivery status is unconfirmed; check the order page.")
-        tool(OPERATE, """{"consequential":false,"action":"open_app","explanation":"open"}""")
-        tool(OPERATE, """{"consequential":false,"action":"click","number":2,"explanation":"browse"}""")
-        tool(OPERATE, """{"consequential":false,"action":"type","number":2,"submit_number":3,"text":"Not delivered","explanation":"search"}""")
-        tool(OPERATE, """{"consequential":false,"action":"click","number":4,"explanation":"open first match"}""")
-        tool(OPERATE, """{"consequential":false,"action":"back","explanation":"back"}""")
+        orderActions.forEach { tool(OPERATE, it) }
         text("Undelivered orders from the simulated Logistics list: B24, D42")
         tool(CAPTURE, "{}")
         text("The delivery status shown in the image is: Out for delivery.")

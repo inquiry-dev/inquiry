@@ -21,6 +21,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Handler
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.os.Bundle
@@ -159,10 +160,16 @@ class ConsentedObservationTest {
 
     @Implements(AccessibilityWindowInfo::class)
     class CountingWindow : ShadowAccessibilityWindowInfo() {
-        companion object { var reads = 0 }
+        companion object {
+            var reads = 0
+            var onRead: ((Int) -> Unit)? = null
+        }
 
         @Implementation
-        override fun getRoot(): AccessibilityNodeInfo? = super.getRoot()?.also { reads++ }
+        override fun getRoot(): AccessibilityNodeInfo? = super.getRoot()?.also {
+            reads++
+            onRead?.invoke(reads)
+        }
     }
 
     private fun checkPause(waitMillis: Int) {
@@ -196,13 +203,26 @@ class ConsentedObservationTest {
                 exposeOverlayWindows(service)
                 tapOverlay(service, "Grant for this task")
                 await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
-                val previewReads = CountingWindow.reads
-                tapOverlay(service, "Approve action")
-                // Wait for the pre-effect check, or for the first stability sample as well.
-                val expectedReads = previewReads + if (waitMillis == 0) 2 else 1
-                await { CountingWindow.reads >= expectedReads }
-                tapOverlay(service, "Stop & pause")
-                await { overlayWindows().isEmpty() }
+                // Queue a real touch for the first main-loop turn after the desired sample.
+                // Polling for the button after advancing the clock can miss the entire 200 ms wait.
+                val stop = overlayWindows().flatMap(::labels).single { it.text == "Stop & pause" }
+                val expectedReads = CountingWindow.reads + if (waitMillis == 0) 2 else 1
+                var tapped = false
+                CountingWindow.onRead = { count ->
+                    if (count == expectedReads) {
+                        Handler(Looper.getMainLooper()).post {
+                            check(stop.isAttachedToWindow && stop.width > 0)
+                            touch(stop)
+                            tapped = true
+                        }
+                    }
+                }
+                try {
+                    tapOverlay(service, "Approve action")
+                    await { tapped && overlayWindows().isEmpty() }
+                } finally {
+                    CountingWindow.onRead = null
+                }
                 showWindow(service, target, "After pause", sendEvent = false)
                 shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
                 await { task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused ||
