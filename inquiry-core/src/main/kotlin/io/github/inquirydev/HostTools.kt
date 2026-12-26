@@ -5,6 +5,7 @@ import java.util.Base64
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,6 +34,9 @@ class HostTools internal constructor(
     constructor() : this(null, null, null)
 
     val hostUi = HostUi()
+
+    /** Measures handler deadlines. Tests replace it with a clock they move. */
+    internal var time: TimeSource = TimeSource.Monotonic
 
     /** File access for the currently executing handler in this registry. */
     suspend fun files(): ConversationFiles {
@@ -365,7 +369,7 @@ class HostTools internal constructor(
         if (synchronized(this) { entries[call.name] !== entry }) return ToolResult(error = "Tool not found")
         val attachment = entry.imageTargetPackage?.let { ScreenAttachment() }
         val result = try {
-            runHandler(entry.timeoutMillis) {
+            runHandler(entry.timeoutMillis, time) {
                 val files = conversations?.toolFiles(task, currentCoroutineContext().job)
                 val context = (attachment ?: EmptyCoroutineContext) +
                     (files?.let { ToolFiles(this@HostTools, it) } ?: EmptyCoroutineContext)

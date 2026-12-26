@@ -16,6 +16,7 @@ import io.github.inquirydev.SpanError
 import io.github.inquirydev.SpanOperation
 import io.github.inquirydev.WaitReason
 import io.github.inquirydev.TaskEvent
+import io.github.inquirydev.TaskHandle
 import io.github.inquirydev.TaskLimits
 import io.github.inquirydev.TaskPauseReason
 import io.github.inquirydev.TaskRequest
@@ -142,7 +143,7 @@ class BackgroundReviewTest {
         }
         val inquiry = Inquiry(mapOf("local" to { model }))
         val callbacks = mutableListOf<android.app.Activity>()
-        inquiry.tools.register("focus", "Show preview", "{}", timeoutMillis = 500) {
+        inquiry.tools.register("focus", "Show preview", "{}") {
             val files = inquiry.tools.files()
             withHostUi {
                 check(Looper.myLooper() == Looper.getMainLooper())
@@ -158,38 +159,49 @@ class BackgroundReviewTest {
             awaitCancellation()
         }
         val request = TaskRequest("Show", "local")
-        val first = inquiry.submit(request)
-        await { first.state.value.pendingHostUi != null }
-        val queued = inquiry.submit(request.copy(limits = TaskLimits(totalTimeoutMillis = 900)))
-        Thread.sleep(750)
-        shadowOf(Looper.getMainLooper()).idle()
-        Robolectric.buildActivity(MainActivity::class.java).setup().use { screen ->
-            inquiry.tools.hostUi.attach(screen.get())
-            await { first.state.value.result != null }
-            assertEquals("Done", (first.state.value.result as TaskResult.Completed).text)
-            assertEquals(listOf(screen.get()), callbacks)
-            val ref = (first.state.value.result as TaskResult.Completed).fileIds.single()
-            val opened = runBlocking { inquiry.conversations.files(first.conversationId).openRead(ref) }
-            assertEquals(42, (opened as FileReadResult.Opened).stream.use { it.read() })
-            val firstTrace = runBlocking { inquiry.traces.get(first.id)!! }
-            assertEquals(listOf(WaitReason.HostUi), firstTrace.spans.mapNotNull { it.waitReason })
-            await { queued.state.value.result != null }
-            assertEquals(TaskResult.LimitReached, queued.state.value.result)
-            assertNull(queued.state.value.pendingHostUi)
-            val last = inquiry.submit(request)
-            await { last.state.value.pendingHostUi != null }
-            assertTrue(runBlocking { inquiry.cancel(last.id) })
-            await { last.state.value.result == TaskResult.Cancelled }
-            assertNull(last.state.value.pendingHostUi)
-            inquiry.tools.hostUi.attach(screen.get())
+        val submitted = mutableListOf<TaskHandle>()
+        fun submit(next: TaskRequest) = inquiry.submit(next).also(submitted::add)
+        try {
+            val first = submit(request)
+            await { first.state.value.pendingHostUi != null }
+            val queued = submit(request.copy(limits = TaskLimits(totalTimeoutMillis = 900)))
             shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(1, callbacks.size)
-            val slow = inquiry.submit(request.copy(instruction = "Slow"))
-            await { slow.state.value.result != null }
-            assertEquals("Tool timed out", (slow.state.value.result as TaskResult.Completed).text)
-            val slowTrace = runBlocking { inquiry.traces.get(slow.id)!! }
-            assertEquals(SpanError.ToolTimeout, slowTrace.spans.single { it.operation == SpanOperation.Tool }.error)
-            inquiry.tools.hostUi.detach(screen.get())
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { screen ->
+                inquiry.tools.hostUi.attach(screen.get())
+                await { first.state.value.result != null }
+                assertEquals("Done", (first.state.value.result as TaskResult.Completed).text)
+                assertEquals(listOf(screen.get()), callbacks)
+                val ref = (first.state.value.result as TaskResult.Completed).fileIds.single()
+                val opened = runBlocking { inquiry.conversations.files(first.conversationId).openRead(ref) }
+                assertEquals(42, (opened as FileReadResult.Opened).stream.use { it.read() })
+                val firstTrace = runBlocking { inquiry.traces.get(first.id)!! }
+                assertEquals(listOf(WaitReason.HostUi), firstTrace.spans.mapNotNull { it.waitReason })
+                await { queued.state.value.result != null }
+                assertEquals(TaskResult.LimitReached, queued.state.value.result)
+                assertNull(queued.state.value.pendingHostUi)
+                val last = submit(request)
+                await { last.state.value.pendingHostUi != null }
+                assertTrue(runBlocking { inquiry.cancel(last.id) })
+                await { last.state.value.result == TaskResult.Cancelled }
+                assertNull(last.state.value.pendingHostUi)
+                inquiry.tools.hostUi.attach(screen.get())
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(1, callbacks.size)
+                val slow = submit(request.copy(instruction = "Slow"))
+                await { slow.state.value.result != null }
+                assertEquals("Tool timed out", (slow.state.value.result as TaskResult.Completed).text)
+                val slowTrace = runBlocking { inquiry.traces.get(slow.id)!! }
+                assertEquals(SpanError.ToolTimeout, slowTrace.spans.single { it.operation == SpanOperation.Tool }.error)
+                inquiry.tools.hostUi.detach(screen.get())
+            }
+        } finally {
+            // A Task left waiting here would hold the process-wide execution slot for later tests.
+            submitted.forEach { task ->
+                await {
+                    inquiry.cancel(task.id)
+                    task.state.value.result != null
+                }
+            }
         }
     }
 
