@@ -23,7 +23,7 @@ public abstract class CheckInquiryDependencies extends DefaultTask {
     private static final String NATIVE = "inquiry-native";
     private static final String SCREENSHOT = "inquiry-ui-screenshot";
     private static final Set<String> NON_PLAY_MODULES = Set.of("inquiry-ui-operation", SCREENSHOT);
-    private static final List<String> NATIVE_ABIS = List.of("arm64-v8a", "x86_64");
+    static final List<String> NATIVE_ABIS = List.of("arm64-v8a", "x86_64");
     private static final Map<String, Integer> MIN_SDKS = Map.of(
             "inquiry-core", 26,
             NATIVE, 26,
@@ -68,23 +68,19 @@ public abstract class CheckInquiryDependencies extends DefaultTask {
             if (requiredSdk != null && minSdk < requiredSdk) {
                 problems.add(module + " requires minSdk " + requiredSdk + " but the variant has minSdk " + minSdk);
             }
-            if (NATIVE.equals(name) && !unsupportedAbis.isEmpty()) {
+            if (NATIVE.equals(name) && runtime.contains(module) && !unsupportedAbis.isEmpty()) {
                 problems.add(module + " does not support ABI " + unsupportedAbis + "; supported ABIs are " + NATIVE_ABIS);
-            }
-        }
-        // The bundled OCR runtime also supplies 32-bit libraries. With no packaging
-        // filter, those ABIs can be selected on a device even though the bridge is absent.
-        if (getPackagingAbis().get().isEmpty()) {
-            var runtimeNames = runtime.stream().map(ModuleVersionIdentifier::getName).toList();
-            if (runtimeNames.contains(NATIVE) && runtimeNames.contains(SCREENSHOT)) {
-                problems.add(NATIVE + " with " + SCREENSHOT + " requires explicit ndk.abiFilters limited to "
-                        + NATIVE_ABIS + "; bundled OCR libraries otherwise add ABIs without the native bridge");
             }
         }
         if (!problems.isEmpty()) {
             throw new GradleException("Inquiry dependency check for " + getVariantName().get() + " failed.\n"
                     + "Resolved Inquiry components: " + modules + "\n - " + String.join("\n - ", problems));
         }
+    }
+
+    static String runtimeBridge(ResolutionResult graph) {
+        return resolvedModules(graph).filter(module -> NATIVE.equals(module.getName()))
+                .map(ModuleVersionIdentifier::toString).findFirst().orElse("");
     }
 
     private static Stream<ModuleVersionIdentifier> resolvedModules(ResolutionResult graph) {

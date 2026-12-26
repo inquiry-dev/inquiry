@@ -147,6 +147,8 @@ def inspect_apk(project, work, flavor):
         dex = [archive.read(name) for name in archive.namelist() if name.endswith(".dex")]
         if not any(b"Lio/github/inquirydev/Inquiry;" in data for data in dex):
             raise AssertionError("Expected the published SDK in the Kotlin-only APK")
+        if not any(b"Lkotlinx/coroutines/android/AndroidDispatcherFactory;" in data for data in dex):
+            raise AssertionError("Core must supply the Android Main dispatcher to the Kotlin-only APK")
         if any(b"Lio/github/inquirydev/gradle/" in data for data in dex):
             raise AssertionError("The build plugin must stay off the APK classpath")
 
@@ -174,7 +176,7 @@ def publish_all_libraries(work, gradle_options):
 
 def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
     from aar_packaging import (
-        ABI_32, ABI_64, BASE_MODULES, BRIDGE, OPERATION, SCREENSHOT,
+        ABI_32, ABI_64, BASE_MODULES, BRIDGE, OCR, OPERATION, SCREENSHOT,
         check, digest, inspect_apk, inspect_graph, inspect_publications, save_json,
     )
     from published_paths import check_artifacts, default_roots
@@ -207,6 +209,8 @@ def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
     for case, requested in [
         ("bom", variants),
         ("explicit", {"full": variants["full"]}),
+        ("compile-only-bridge", {"core": variants["core"]}),
+        ("unfiltered-native", {"native": variants["native"]}),
         ("screenshots-32bit", {"full": (30, {OPERATION, SCREENSHOT}, ABI_32)}),
     ]:
         tasks = []
@@ -258,6 +262,26 @@ def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
 
     operation = coordinate(OPERATION)
     screenshot = coordinate(SCREENSHOT)
+
+    def verify_direct_mlkit(graph):
+        runtime = graph["nativeDebugRuntimeClasspath"]
+        check(coordinate(BRIDGE) in runtime["components"] and screenshot not in runtime["components"]
+              and "com.google.mlkit:text-recognition-chinese:16.0.1" in runtime["components"],
+              "Expected the native bridge and ML Kit without Inquiry screenshots")
+
+    require_success(consumer("filtered-mlkit", ["reportNativeDebugGraph", "assembleNativeDebug"]))
+    graph = project / "build/reports/packaging/nativeDebug.json"
+    verify_direct_mlkit(json.loads(graph.read_text(encoding="utf-8")))
+    shutil.copyfile(graph, work / "filtered-mlkit-graph.json")
+    apk, = (project / "build/outputs/apk/native/debug").glob("*.apk")
+    shutil.copyfile(apk, work / "filtered-mlkit.apk")
+    with ZipFile(apk) as archive:
+        native = {name for name in archive.namelist() if name.startswith("lib/") and name.endswith(".so")}
+        check(native == {f"lib/{abi}/{name}" for abi in ABI_64 for name in ("libinquiry.so", OCR)},
+              f"Expected only the bridge and ML Kit on both supported ABIs, got {native}")
+    print("Passed real-AAR case filtered-mlkit", flush=True)
+
+    unfiltered_abis = [coordinate(BRIDGE), f"armeabi-v7a/{OCR}", f"x86/{OCR}", "requires explicit ndk.abiFilters"]
     negatives = {
         "play-direct": ("CoreDebug", [f"{operation} requires explicit NON_PLAY"]),
         "play-transitive": ("CoreRelease", [f"{operation} requires explicit NON_PLAY",
@@ -272,8 +296,9 @@ def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
         "low-screenshot-sdk": ("FullDebug", [f"{screenshot} requires minSdk 30 but the variant has minSdk 29"]),
         "unsupported-abi": ("NativeDebug", [f"{coordinate(BRIDGE)} does not support ABI [x86]",
                                            "supported ABIs are [arm64-v8a, x86_64]"]),
-        "unfiltered-full": ("FullDebug", ["requires explicit ndk.abiFilters", "bundled OCR libraries"]),
-        "split-full": ("FullDebug", ["requires explicit ndk.abiFilters", "bundled OCR libraries"]),
+        "unfiltered-mlkit": ("NativeDebug", unfiltered_abis),
+        "unfiltered-full": ("FullDebug", unfiltered_abis),
+        "split-full": ("FullDebug", unfiltered_abis),
         "mixed": ("CoreDebug", [coordinate("inquiry-core"),
                                f"{coordinate('inquiry-model-openai', older)} resolves to a different version"]),
         "plugin-version": ("CoreDebug", [f"{coordinate('inquiry-core', older)} resolves to a different version",
@@ -292,6 +317,8 @@ def verify_real_aars(work, gradle_options, *, reuse_candidate=False):
         resolved = json.loads(graph.read_text(encoding="utf-8"))
         compile_graph = resolved[f"{variant}CompileClasspath"]
         runtime_graph = resolved[f"{variant}RuntimeClasspath"]
+        if case == "unfiltered-mlkit":
+            verify_direct_mlkit(resolved)
         if case == "play-transitive":
             operation_edges = [edge for edge in runtime_graph["edges"]
                                if edge["selected"] == operation and not edge["constraint"]]

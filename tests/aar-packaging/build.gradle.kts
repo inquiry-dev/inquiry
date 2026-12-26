@@ -54,8 +54,10 @@ android {
             dimension = "capabilities"
             applicationIdSuffix = ".native"
             if (scenario == "low-native-sdk") minSdk = 25
-            ndk.abiFilters += if (scenario == "unsupported-abi") setOf("x86")
-                else setOf("arm64-v8a", "x86_64")
+            if (scenario !in setOf("unfiltered-native", "unfiltered-mlkit")) {
+                ndk.abiFilters += if (scenario == "unsupported-abi") setOf("x86")
+                    else setOf("arm64-v8a", "x86_64")
+            }
         }
         create("automation") {
             dimension = "capabilities"
@@ -106,6 +108,9 @@ dependencies {
         "play-direct" -> add("coreImplementation", sdk("inquiry-ui-operation"))
         "play-transitive" -> add("coreRuntimeOnly", sdk("inquiry-ui-screenshot"))
         "play-compile-only" -> add("coreCompileOnly", sdk("inquiry-ui-operation"))
+        "compile-only-bridge" -> add("coreCompileOnly", sdk("inquiry-native"))
+        "filtered-mlkit", "unfiltered-mlkit" ->
+            add("nativeImplementation", "com.google.mlkit:text-recognition-chinese:16.0.1")
     }
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")

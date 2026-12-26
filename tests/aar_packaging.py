@@ -143,10 +143,17 @@ def inspect_graph(path, variant, version, older_version, case, expected_modules)
         graph = report[f"{variant}{mode}Classpath"]
         components = set(graph["components"])
         expected = {f"{GROUP}:{name}:{version}" for name in expected_modules}
+        if case == "compile-only-bridge" and mode == "Compile":
+            expected.add(f"{GROUP}:{BRIDGE}:{version}")
         if case != "explicit":
             expected.add(f"{GROUP}:inquiry-bom:{version}")
         actual = {component for component in components if component.startswith(f"{GROUP}:")}
         check(actual == expected, f"{path} {mode}: expected {sorted(expected)}, found {sorted(actual)}")
+        if mode == "Runtime":
+            check(any(edge["from"] == f"{GROUP}:inquiry-core:{version}"
+                      and edge["selected"].startswith("org.jetbrains.kotlinx:kotlinx-coroutines-android:")
+                      and not edge["constraint"] for edge in graph["edges"]),
+                  f"{path}: Core must supply the Android Main dispatcher at runtime")
         check(not any(component.startswith(f"{GROUP}:inquiry-gradle-plugin:") for component in components),
               f"{path} {mode}: build plugin present on an Android classpath")
         ocr_modules = {component for component in components
