@@ -1,6 +1,8 @@
 # Issue tracker: GitHub
 
-Every issue for this project lives in the public repo `inquiry-dev/inquiry`: wayfinder maps and decision tickets, specs, implementation tickets, and external reports. Use the `gh` CLI for all operations, and name the repo with `-R inquiry-dev/inquiry`.
+Every issue for this project lives in the public repo `inquiry-dev/inquiry`: wayfinder maps and decision tickets, specs, implementation tickets, and external reports. Use the `gh` CLI for all operations. Name the repo with `-R inquiry-dev/inquiry`, or in the path for `gh api` (`repos/inquiry-dev/inquiry/...`), which has no `-R` flag.
+
+Older records link to `inquiry-dev/inquiry-planning`, a private repo that no longer exists. Its tickets kept their numbers here, except its #1, which is now #66.
 
 ## Everything here is public
 

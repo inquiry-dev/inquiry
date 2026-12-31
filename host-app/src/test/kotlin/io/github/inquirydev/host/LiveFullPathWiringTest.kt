@@ -138,6 +138,21 @@ class LiveFullPathWiringTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun t5RejectsAnswersThatCallAnUndeliveredOrderDelivered() = runBlocking {
+        for ((reply, expected) in listOf(
+            "B24 is undelivered. D42 was delivered." to listOf("reply reports an undelivered order as delivered: D42"),
+            "B24: Not delivered\n**D42**: Delivered" to listOf("reply reports an undelivered order as delivered: D42"),
+            "B24 and D42 haven't been delivered yet." to emptyList(),
+            "B24 and D42 haven’t been delivered." to emptyList(),
+            "The not-delivered orders are B24 and D42. Neither is marked \"Delivered\"." to emptyList(),
+        )) FakeServer().use { server ->
+            orderActions.forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
+            server.enqueueSse(textSse(reply))
+            assertEquals(reply, expected, runT5(server).differences)
+        }
+    }
+
     @Test(timeout = 300_000)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun openAiFullT1ToT6LivePathWritesSixRedactedReportsWithoutCredentialCanary() = runBlocking {
