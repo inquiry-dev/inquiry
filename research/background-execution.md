@@ -1,6 +1,6 @@
 # Task 在背景長時間執行的系統限制
 
-研究日期：2026-12-07。對應票：inquiry-dev/inquiry-planning#6。
+研究日期：2026-12-07。對應票：inquiry-dev/inquiry#6。
 
 範圍：Host App 退到背景後（使用者切走，或 agent 自己切去操作 Target App），Harness 如何讓 Task 繼續執行；Android 12–17 的限制；合規載體；Task 可能被中斷的情況。
 
@@ -104,7 +104,7 @@ Android 13+ Task Manager 按 Stop 時：整個 App 從記憶體移除（不只 F
 - AOSP 以 `BIND_AUTO_CREATE | BIND_FOREGROUND_SERVICE_WHILE_AWAKE | BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS | BIND_INCLUDE_CAPABILITIES` 綁定（`AccessibilityServiceConnection.bindLocked()`）。來源：https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/accessibility/java/com/android/server/accessibility/AccessibilityServiceConnection.java
 - 解讀（推論）：這些綁定旗標讓承載行程在裝置清醒時獲得接近前景服務的優先度，並允許從背景啟動 Activity。它不是 FGS，因此文件中的 FGS 類型與 `dataSync` 逾時規則不直接適用，也沒有強制的常駐通知。
 - 本次沒有從一手來源確認：force stop／crash 後系統是否自動停用該服務、被殺後是否自動重綁。
-- **但**依 #3（https://github.com/inquiry-dev/inquiry-planning/issues/3），Play 政策禁止自主 LLM agent 使用 AccessibilityService，所以 Play 發行的 Host App 不能把它當執行載體，也不能假設使用者已啟用它。
+- **但**依 #3（https://github.com/inquiry-dev/inquiry/issues/3），Play 政策禁止自主 LLM agent 使用 AccessibilityService，所以 Play 發行的 Host App 不能把它當執行載體，也不能假設使用者已啟用它。
 - 與 FGS 的關係：兩者獨立。即使某 Host App 被允許（如側載、企業部署）使用 AccessibilityService，建議仍以 FGS 承載 Harness，讓使用者看得到通知並能停止。這一點是設計建議，非來源明文。
 
 ## 3. WorkManager、JobScheduler、UIDT
@@ -221,7 +221,7 @@ Android 16 的 JobScheduler 配額調整：依 bucket、是否在 top 狀態啟�
 
 同系列研究：
 
-- https://github.com/inquiry-dev/inquiry-planning/issues/3 （Play 政策與 AccessibilityService）
+- https://github.com/inquiry-dev/inquiry/issues/3 （Play 政策與 AccessibilityService）
 
 非一手來源（僅作指標）：
 
