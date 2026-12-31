@@ -1,6 +1,6 @@
 # 背景 UI Operation 的可行性：能否不發生 Screen Takeover
 
-對應 ticket：inquiry-dev/inquiry-planning#2。研究日期：2026-12-07。只用一手來源（developer.android.com、AOSP 原始碼、官方 repo）。無法確認的地方明確標示「未確認」。名詞沿用 GLOSSARY.md（Host App、Target App、UI Operation、Screen Takeover）。
+對應 ticket：inquiry-dev/inquiry#2。研究日期：2026-12-07。只用一手來源（developer.android.com、AOSP 原始碼、官方 repo）。無法確認的地方明確標示「未確認」。名詞沿用 GLOSSARY.md（Host App、Target App、UI Operation、Screen Takeover）。
 
 ## 結論
 
@@ -190,4 +190,4 @@ https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core
 - AOSP Shell AndroidManifest：https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/packages/Shell/AndroidManifest.xml
 - AOSP AccessibilityWindowInfo：https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/accessibility/AccessibilityWindowInfo.java
 - scrcpy virtual display：https://raw.githubusercontent.com/Genymobile/scrcpy/master/doc/virtual-display.md
-- 同層研究：#3 Play policy（https://github.com/inquiry-dev/inquiry-planning/issues/3）、#4 AppFunctions（https://github.com/inquiry-dev/inquiry-planning/issues/4）
+- 同層研究：#3 Play policy（https://github.com/inquiry-dev/inquiry/issues/3）、#4 AppFunctions（https://github.com/inquiry-dev/inquiry/issues/4）
