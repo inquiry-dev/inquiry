@@ -1,6 +1,6 @@
 # 其他 agent harness／LLM SDK 的可替換模型層
 
-> Ticket: inquiry-dev/inquiry-planning#11
+> Ticket: inquiry-dev/inquiry#11
 > 調查日期：2026-12-07。原始碼以當日各 repo 預設分支的 commit 為準（連結固定在該 commit）；官方文件網頁以當日內容為準。
 > 本文只列事實與觀察到的做法，不做決定。標「**未驗證**」的項目沒有第一手來源佐證，或只看了部分原始碼。「沒找到」代表搜尋過但沒看到，不等於一定沒有。
 
