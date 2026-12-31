@@ -1,6 +1,6 @@
 # 現有手機 agent 與 SDK 的做法調查（prior-art）
 
-對應票：inquiry-dev/inquiry-planning#7。調查日期：2026-12-07。
+對應票：inquiry-dev/inquiry#7。調查日期：2026-12-07。
 來源原則：只用官方 repo／README、論文本身（arXiv）、官方文件與平台廠商文件。每項主張附來源編號（見文末來源清單）。查不到或只有二手資料者標「未確認」。
 
 ---
