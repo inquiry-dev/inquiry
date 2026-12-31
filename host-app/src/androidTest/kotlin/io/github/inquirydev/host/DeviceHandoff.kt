@@ -64,11 +64,12 @@ internal fun nodeContaining(text: String, app: String? = null): AccessibilityNod
     return checkNotNull(found)
 }
 
+/**
+ * Clicks once. The result is ignored: a loaded device can report failure for a click it then delivers,
+ * and a second attempt would look for a control that is already gone. Callers wait for the effect.
+ */
 internal fun click(text: String, app: String? = null) {
-    // A node can go stale between lookup and click while its window is still being laid out.
-    await("Could not click $text") {
-        nodeContaining(text, app).performAction(AccessibilityNodeInfo.ACTION_CLICK)
-    }
+    nodeContaining(text, app).performAction(AccessibilityNodeInfo.ACTION_CLICK)
 }
 
 /** Every text in the active window of [app], in layout order, including text scrolled out of view. */
