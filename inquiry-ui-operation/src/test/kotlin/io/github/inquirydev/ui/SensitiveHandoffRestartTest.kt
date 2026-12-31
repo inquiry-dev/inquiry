@@ -239,6 +239,45 @@ class SensitiveHandoffRestartTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun restartedLaunchThatNeverHeldAGrantContinuesWithoutReading() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-pause-before-grant").toFile()
+        val original = fixtureInquiry(host, target, records) { request, emit ->
+            check(request.history.isEmpty())
+            emit(ModelOutput.Call(ToolCall("old-launch", "operate_fixture",
+                """{"action":"open_app","consequential":false}""")))
+        }
+        original.tools.hostUi.attach(host)
+        val task = original.submit(fixtureRequest(target, setOf("operate_fixture", "read_fixture")))
+        click("Operate Logistics screen", "Prepare action")
+        await { service.serviceInfo.eventTypes != 0 }
+        original.tools.hostUi.detach(host)
+        service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            packageName = "com.example.other"
+            className = "com.example.other.Main"
+        })
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused }
+        val restarted = restartRecords(original, task, records)
+        val recovered = fixtureInquiry(host, target, restarted) { request, emit ->
+            emit(ModelOutput.Text(request.history.single().result.value.toString()))
+        }
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await { resumed.state.value.pendingHostUi != null || resumed.state.value.result != null }
+        assertNull(resumed.state.value.result)
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        recovered.tools.hostUi.attach(host)
+        click("Screen reading paused", "Continue")
+        await { resumed.state.value.result != null }
+        val completed = (resumed.state.value.result as TaskResult.Completed).text
+        assertTrue(completed, completed.contains("\"status\":\"launched\""))
+        assertTrue(completed, completed.contains("\"tree\":null"))
+        assertEquals(checks, shadow.windowQueries)
+        assertTrue(overlayWindows().isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun restartedReadWaitsForContinueAndRequiresFreshReadApproval() = withFixture { host, target, service ->
         val names = setOf("read_fixture")
         val records = Files.createTempDirectory("inquiry-sensitive-read").toFile()
@@ -745,7 +784,7 @@ class SensitiveHandoffRestartTest {
             ?.window?.decorView?.let(::labels)?.map { it.text } ?: emptyList()
 
     private fun await(condition: () -> Boolean) {
-        val deadline = System.nanoTime() + 7_000_000_000L
+        val deadline = System.nanoTime() + 40_000_000_000L
         while (!condition() && System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(10)

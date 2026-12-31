@@ -49,6 +49,11 @@ internal class LogisticsTargetActor(
         val consent = TargetAppReadConsent(host, target.label, targetPackage, taskRequest.instruction, explanation)
         fun targetIsCurrent() = available() && target.identity == context.installedTarget(component)?.identity
         val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
+        // A Grant this call started with or was given must still stand at Continue. A saved
+        // record that does not say is treated the same way.
+        val grantAtStart = if (resumed != null) resumed.grantHeld != false
+            else authorizations.allowsTargetApp(target, task.id)
+        fun grantHeld() = grantAtStart || interaction.grantHeld
 
         suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
             authorizations.withTargetGrant(target, task.id) {
@@ -72,7 +77,7 @@ internal class LogisticsTargetActor(
                 kind, notify,
                 category = if (pause == null) SensitiveScreenReason.from(code).code else pause.code,
                 targetPackage = targetPackage,
-                executed = executed, launched = launched, accepted = accepted,
+                executed = executed, launched = launched, accepted = accepted, grantHeld = grantHeld(),
             ) { activity, reply ->
                 if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
                 else resumePausedRead(activity, host, target, pause, reply)
@@ -88,8 +93,11 @@ internal class LogisticsTargetActor(
         // one-read approval through the normal read path. Still-sensitive stays in
         // handoff (one check per Continue, no polling, no sensitive content returned);
         // scope/Grant/target loss is terminal and never continues the model.
+        // A call that never held a Grant has none to lose and may not read the screen: it
+        // continues without the check, and the next read asks for Grant and approval.
         suspend fun verifyContinuation(): HandoffContinuation = when {
             !scopeIsCurrent() || !targetIsCurrent() -> HandoffContinuation.NotCurrent
+            !grantHeld() -> HandoffContinuation.Safe
             !authorizations.allowsTargetApp(target, task.id) -> HandoffContinuation.NotCurrent
             else -> {
                 val check = actor.verifySafeAfterHandoff(consent, interaction) { verify ->

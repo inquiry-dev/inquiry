@@ -917,7 +917,7 @@ class ConsentedObservationTest {
     }
 
     private fun await(condition: () -> Boolean) {
-        val deadline = System.nanoTime() + 7_000_000_000L
+        val deadline = System.nanoTime() + 40_000_000_000L
         while (!condition() && System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(10)

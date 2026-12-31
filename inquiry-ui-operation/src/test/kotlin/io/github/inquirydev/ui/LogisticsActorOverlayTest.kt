@@ -19,6 +19,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.util.SparseArray
 import android.view.Display
@@ -43,6 +44,7 @@ import io.github.inquirydev.ToolModelClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.async
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -156,6 +158,399 @@ class LogisticsActorOverlayTest {
                 service.onDestroy()
             }
         }
+    }
+
+    // The order below is what an API 36 emulator delivers: the Home app or Recents, the Target
+    // App's starting window, its activity event, and only then a listed, focused, still window.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun startingWindowOfTheTargetBeforeItsActivityDoesNotStopTheRead() = awaitingRead {
+        stateEvent(target.packageName, "android.widget.FrameLayout", 2)
+        assertStillWaiting()
+        showWindow(service, target)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun startingWindowOfTheTargetAfterItsActivityDoesNotStopTheRead() = awaitingRead {
+        listWindows(applicationWindow(3, focused = false))
+        stateEvent(target.packageName, target.className, 3)
+        pass(200)
+        stateEvent(target.packageName, "android.widget.FrameLayout", 2)
+        assertStillWaiting()
+        showWindow(service, target)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun targetDialogThatKeepsFocusWhileTheTargetSettlesEndsPaused() = awaitingRead {
+        listWindows(applicationWindow(3, focused = false), applicationWindow(4, focused = true))
+        stateEvent(target.packageName, target.className, 3)
+        stateEvent(target.packageName, "android.app.AlertDialog", 4)
+        windowsChanged()
+        pass(12_000)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun targetListedAndFocusedAfterItsArrivalEventGetsTheOverlay() = awaitingRead {
+        listWindows()
+        stateEvent(target.packageName, target.className, 3)
+        windowsChanged()
+        pass(300)
+        assertStillWaiting()
+        listWindows(applicationWindow(3, focused = false))
+        windowsChanged()
+        pass(300)
+        assertStillWaiting()
+        showWindow(service, target)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun overlayIsPlacedOnlyAfterTheArrivingWindowStopsMoving() = awaitingRead {
+        showWindow(service, target)
+        val window = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY].single()
+        shadowOf(window).setBoundsInScreen(Rect(0, 53, 400, 853))
+        listWindows(window)
+        windowsChanged()
+        pass(150)
+        shadowOf(window).setBoundsInScreen(Rect(0, 0, 400, 800))
+        listWindows(window)
+        windowsChanged()
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun passingThroughHomeAndRecentsBeforeArrivalDoesNotStopTheRead() = awaitingRead {
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertStillWaiting()
+        stateEvent("com.android.systemui", "android.widget.FrameLayout", 8)
+        assertStillWaiting()
+        showWindow(service, target)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anotherAppAfterHomeAndBeforeArrivalStopsTheRead() = awaitingRead {
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertStillWaiting()
+        stateEvent("com.example.other", "com.example.other.Main", 9)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anotherAppWhileTheTargetSettlesStopsTheRead() = awaitingRead {
+        listWindows()
+        stateEvent(target.packageName, target.className, 3)
+        pass(200)
+        assertStillWaiting()
+        stateEvent("com.example.other", "com.example.other.Main", 9)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun goingHomeWhileTheTargetSettlesStopsTheRead() = awaitingRead {
+        listWindows()
+        stateEvent(target.packageName, target.className, 3)
+        pass(200)
+        assertStillWaiting()
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun targetThatNeverGetsFocusTimesOutPaused() = awaitingRead {
+        stateEvent(target.packageName, target.className, 3)
+        listWindows(applicationWindow(3, focused = false))
+        windowsChanged()
+        pass(1_000)
+        assertStillWaiting()
+        pass(6_000)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun protectedWindowWhileTheTargetSettlesStopsTheRead() = awaitingRead {
+        listWindows()
+        stateEvent(target.packageName, target.className, 3)
+        pass(200)
+        assertStillWaiting()
+        val system = applicationWindow(50, focused = true)
+        shadowOf(system).setType(AccessibilityWindowInfo.TYPE_SYSTEM)
+        shadowOf(system).setLayer(50)
+        listWindows(applicationWindow(3, focused = false), system)
+        windowsChanged()
+        assertPaused("protected_window", HostUiKind.SensitiveScreen)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun announcementOfAnOverlayWindowThatIsNotListedYetDoesNotStopTheRead() = awaitingRead {
+        showWindow(service, target)
+        await { overlayWindows().isNotEmpty() }
+        stateEvent(host.packageName, "android.view.View", 90)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun panelListedSecondsAfterItIsAddedStillShowsTheGrant() = awaitingRead {
+        showWindow(service, target)
+        await { overlayWindows().isNotEmpty() }
+        pass(3_000)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun panelThatIsNeverListedEndsPaused() = awaitingRead {
+        showWindow(service, target)
+        await { overlayWindows().isNotEmpty() }
+        pass(12_000)
+        assertPaused("overlay_unavailable")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun targetThatMovesBeforeThePanelIsListedGetsTheOverlayWhereItStops() = awaitingRead {
+        showWindow(service, target)
+        val window = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY].single()
+        shadowOf(window).setBoundsInScreen(Rect(0, 53, 400, 853))
+        listWindows(window)
+        windowsChanged()
+        await { overlayWindows().isNotEmpty() }
+        shadowOf(window).setBoundsInScreen(Rect(0, 0, 400, 800))
+        listWindows(window)
+        windowsChanged()
+        pass(2_000)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun targetThatMovesUnderTheListedPanelEndsPaused() = awaitingRead {
+        showWindow(service, target)
+        assertGrantPanel()
+        val windows = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
+        shadowOf(windows.single { it.id == 3 }).setBoundsInScreen(Rect(0, 53, 400, 853))
+        listWindows(*windows.toTypedArray())
+        windowsChanged()
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hostScreenTakingOverTheOverlayStillStopsTheRead() = awaitingRead {
+        showWindow(service, target)
+        assertGrantPanel()
+        stateEvent(host.packageName, host.javaClass.name, 91)
+        assertPaused("unexpected_window")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun continueAfterALaunchPausedBeforeAnyGrantReportsOnlyTheLaunch() =
+        awaitingAction("open_app") {
+            stateEvent("com.example.other", "com.example.other.Main", 9)
+            assertPaused("unexpected_window")
+            inquiry.tools.hostUi.attach(host)
+            click("Screen reading paused", "Continue")
+            await { task.state.value.result != null }
+            val completed = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(completed, completed.contains("\"status\":\"launched\""))
+            assertTrue(completed, completed.contains("\"tree\":null"))
+            assertTrue(completed, completed.contains("\"foreground\":\"unknown\""))
+            assertTrue(overlayWindows().isEmpty())
+            var launches = 0
+            while (true) {
+                val intent = shadowOf(host.application).nextStartedActivity ?: break
+                if (intent.component == target) launches++
+            }
+            assertEquals(1, launches)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun continueAfterAPauseBeforeAnyGrantAsksAgainForAnActionThatNeverRan() =
+        awaitingAction("back") {
+            stateEvent("com.example.other", "com.example.other.Main", 9)
+            assertPaused("unexpected_window")
+            inquiry.tools.hostUi.attach(host)
+            click("Screen reading paused", "Continue")
+            await {
+                task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null
+            }
+            assertNull(task.state.value.result)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun revokedGrantStaysTerminalOnContinue() = awaitingAction("open_app") {
+        showWindow(service, target)
+        assertGrantPanel()
+        touch(overlayWindows().flatMap(::labels).single { it.text == "Grant for this task" })
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        exposeOverlayWindows(service)
+        touch(overlayWindows().flatMap(::labels).single { it.text == "Stop & pause" })
+        assertPaused("ui_operation_paused")
+        kotlinx.coroutines.runBlocking {
+            inquiry.authorizations.list().forEach { assertTrue(inquiry.authorizations.revoke(it.id)) }
+        }
+        inquiry.tools.hostUi.attach(host)
+        click("Screen reading paused", "Continue")
+        await { task.state.value.result != null }
+        val completed = (task.state.value.result as TaskResult.Completed).text
+        assertEquals("""{"status":"unavailable"}""", completed)
+    }
+
+    private class Waiting(
+        val host: Activity,
+        val target: ComponentName,
+        val service: ScreenObservationService,
+        val inquiry: Inquiry,
+        val task: io.github.inquirydev.TaskHandle,
+    )
+
+    private fun awaitingRead(block: Waiting.() -> Unit) = awaiting(
+        ToolCall("read", "read_fixture", "{}"), "Read visible screen", "Prepare read", block)
+
+    private fun awaitingAction(action: String, block: Waiting.() -> Unit) = awaiting(
+        ToolCall("act", "operate_fixture", """{"action":"$action","consequential":false}"""),
+        "Operate Logistics screen", "Prepare action", block)
+
+    private fun awaiting(call: ToolCall, title: String, button: String, block: Waiting.() -> Unit) =
+        withActor { host, target ->
+            shadowOf(host.packageManager).addResolveInfoForIntent(
+                android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_HOME),
+                ResolveInfo().apply {
+                    activityInfo = ActivityInfo().apply {
+                        packageName = HOME_PACKAGE
+                        name = "$HOME_PACKAGE.Launcher"
+                        applicationInfo = ApplicationInfo().apply {
+                            packageName = HOME_PACKAGE
+                            flags = ApplicationInfo.FLAG_SYSTEM
+                        }
+                    }
+                },
+            )
+            val service = checkNotNull(ScreenObservationService.connected)
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    if (request.history.isEmpty()) emit(ModelOutput.Call(call))
+                    else emit(ModelOutput.Text(request.history.last().result.value.toString()))
+                    TokenUsage(1, 1)
+                }
+            }))
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Operate the synthetic orders", "fixture",
+                integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("operate_fixture" to target.packageName, "read_fixture" to target.packageName)))
+            await { task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null }
+            click(title, button)
+            inquiry.tools.hostUi.detach(host)
+            await { service.serviceInfo.eventTypes != 0 }
+            try {
+                Waiting(host, target, service, inquiry, task).block()
+            } finally {
+                // A failed assertion must not leave a suspended Task behind for the next test.
+                val cancelled = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+                    .async { inquiry.cancel(task.id) }
+                await { cancelled.isCompleted }
+                // Let the cancelled wait unwind and drain the overlay's own timers on this looper.
+                pass(35_000)
+            }
+        }
+
+    private fun Waiting.stateEvent(source: String, type: String, window: Int) {
+        service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            packageName = source
+            className = type
+            ReflectionHelpers.setField(this, "mSourceWindowId", window)
+        })
+    }
+
+    private fun Waiting.windowsChanged() {
+        service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOWS_CHANGED))
+    }
+
+    private fun Waiting.listWindows(vararg windows: AccessibilityWindowInfo) {
+        shadowOf(service).setWindows(windows.toList())
+    }
+
+    private fun applicationWindow(id: Int, focused: Boolean) = AccessibilityWindowInfo.obtain().also {
+        shadowOf(it).apply {
+            setId(id)
+            setBoundsInScreen(Rect(0, 0, 400, 800))
+            setActive(focused)
+            setFocused(focused)
+            setType(AccessibilityWindowInfo.TYPE_APPLICATION)
+        }
+    }
+
+    private fun pass(millis: Long) {
+        shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+    }
+
+    private fun Waiting.assertStillWaiting() {
+        // A pause reaches the Task state asynchronously, so give a wrong one time to show up.
+        repeat(20) {
+            pass(10)
+            Thread.sleep(10)
+        }
+        assertEquals("expected the read to still wait for its target",
+            HostUiKind.UiOperationConsent, task.state.value.pendingHostUi?.kind)
+    }
+
+    private fun Waiting.assertPaused(category: String, kind: HostUiKind = HostUiKind.UiOperationPaused) {
+        await { task.state.value.pendingHostUi?.kind == kind || task.state.value.result != null }
+        assertEquals(category, task.state.value.pendingHostUi?.category)
+        assertTrue(overlayWindows().isEmpty())
+    }
+
+    private fun Waiting.assertGrantPanel() {
+        await {
+            overlayWindows().isNotEmpty() ||
+                task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused
+        }
+        assertTrue("expected the overlay, got ${task.state.value.pendingHostUi}", overlayWindows().isNotEmpty())
+        exposeOverlayWindows(service)
+        await { overlayWindows().flatMap(::labels).any { it.text == "Grant for this task" && it.width > 0 } }
+        pass(700)
+        assertEquals(HostUiKind.UiOperationGrant, task.state.value.pendingHostUi?.kind)
     }
 
     @Test
@@ -364,6 +759,30 @@ class LogisticsActorOverlayTest {
         assertEquals(1, state.typeCount)
         assertEquals("standalone type must never submit, was $completed", 0, state.submitCount)
         assertEquals("Not delivered", state.enteredText)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun submitWaitsForTheFieldToReportTheTypedText() {
+        val state = StatefulOrders().apply { readbackDelayMillis = 300 }
+        val completed = runTypeScenario(combined = true, state = state, capture = false)
+        assertTrue("expected acted, was $completed", completed.contains("\"status\":\"acted\""))
+        assertTrue("expected filtered D42, was $completed", completed.contains("Order D42"))
+        assertFalse("delivered A17 must be filtered out, was $completed", completed.contains("Order A17"))
+        assertEquals("exactly one type effect, was $completed", 1, state.typeCount)
+        assertEquals("exactly one submit effect, was $completed", 1, state.submitCount)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun fieldThatNeverReportsTheTypedTextIsNeverSubmitted() {
+        val state = StatefulOrders().apply { readbackDelayMillis = 600_000 }
+        val completed = runTypeScenario(combined = true, state = state, capture = false)
+        assertTrue("expected action_failed, was $completed", completed.contains("\"status\":\"action_failed\""))
+        assertEquals("exactly one type effect, was $completed", 1, state.typeCount)
+        assertEquals("unverified text must never be submitted, was $completed", 0, state.submitCount)
     }
 
     /**
@@ -825,6 +1244,9 @@ class LogisticsActorOverlayTest {
         var enteredText: String? = null
         var typeCount = 0
         var submitCount = 0
+
+        /** A device field reports its new text only some time after ACTION_SET_TEXT returns. */
+        var readbackDelayMillis = 0L
     }
 
     private fun showWindow(
@@ -901,7 +1323,9 @@ class LogisticsActorOverlayTest {
                             AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)?.toString().orEmpty()
                         stateful.enteredText = entered
                         stateful.typeCount++
-                        searchNode.text = entered
+                        if (stateful.readbackDelayMillis == 0L) searchNode.text = entered
+                        else Handler(Looper.getMainLooper())
+                            .postDelayed({ searchNode.text = entered }, stateful.readbackDelayMillis)
                         true
                     } else {
                         false
@@ -965,7 +1389,7 @@ class LogisticsActorOverlayTest {
     }
 
     private fun await(condition: () -> Boolean) {
-        val deadline = System.nanoTime() + 7_000_000_000L
+        val deadline = System.nanoTime() + 40_000_000_000L
         while (!condition() && System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(10)
@@ -974,6 +1398,8 @@ class LogisticsActorOverlayTest {
     }
 
     private companion object {
+        const val HOME_PACKAGE = "com.example.home"
+
         // Visible bounds shared by the synthetic node tree and the capture fixture view.
         // Display/outline assertions only; actions are never performed by coordinates.
         val HEADING_RECT = Rect(16, 16, 384, 56)

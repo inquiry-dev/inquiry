@@ -9,6 +9,8 @@ import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
@@ -226,7 +228,7 @@ class ScreenObservationService : AccessibilityService() {
         accent: Int,
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject = withContext(Dispatchers.Main.immediate) {
-        val request = OverlayRead(target, interaction.taskId)
+        val request = OverlayRead(target, interaction.taskId, transitionPackages())
         fun paused(reason: String): JsonObject {
             // A wait must never leave a stale model-visible snapshot addressable.
             modelSnapshots.invalidate(interaction.taskId)
@@ -308,7 +310,7 @@ class ScreenObservationService : AccessibilityService() {
         extraConsequentialKeywords: Set<String>,
         guardedAct: suspend (suspend () -> JsonObject) -> JsonObject,
     ): JsonObject = withContext(Dispatchers.Main.immediate) {
-        val request = OverlayRead(target, interaction.taskId)
+        val request = OverlayRead(target, interaction.taskId, transitionPackages())
         var launched = false
         fun paused(reason: String): JsonObject = buildJsonObject {
             put("status", "waiting_for_user")
@@ -491,11 +493,13 @@ class ScreenObservationService : AccessibilityService() {
                         // The typed value may have changed. Check the exact raw text and the
                         // approved submit receiver in a single fresh, fully inspected tree.
                         accepted = false
+                        var typed: String? = null
                         val submit = VisibleScreen.Operation(submitNumber, UiActionKind.Click, actionNumber) { screen, node, entered ->
                             val field = screen.entries.firstOrNull { it.number == actionNumber }
                             val targetFresh = preview.entry != null && field != null &&
                                 ScreenActions.identityMatchesTypeTarget(preview.entry, field)
                             val submitFresh = !ScreenActions.isStale(preview.submitEntry, screen.entries, submitNumber)
+                            typed = entered
                             fresh = targetFresh && submitFresh && before.entries.filterNot { it.number == actionNumber } ==
                                 screen.entries.filterNot { it.number == actionNumber }
                             if (fresh && canReply(request) && ScreenActions.canSubmitAfterType(
@@ -505,7 +509,16 @@ class ScreenObservationService : AccessibilityService() {
                                 accepted = node?.perform(UiActionKind.Click, null) == true
                             }
                         }
-                        val mid = observe(target, request.windowId, overlay, operation = submit)
+                        var mid = observe(target, request.windowId, overlay, operation = submit)
+                        // A field reports its new text only after this thread has yielded to Android's
+                        // accessibility events. The click stays gated on the exact approved text.
+                        val typedBy = SystemClock.uptimeMillis() + 2_000L
+                        while (mid.status == "observed" && fresh && typed != action.text &&
+                            SystemClock.uptimeMillis() < typedBy
+                        ) {
+                            if (!request.waitForReadback(200)) return@act stopped(true, false)
+                            mid = observe(target, request.windowId, overlay, operation = submit)
+                        }
                         if (mid.status != "observed") {
                             modelSnapshots.invalidate(interaction.taskId)
                             return@act result(mid.status, reason = mid.reason, executed = true, accepted = false)
@@ -655,26 +668,89 @@ class ScreenObservationService : AccessibilityService() {
             request.stop("unexpected_window")
             return false
         }
-        val bounds = targetBounds(request)
-        if (bounds == null) {
-            request.stop("unexpected_window")
-            return false
-        }
-        request.bounds = bounds
         val manager = getSystemService(WindowManager::class.java)
-        if (manager == null) {
-            request.stop("overlay_unavailable")
-            return false
+        // An opening window can rest part-way and then move on. Until the panel is listed nothing
+        // has been asked or read, so it is taken down and placed again where the window stops.
+        repeat(3) {
+            val bounds = settledTargetBounds(request)
+            if (bounds == null) {
+                request.stop("unexpected_window")
+                return false
+            }
+            request.bounds = bounds
+            if (manager == null) {
+                request.stop("overlay_unavailable")
+                return false
+            }
+            val overlay = ConsentOverlay(this, manager, bounds, consent, accent) { request.stop("ui_operation_paused") }
+            request.overlay = overlay
+            overlay.preparing()
+            var moved = false
+            // A slow device can take seconds to list a window it has been given. Nothing is asked
+            // and nothing is read until the panel is listed; Stop and Cancel still end the wait.
+            val listed = overlay.show() && withTimeoutOrNull(10_000) {
+                while (request.reason == null) {
+                    val visible = panelVisible(request)
+                    val now = targetBounds(request)
+                    moved = now != null && now != bounds
+                    if (moved || visible) break
+                    delay(50)
+                }
+                request.reason == null
+            } == true
+            if (listed && !moved) {
+                request.placed = true
+                return true
+            }
+            if (!listed) {
+                request.stop("overlay_unavailable")
+                return false
+            }
+            request.retired = overlay
+            request.overlay = null
+            request.bounds = null
+            request.sawPanel = false
+            overlay.close()
         }
-        val overlay = ConsentOverlay(this, manager, bounds, consent, accent) { request.stop("ui_operation_paused") }
-        request.overlay = overlay
-        overlay.preparing()
-        val visible = overlay.show() && withTimeoutOrNull(1_500) {
-            while (request.reason == null && !panelVisible(request)) delay(50)
-            request.reason == null
-        } == true
-        if (!visible) request.stop("overlay_unavailable")
-        return visible
+        request.stop("unexpected_window")
+        return false
+    }
+
+    /**
+     * Android announces an activity when it resumes, before its window is listed, focused and
+     * done moving. Only the announced window ID is waited for, and only for a short time.
+     */
+    private suspend fun settledTargetBounds(request: OverlayRead): Rect? = withTimeoutOrNull(10_000) {
+        var last: Rect? = null
+        var stillSince = 0L
+        while (request.reason == null) {
+            val bounds = targetBounds(request)
+            val now = SystemClock.uptimeMillis()
+            if (bounds == null || bounds != last) {
+                last = bounds
+                stillSince = now
+            } else if (now - stillSince >= 500) {
+                return@withTimeoutOrNull bounds
+            }
+            delay(50)
+        }
+        null
+    }
+
+    /**
+     * Packages a User passes through on the way to the Target App: Home, and system Recents and
+     * the notification shade. Only their event package is compared; nothing of theirs is read.
+     */
+    private fun transitionPackages(): Set<String> {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        // System Recents can belong to a preinstalled Home app the User has replaced. Negative
+        // priority marks framework fallbacks such as the one in Settings.
+        val preinstalled = packageManager.queryIntentActivities(home, 0).filter {
+            it.priority >= 0 && it.activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM != 0
+        }
+        val current = packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
+        val homes = (preinstalled + listOfNotNull(current)).map { it.activityInfo.packageName }
+        return homes.toSet() - "android" + "com.android.systemui"
     }
 
     private suspend fun <T : Any> prompt(request: OverlayRead, render: ((T?) -> Unit) -> Unit): T? {
@@ -725,14 +801,23 @@ class ScreenObservationService : AccessibilityService() {
                         request.arrived.complete(true)
                     } else if (request.windowId != event.windowId || back?.windowId != null) request.stop("unexpected_window")
                 }
-                request.windowId == -1 && source == packageName -> Unit // Host is still in front.
-                source == packageName && isOverlayWindow(request, event.windowId) -> Unit
+                // Still on the way: the Host, Home or Recents.
+                request.windowId == -1 && (source == packageName || source in request.transitionPackages) -> Unit
+                // The target's starting window can be announced before or after its activity.
+                // Until the overlay is placed, only the arrived window becoming focused decides.
+                !request.placed && source == request.target.packageName -> Unit
+                // A panel that was taken down to be placed again can be announced late.
+                !request.placed && source == packageName && request.retired?.announces(name) == true -> Unit
+                source == packageName && isOwnOverlayEvent(request, name, event.windowId) -> Unit
                 else -> request.stop("unexpected_window")
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 val id = back?.windowId ?: request.windowId
-                if (id >= 0 && targetBounds(request, id) == null) request.stop("unexpected_window")
-                if (back?.windowId == null && request.bounds != null && !sameWindow(request)) request.stop("unexpected_window")
+                // An arriving window that has no settled bounds yet is waited for, not judged.
+                if (request.bounds != null && id >= 0 && targetBounds(request, id) == null) {
+                    request.stop("unexpected_window")
+                }
+                if (back?.windowId == null && request.placed && !sameWindow(request)) request.stop("unexpected_window")
                 if (request.sawPanel && !panelVisible(request)) request.stop("overlay_unavailable")
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
@@ -764,8 +849,14 @@ class ScreenObservationService : AccessibilityService() {
             if (it) request.sawPanel = true
         }
 
-    private fun isOverlayWindow(request: OverlayRead, id: Int): Boolean =
-        overlayWindowMatches(request) { overlay, window -> window.id == id && overlay.owns(window) }
+    /**
+     * Android can announce an overlay window before listing it. Such an event passes only while
+     * the target is still the focused, unobscured window; any other listed window does not.
+     */
+    private fun isOwnOverlayEvent(request: OverlayRead, className: String?, id: Int): Boolean =
+        overlayWindowMatches(request) { overlay, window -> window.id == id && overlay.owns(window) } ||
+            request.overlay?.announces(className) == true &&
+            !overlayWindowMatches(request) { _, window -> window.id == id } && sameWindow(request)
 
     @Suppress("DEPRECATION")
     private fun overlayWindowMatches(
@@ -882,7 +973,11 @@ class ScreenObservationService : AccessibilityService() {
         var hostConfirmed = false
     }
 
-    private class OverlayRead(val target: ComponentName, val taskId: String = "") {
+    private class OverlayRead(
+        val target: ComponentName,
+        val taskId: String,
+        val transitionPackages: Set<String>,
+    ) {
         val arrived = CompletableDeferred<Boolean>()
         val stopped = CompletableDeferred<Unit>()
         var windowId = -1
@@ -891,6 +986,8 @@ class ScreenObservationService : AccessibilityService() {
         var executing = false
         var backFromHome: BackFromHome? = null
         var sawPanel = false
+        var placed = false
+        var retired: ConsentOverlay? = null
         var reason: String? = null
             private set
 

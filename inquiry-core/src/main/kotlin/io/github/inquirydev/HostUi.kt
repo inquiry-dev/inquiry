@@ -184,6 +184,7 @@ internal suspend fun HostUiCall.screenHandoffPrompt(
     launched: Boolean = false,
     accepted: Boolean? = null,
     resumeInHandoff: Boolean = true,
+    grantHeld: Boolean? = null,
     prompt: (Activity, (Unit?) -> Unit) -> Dialog,
 ): HostChoice<Unit> = lock.withLock {
     withContext(Dispatchers.Main.immediate) {
@@ -194,6 +195,7 @@ internal suspend fun HostUiCall.screenHandoffPrompt(
         val pending = if (category != null && targetPackage != null) {
             SensitiveHandoffPending(
                 callId, category, targetPackage, executed, launched, accepted, resumeInHandoff, deadline,
+                grantHeld,
             )
         } else null
         waitForUser(kind, category, targetPackage, pending) {
