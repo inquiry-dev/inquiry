@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <application>
         <activity android:name="io.github.inquirydev.host.HandoffReceiver"
             android:exported="true" android:label="Inquiry test handoff receiver">
@@ -35,5 +36,7 @@
                 <data android:scheme="geo" />
             </intent-filter>
         </activity>
+        <activity android:name="io.github.inquirydev.host.OverlayFixture" android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 </manifest>

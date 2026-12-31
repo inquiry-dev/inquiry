@@ -1,16 +1,12 @@
 package io.github.inquirydev.host
 
-import android.accessibilityservice.AccessibilityService
 import android.app.Instrumentation
 import android.content.ClipData
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
-import androidx.test.platform.app.InstrumentationRegistry
 import io.github.inquirydev.FollowUpResult
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelOutput
@@ -29,10 +25,6 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class SharedFileGrantDeviceTest {
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val host = instrumentation.targetContext
-    private val receiver = ComponentName(instrumentation.context.packageName, HandoffReceiver::class.java.name)
-
     @Test
     fun theReceivingAppCannotOpenAgainOnceAndroidEndsItsReadGrant() = withSharedPdf { screen, uri, copy ->
         // FLAG_GRANT_READ_URI_PERMISSION on the launch belongs to the receiving Activity and ends with it.
@@ -44,7 +36,7 @@ class SharedFileGrantDeviceTest {
         back()
         awaitGone("SHA-256:")
         val receiverUid = host.packageManager.getApplicationInfo(receiver.packageName, 0).uid
-        val deadline = SystemClock.uptimeMillis() + 15_000
+        val deadline = SystemClock.uptimeMillis() + WAIT_MILLIS
         while (host.checkUriPermission(uri, 0, receiverUid, Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -101,7 +93,7 @@ class SharedFileGrantDeviceTest {
                 screen.onActivity { inquiry.tools.hostUi.attach(it) }
                 val first = inquiry.submit(TaskRequest("Register a synthetic PDF", "fixture"))
                 runBlocking {
-                    withTimeout(15_000) { first.awaitResult() }
+                    withTimeout(WAIT_MILLIS) { first.awaitResult() }
                     id = inquiry.conversations.files(first.conversationId).register(source, "application/pdf").id
                     val followUp = inquiry.followUp(first.id, TaskRequest("Share the synthetic PDF", "fixture",
                         allowedApps = setOf(receiver.packageName),
@@ -135,36 +127,6 @@ class SharedFileGrantDeviceTest {
                 // ClipData without the URI stops Android from adding a read grant for EXTRA_STREAM.
                 .apply { clipData = ClipData.newPlainText("", "") })
         }
-    }
-
-    private fun back() {
-        instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-    }
-
-    private fun awaitGone(text: String) {
-        val deadline = SystemClock.uptimeMillis() + 15_000
-        while (instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
-                ?.any { it.isVisibleToUser && it.packageName.toString() == receiver.packageName } != false
-        ) {
-            assertTrue("Still showing $text", SystemClock.uptimeMillis() < deadline)
-            SystemClock.sleep(50)
-        }
-    }
-
-    private fun click(text: String, app: String? = null) {
-        assertTrue("Could not click $text",
-            nodeContaining(text, app).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-    }
-
-    private fun nodeContaining(text: String, app: String?): AccessibilityNodeInfo {
-        val deadline = SystemClock.uptimeMillis() + 15_000
-        do {
-            val node = instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
-                ?.firstOrNull { it.isVisibleToUser && (app == null || it.packageName.toString() == app) }
-            if (node != null) return node
-            SystemClock.sleep(50)
-        } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("Could not find $text")
     }
 
     private companion object {
