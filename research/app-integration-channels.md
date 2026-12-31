@@ -1,6 +1,6 @@
 # App Integration 管道盤點
 
-> Ticket: inquiry-dev/inquiry-planning#4
+> Ticket: inquiry-dev/inquiry#4
 > 調查日期：2026-12-07（以當日 developer.android.com、AOSP、androidx 發行說明、Google Play 政策頁為準）
 > 用語依 `GLOSSARY.md`：Host App（嵌入 SDK 的 App）、Target App（被操作的其他 App）、App Integration（透過 Target App 既有的程式管道操作）、UI Operation（透過無障礙服務操作畫面）、Screen Takeover（UI 操作把 Target App 帶到前景、搶走 User 的畫面）。
 
