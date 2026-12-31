@@ -116,8 +116,9 @@ continues saved work).
 
 1. Choose **Model retry after a partial response**.
 2. The scripted model emits partial text and then breaks the response.
-   Expected: the partial text is discarded, the Harness retries the same
-   step (attempt 2 in the Trace timeline), and the final text is only
+   Expected: the partial text is discarded and the Harness calls the
+   model again. Each call counts as a step, so the Trace timeline shows
+   attempt 2 under Step 2. The final text is only
    *Recovered after a partial response.* — never the partial prefix, and
    never a duplicated tool side effect, because no completed tool result
    is replayed.
@@ -197,7 +198,8 @@ focus changes and accessibility service reconnection separately on a device.
 The menu also launches each of those branches directly through debug-only
 fake services in the demo Host (no fault-injection API in the SDK):
 
-- **Checked screenshot refused (no image)**: capture is refused; the
+- **Checked screenshot limits** and **Checked screenshot refused (no
+  image)**: both launch the same refused capture; the
   model receives only `screenshot_not_installed`, and the Trace timeline
   shows the Tool span failed with `ToolFailure`.
 - **Checked screenshot initialization failure**: the on-device checks

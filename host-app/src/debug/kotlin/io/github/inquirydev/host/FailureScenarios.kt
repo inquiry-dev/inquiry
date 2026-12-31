@@ -242,8 +242,8 @@ internal enum class FailureScenario(val title: String, val guidance: String) {
     ),
     MODEL_RETRY(
         "Model retry after a partial response",
-        "The scripted model breaks mid-response once; the Harness discards it and retries the step. " +
-            "The Trace shows attempt 2 for the same step.",
+        "The scripted model breaks mid-response once; the Harness discards it and calls the model again. " +
+            "Each call counts as a step, so the Trace shows attempt 2 under Step 2.",
     ),
     DOCUMENT_REPLACEMENT(
         "Document replacement before share approval",
@@ -257,13 +257,13 @@ internal enum class FailureScenario(val title: String, val guidance: String) {
     ),
     SENSITIVE_HANDOFF(
         "Sensitive screen handoff after restart",
-        "In the Logistics demo, reach a protected screen, force-stop the Host App, reopen it and " +
-            "continue by ID in the Inspector. No screen content is read before your own Continue.",
+        "Simulates a protected screen. The Task waits for you and records only the screen category. " +
+            "The restart check with a real protected screen needs the Logistics demo.",
     ),
     CHECKED_SCREENSHOT(
         "Checked screenshot limits",
-        "In the Logistics demo, request a checked screenshot. Initialization, the eight-second limit, " +
-            "cancellation and late results never attach an unchecked image; the Trace keeps the reason.",
+        "Simulates a refused capture. No image is attached and the Trace Tool span fails. The other checked " +
+            "screenshot entries cover initialization, the eight-second limit and late results.",
     ),
     DOCUMENT_INVALIDATION(
         "Document invalidation after release",
