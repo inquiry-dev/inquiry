@@ -1,6 +1,6 @@
 # Google Play 對無障礙服務與自動化的政策
 
-> 研究票：inquiry-dev/inquiry-planning#3
+> 研究票：inquiry-dev/inquiry#3
 > 查證日期：2026-12-07。來源只用 Google 一手資料：Play Console 說明中心的政策頁、政策公告，以及 developer.android.com 和 Android Developers Blog。
 > 用語依 `GLOSSARY.md`：Host App、Target App、UI Operation、Screen Takeover、Task。
 
