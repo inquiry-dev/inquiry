@@ -50,10 +50,16 @@ internal fun await(failure: String, condition: () -> Boolean) {
 
 internal fun nodeContaining(text: String, app: String? = null): AccessibilityNodeInfo {
     var found: AccessibilityNodeInfo? = null
-    await("Could not find $text") {
-        found = instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
-            ?.firstOrNull { it.isVisibleToUser && (app == null || it.packageName.toString() == app) }
-        found != null
+    try {
+        await("Could not find $text") {
+            found = instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
+                ?.firstOrNull { it.isVisibleToUser && (app == null || it.packageName.toString() == app) }
+            found != null
+        }
+    } catch (missing: AssertionError) {
+        val window = instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString()
+        val shown = window?.let { screenTexts(it).take(12) }
+        throw AssertionError("${missing.message}. Active window $window shows $shown", missing)
     }
     return checkNotNull(found)
 }
