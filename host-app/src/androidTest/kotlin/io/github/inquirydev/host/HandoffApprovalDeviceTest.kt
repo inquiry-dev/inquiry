@@ -334,8 +334,13 @@ class HandoffApprovalDeviceTest {
      * Android draws an untouchable overlay at less than full opacity, so the match is approximate.
      */
     private fun overlayColoursTheEdge(): Boolean {
-        val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
-        val pixels = screenshot.copy(Bitmap.Config.ARGB_8888, false)
+        // A loaded device can fail a capture. Guessing a colour then would decide the assertion.
+        var screenshot: Bitmap? = null
+        await("Could not capture the screen") {
+            screenshot = instrumentation.uiAutomation.takeScreenshot()
+            screenshot != null
+        }
+        val pixels = checkNotNull(screenshot).copy(Bitmap.Config.ARGB_8888, false)
         val pixel = pixels.getPixel(4, pixels.height / 2)
         return Color.red(pixel) > 150 && Color.blue(pixel) > 150 && Color.green(pixel) < 100
     }
