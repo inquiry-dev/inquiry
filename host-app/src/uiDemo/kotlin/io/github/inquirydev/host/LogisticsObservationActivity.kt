@@ -223,7 +223,7 @@ class LogisticsObservationActivity : Activity() {
             val result = handle.awaitResult()
             status.text = when (result) {
                 is TaskResult.Completed -> result.text
-                TaskResult.Cancelled -> if (operation) "The operation was cancelled after the current single action."
+                TaskResult.Cancelled -> if (operation) "The operation was cancelled."
                     else "The read was cancelled."
                 else -> if (operation) "The operation ended." else "The read ended."
             }
@@ -481,7 +481,13 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
         detailBack && lastStatus != "stale_number" && !(lastStatus == "acted" &&
             (treeOf(last)?.let { tree -> entriesOf(tree).any { it.second == "Search orders" } }
                 ?: (lastForeground == LOGISTICS_FIXTURE || field(last, "handoff") == "completed"))) ->
-            returnFallback("Back from the order detail did not show the orders list, so no further Back was issued.")
+            returnFallback(
+                when (lastStatus) {
+                    "rejected" -> "Back to the orders list was declined by the User (rejected), so no further Back was issued."
+                    "cancelled" -> "Back to the orders list was cancelled, so no further Back was issued."
+                    else -> "Back from the order detail did not show the orders list, so no further Back was issued."
+                },
+            )
 
         lastAction == "back" && !detailBack && lastStatus != "stale_number" -> when {
             undelivered != null && !inconsistent && successfulActed(last) &&
@@ -517,7 +523,7 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
                 "No undelivered list is reported, because the latest approved evidence is incomplete.",
         )
         lastStatus == "cancelled" -> ModelOutput.Text(
-            "The operation stopped because it was cancelled after the current single action. " +
+            "The operation stopped because it was cancelled. " +
                 "No undelivered list is reported from incomplete evidence.",
         )
         lastStatus == "unreadable" -> ModelOutput.Text(
