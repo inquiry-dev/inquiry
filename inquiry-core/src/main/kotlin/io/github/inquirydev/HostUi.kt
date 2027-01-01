@@ -88,6 +88,12 @@ internal class HostUiCall(val ui: HostUi, val task: TaskHandle, val callId: Stri
     var userAnswer: UserAnswer? = null
 
     /**
+     * Set by a screen operation when the User refused, or let time out, one of its prompts.
+     * The result the model gets is unchanged; the Task answers the same call Rejected from then on.
+     */
+    var refused = false
+
+    /**
      * Set only when this dispatch resumes a call parked in a sensitive handoff by a
      * dead process. Handlers must re-enter the handoff wait (and its fresh verification)
      * instead of executing the redacted pending action.

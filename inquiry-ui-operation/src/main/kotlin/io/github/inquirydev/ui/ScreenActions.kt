@@ -201,8 +201,9 @@ internal object ScreenActions {
 
 /**
  * Latest model-visible snapshot per current Task. Internal freshness observations are not
- * recorded here; only trees actually returned to the model become addressable, and a screen
- * change or sensitive/unexpected readback invalidates the owning Task's snapshot.
+ * recorded here; only trees actually returned to the model become addressable. A Task's
+ * snapshot is dropped when a read or action hands over to the User, when the content changes
+ * under an overlay and at a restarted handoff's check; all are dropped on disconnect.
  */
 internal class ModelSnapshotStore {
     private val snapshots = mutableMapOf<String, List<ScreenEntry>>()
@@ -217,7 +218,7 @@ internal class ModelSnapshotStore {
         snapshots.remove(taskId)
     }
 
-    /** Drop every Task snapshot (service interrupt/disconnect/destroy). */
+    /** Drop every Task snapshot (service disconnect/destroy). */
     @Synchronized fun clear() {
         snapshots.clear()
     }

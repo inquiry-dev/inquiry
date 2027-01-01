@@ -226,7 +226,10 @@ private suspend fun runModelLoop(
     fun countFailure(exchange: ToolExchange) {
         val result = exchange.result
         val action = exchange.call.name to exchange.call.parseArguments()
-        if (result.rejected && result.error == "Rejected") task.rejectedCalls += action
+        // A refused screen operation keeps its own result, so it is marked rejected without an error.
+        if (result.rejected && (result.error == "Rejected" || result.screen && result.error == null)) {
+            task.rejectedCalls += action
+        }
         val failure = action.takeIf { result.error != null && !result.rejected && !result.interrupted }
         failures = when {
             failure == null -> 0

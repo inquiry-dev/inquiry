@@ -57,11 +57,13 @@ import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.UiOperationCapability
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -863,7 +865,339 @@ class ConsentedObservationTest {
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
     }
 
+    // Only a handoff to the User forgets the screen the model last read.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnApprovalThatTimedOutIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(back, explainedBack, approvalTimeoutMillis = 10_000L) { run ->
+            run.prepareAction(screen = "Order B24")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"rejected\""))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnActionWhoseReadbackFailedIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(clickNumber(2), back, rows = listOf("red")) { run ->
+            // The click runs, and then no window is listed to read back.
+            run.prepareAction(screen = "Order B24", rows = listOf("red")) {
+                shadowOf(run.service).setWindows(emptyList())
+            }
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            tapOverlay(run.service, "Approve action")
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"action_failed\""))
+            assertTrue(run.results[0], run.results[0].contains("\"executed\":true"))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterABackThatLandedOnHomeIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(back, back) { run ->
+            (shadowOf(run.service) as ServiceConnection).afterBack = { sendTransition(run.service, homeApp, 4) }
+            run.prepareAction(screen = "Order B24")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            tapOverlay(run.service, "Approve action")
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"acted\""))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnInterruptIsStillHeldToTheScreenTheModelRead() = backAfterARead(back) { run ->
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover }
+        run.service.onInterrupt()
+        run.refusedOn("Order D42")
+        await { run.task.state.value.result != null }
+        assertStaleBack(run.results[0])
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAHandoffAsksTheUserAboutTheLiveScreen() = backAfterARead(back) { run ->
+        run.prepareAction(screen = "Order B24")
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        tapOverlay(run.service, "Stop & pause")
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused }
+        shadowOf(run.service).setWindows(emptyList())
+        click("Screen reading paused", "Continue")
+        await { run.service.serviceInfo.eventTypes != 0 }
+        showWindow(run.service, run.target, "Order D42")
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover }
+        run.prepareAction(screen = "Order D42")
+        await { run.results.size == 1 || overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        assertEquals(emptyList<String>(), run.results)
+        tapOverlay(run.service, "Approve action")
+        await { run.globalActions().isNotEmpty() }
+    }
+
+    // A screen call the User refused, or let time out, is not asked about again in the same Task.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anActionWhoseScreenTakeoverTheUserCancelledIsAnsweredRejectedWhenRepeated() =
+        screenCalls("operate_fixture", back, back, explainedBack) { run ->
+            click("Operate Logistics screen", "Cancel")
+            run.answeredRejectedUnasked(2)
+            assertEquals("{\"status\":\"cancelled\"}", run.results[0])
+            // Different arguments are a different request.
+            run.asksAgain("Operate Logistics screen")
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anActionWhoseApprovalTimedOutIsAnsweredRejectedWhenRepeated() =
+        screenCalls("operate_fixture", back, back, explainedBack) { run ->
+            run.openTarget("Operate Logistics screen", "Prepare action")
+            tapOverlay(run.service, "Grant for this task")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+            run.answeredRejectedUnasked(2)
+            assertTrue(run.results[0], run.results[0].contains("\"status\":\"rejected\""))
+            run.asksAgain("Operate Logistics screen")
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aReadWhoseOverlayGrantTheUserRejectedIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}", explainedRead) { run ->
+            run.openTarget("Read visible screen", "Prepare read")
+            tapOverlay(run.service, "Reject")
+            run.answeredRejectedUnasked(2)
+            assertTrue(run.results[0], run.results[0].contains("\"status\":\"rejected\""))
+            run.asksAgain("Read visible screen")
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aReadWhoseOverlayQuestionTimedOutIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}") { run ->
+            run.openTarget("Read visible screen", "Prepare read")
+            tapOverlay(run.service, "Grant for this task")
+            await { run.task.state.value.pendingQuestion != null }
+            shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.SECONDS)
+            run.answeredRejectedUnasked(2)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aReadWhoseOverlayApprovalTimedOutIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}") { run ->
+            run.openTarget("Read visible screen", "Prepare read")
+            tapOverlay(run.service, "Grant for this task")
+            tapOverlay(run.service, "Order details")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve one read" } }
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+            run.answeredRejectedUnasked(2)
+        }
+
+    @Test
+    fun aReadWhoseTargetAppGrantTheUserRejectedIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}", overlay = false) { run ->
+            click("Target App Grant", "Reject")
+            run.answeredRejectedUnasked(2)
+            assertEquals("{\"status\":\"rejected\"}", run.results[0])
+        }
+
+    @Test
+    fun aReadWhoseTargetAppGrantTimedOutIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}", overlay = false) { run ->
+            dialog("Target App Grant")
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+            run.answeredRejectedUnasked(2)
+        }
+
+    @Test
+    fun aReadWhoseScreenTakeoverTheUserCancelledIsAnsweredRejectedWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}", overlay = false) { run ->
+            click("Target App Grant", "Grant access")
+            click("Read visible screen", "Cancel")
+            run.answeredRejectedUnasked(2)
+            assertEquals("{\"status\":\"cancelled\"}", run.results[0])
+        }
+
+    // Taking the Grant back is not a refusal of the call.
+    @Test
+    fun aReadThatFoundItsGrantRevokedIsAskedAgainWhenRepeated() =
+        screenCalls("read_fixture", "{}", "{}", overlay = false) { run ->
+            click("Target App Grant", "Grant access")
+            click("Read visible screen", "Read once")
+            await { run.service.serviceInfo.eventTypes != 0 }
+            runBlocking { run.inquiry.authorizations.list().forEach { run.inquiry.authorizations.revoke(it.id) } }
+            showWindow(run.service, run.target, "Held at depot")
+            await { run.results.size == 1 }
+            assertEquals("{\"status\":\"rejected\"}", run.results[0])
+            run.asksAgain("Target App Grant")
+        }
+
+    @Test
+    fun aRefusedScreenCallIsStillAnsweredRejectedAfterAProcessRestart() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val records = Files.createTempDirectory("inquiry-refused").toFile()
+            val restarted = Files.createTempDirectory("inquiry-refused-restarted").toFile()
+            fun inquiry(directory: File, model: ToolModelClient) =
+                Inquiry(host, mapOf("fixture" to { model }), recordDirectory = directory).also {
+                    UiOperation.install(host, it, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+                    it.tools.hostUi.attach(host)
+                }
+            fun stop(inquiry: Inquiry, task: TaskHandle) {
+                val cancelled = CoroutineScope(Dispatchers.Default).async { inquiry.cancel(task.id) }
+                await { cancelled.isCompleted && task.state.value.result != null }
+            }
+            try {
+                val waiting = AtomicInteger()
+                val first = inquiry(records) { request, emit ->
+                    if (request.history.isEmpty()) {
+                        emit(ModelOutput.Call(ToolCall("first", "operate_fixture", back)))
+                    } else {
+                        waiting.incrementAndGet()
+                        awaitCancellation()
+                    }
+                    TokenUsage(1, 1)
+                }
+                val task = first.submit(TaskRequest("Go back", "fixture",
+                    integrations = setOf("operate_fixture"), allowedApps = setOf(target.packageName),
+                    targetApps = mapOf("operate_fixture" to target.packageName)))
+                click("Operate Logistics screen", "Cancel")
+                await { waiting.get() == 1 }
+                records.copyRecursively(restarted, overwrite = true)
+                stop(first, task)
+
+                val second = inquiry(restarted) { request, emit ->
+                    if (request.history.size == 1) {
+                        emit(ModelOutput.Call(ToolCall("second", "operate_fixture", back)))
+                    } else {
+                        emit(ModelOutput.Text(request.history.last().result.error.toString()))
+                    }
+                    TokenUsage(1, 1)
+                }
+                val resumed = requireNotNull(runBlocking { second.resume(task.id) })
+                try {
+                    await { resumed.state.value.result != null || resumed.state.value.pendingHostUi != null }
+                    assertNull("a refused call must not be asked again", resumed.state.value.pendingHostUi)
+                    assertEquals("Rejected", (resumed.state.value.result as TaskResult.Completed).text)
+                } finally {
+                    if (resumed.state.value.result == null) stop(second, resumed)
+                }
+            } finally {
+                service.onDestroy()
+                records.deleteRecursively()
+                restarted.deleteRecursively()
+            }
+        }
+    }
+
+    private inner class ScreenRun(
+        val service: ScreenObservationService,
+        val target: ComponentName,
+        val inquiry: Inquiry,
+        val task: TaskHandle,
+        val results: List<String>,
+    ) {
+        fun openTarget(title: String, button: String) {
+            click(title, button)
+            await { service.serviceInfo.eventTypes != 0 }
+            showWindow(service, target, "Order B24")
+            await { overlayWindows().isNotEmpty() }
+            exposeOverlayWindows(service)
+        }
+
+        /** Call [number] is answered without the User being asked anything. */
+        fun answeredRejectedUnasked(number: Int) {
+            // The prompts of earlier calls can still be showing when this starts.
+            fun asked() = task.state.value.pendingHostUi?.takeIf { it.toolCallId == "call${number - 1}" }
+            await { results.size >= number || asked()?.kind in
+                setOf(HostUiKind.ScreenTakeover, HostUiKind.TargetAppGrant) }
+            assertTrue("asked again: ${asked()}", results.size >= number)
+            assertEquals("Rejected", results[number - 1])
+        }
+
+        fun asksAgain(title: String) {
+            dialog(title)
+        }
+    }
+
+    /** The model calls [tool] with each of [arguments] in turn. */
+    private fun screenCalls(
+        tool: String,
+        vararg arguments: String,
+        overlay: Boolean = true,
+        block: (ScreenRun) -> Unit,
+    ) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            // Only the fixed fixture package gets the SDK overlay.
+            val target = if (overlay) installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+                else installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val results = mutableListOf<String>()
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    request.history.lastOrNull()?.let { results += it.result.error ?: it.result.value.toString() }
+                    if (results.size < arguments.size) {
+                        emit(ModelOutput.Call(ToolCall("call${results.size}", tool, arguments[results.size])))
+                    } else emit(ModelOutput.Text("done"))
+                    TokenUsage(1, 1)
+                }
+            }))
+            val names = if (overlay) setOf("read_fixture", "operate_fixture") else setOf("read_fixture")
+            if (overlay) {
+                UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            } else {
+                UiOperation.install(host, inquiry, "read_fixture", target, isTrustedTarget = { true })
+            }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Check the order", "fixture",
+                integrations = names, allowedApps = setOf(target.packageName),
+                targetApps = names.associateWith { target.packageName },
+                approvalTimeoutMillis = 10_000L, questionTimeoutMillis = 20_000L))
+            try {
+                block(ScreenRun(service, target, inquiry, task, results))
+            } finally {
+                if (task.state.value.result == null) {
+                    val cancelled = CoroutineScope(Dispatchers.Default).async { inquiry.cancel(task.id) }
+                    await { cancelled.isCompleted && task.state.value.result != null }
+                }
+                service.onDestroy()
+            }
+        }
+    }
+
     private val back = """{"action":"back","consequential":false}"""
+
+    private val explainedBack = """{"action":"back","consequential":false,"explanation":"Once more"}"""
+
+    private val explainedRead = """{"explanation":"Once more"}"""
 
     private fun clickNumber(number: Int) = """{"action":"click","number":$number,"consequential":false}"""
 
@@ -891,22 +1225,28 @@ class ConsentedObservationTest {
         }
 
         /** The User opens [screen] by hand while the next action is waiting for them. */
-        fun prepareAction(screen: String) {
+        fun prepareAction(screen: String, rows: List<String> = emptyList(), onClick: (String) -> Unit = {}) {
             click("Operate Logistics screen", "Prepare action")
             await { service.serviceInfo.eventTypes != 0 }
-            showWindow(service, target, screen)
+            showWindow(service, target, screen, rows = rows, onClick = onClick)
             await { overlayWindows().isNotEmpty() || task.state.value.result != null }
             if (overlayWindows().isNotEmpty()) exposeOverlayWindows(service)
         }
     }
 
     /** The model reads order B24 under a Task Grant and then proposes [actions] in turn. */
-    private fun backAfterARead(vararg actions: String, block: (BackRun) -> Unit) {
+    private fun backAfterARead(
+        vararg actions: String,
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+        rows: List<String> = emptyList(),
+        block: (BackRun) -> Unit,
+    ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            installHome(host)
             val results = mutableListOf<String>()
             val inquiry = Inquiry(host, mapOf("fixture" to {
                 ToolModelClient { request, emit ->
@@ -925,11 +1265,12 @@ class ConsentedObservationTest {
             inquiry.tools.hostUi.attach(host)
             val task = inquiry.submit(TaskRequest("Check the order", "fixture",
                 integrations = setOf("read_fixture", "operate_fixture"), allowedApps = setOf(target.packageName),
-                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName)))
+                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName),
+                approvalTimeoutMillis = approvalTimeoutMillis))
             try {
                 click("Read visible screen", "Prepare read")
                 await { service.serviceInfo.eventTypes != 0 }
-                showWindow(service, target, "Order B24")
+                showWindow(service, target, "Order B24", rows = rows)
                 await { overlayWindows().isNotEmpty() }
                 exposeOverlayWindows(service)
                 tapOverlay(service, "Grant for this task")
@@ -1149,16 +1490,7 @@ class ConsentedObservationTest {
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-            shadowOf(host.packageManager).addResolveInfoForIntent(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
-                ResolveInfo().apply {
-                    activityInfo = ActivityInfo().apply {
-                        packageName = homeApp.packageName
-                        name = homeApp.className
-                        applicationInfo = ApplicationInfo().apply { packageName = homeApp.packageName }
-                    }
-                },
-            )
+            installHome(host)
             val calls = AtomicInteger()
             val inquiry = Inquiry(host, mapOf("fixture" to {
                 ToolModelClient { request, emit ->
@@ -1226,6 +1558,19 @@ class ConsentedObservationTest {
                 service.onDestroy()
             }
         }
+    }
+
+    private fun installHome(host: Activity) {
+        shadowOf(host.packageManager).addResolveInfoForIntent(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+            ResolveInfo().apply {
+                activityInfo = ActivityInfo().apply {
+                    packageName = homeApp.packageName
+                    name = homeApp.className
+                    applicationInfo = ApplicationInfo().apply { packageName = homeApp.packageName }
+                }
+            },
+        )
     }
 
     private fun windowViews(): List<View> {
