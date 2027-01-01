@@ -1591,6 +1591,7 @@ class ConsentedObservationTest {
                 assertEquals(readsAtTransition, CountingWindow.reads)
                 assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), connection.globalActionsPerformed)
                 assertEquals(0, service.serviceInfo.eventTypes)
+                assertNull("Android 11 never widens a package filter again", service.serviceInfo.packageNames)
                 assertTrue(overlayWindows().isEmpty())
             } finally {
                 if (task.state.value.result == null) {
@@ -1773,6 +1774,7 @@ class ConsentedObservationTest {
                     "  1 Button: Held at depot [disabled]", result.text)
                 assertEquals(1, modelResults.get())
                 assertEquals(0, service.serviceInfo.eventTypes)
+                assertNull("Android 11 never widens a package filter again", service.serviceInfo.packageNames)
             } finally {
                 service.onDestroy()
             }

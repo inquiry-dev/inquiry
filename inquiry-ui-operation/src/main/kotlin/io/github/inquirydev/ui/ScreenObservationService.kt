@@ -189,7 +189,7 @@ class ScreenObservationService : AccessibilityService() {
         if (pending !== request) return
         pending = null
         request.signal.close()
-        if (connected === this) stopTransitionEvents(request.target.packageName)
+        if (connected === this) stopTransitionEvents()
     }
 
     /**
@@ -367,7 +367,7 @@ class ScreenObservationService : AccessibilityService() {
             try {
                 request.overlay?.close()
             } finally {
-                if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+                if (connected === this@ScreenObservationService) stopTransitionEvents()
             }
         }
     }.alsoForgetOnHandoff(interaction.taskId)
@@ -586,9 +586,9 @@ class ScreenObservationService : AccessibilityService() {
                     val deadline = SystemClock.uptimeMillis() + 3_000L
                     var previousTree = latest.tree
                     // After Back the Target App window can be gone before Android says what follows it.
-                    // A closing Target App can also stay listed without content, which otherwise counts as a
-                    // protected window.
-                    // Back from its home screen only closes it, so wait there before asking the User.
+                    // A closing Target App can also stay listed without content, which otherwise counts as
+                    // a protected window. Back from its home screen only closes it, so wait there before
+                    // asking the User.
                     val back = request.back
                     fun lost(seen: Observation) = back != null && (seen.status == "unexpected_screen" ||
                         back.fromFixtureHome && seen.withoutContent)
@@ -653,7 +653,7 @@ class ScreenObservationService : AccessibilityService() {
             try {
                 request.overlay?.close()
             } finally {
-                if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+                if (connected === this@ScreenObservationService) stopTransitionEvents()
             }
         }
     }.alsoForgetOnHandoff(interaction.taskId)
@@ -718,7 +718,7 @@ class ScreenObservationService : AccessibilityService() {
             }
         } finally {
             overlayRead = null
-            if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+            if (connected === this@ScreenObservationService) stopTransitionEvents()
         }
     }
 
@@ -985,12 +985,13 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun Observation.json() = Json.encodeToJsonElement(this).jsonObject
 
-    private fun stopTransitionEvents(targetPackage: String) {
+    /**
+     * Without event types the service hears nothing. It never names a package here: Android 11
+     * adds names to its filter but never removes them, so later reads would miss every other app.
+     */
+    private fun stopTransitionEvents() {
         val info = serviceInfo ?: return
-        serviceInfo = info.apply {
-            eventTypes = 0
-            packageNames = arrayOf(targetPackage)
-        }
+        serviceInfo = info.apply { eventTypes = 0 }
     }
 
     private fun deviceLocked(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
