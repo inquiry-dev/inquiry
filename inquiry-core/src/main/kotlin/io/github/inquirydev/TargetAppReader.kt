@@ -7,6 +7,13 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -155,8 +162,28 @@ internal class TargetAppReader(
                     underGrant(read, status("unavailable")) ?: status("rejected")
                 }
             } else {
-                val read = withTimeoutOrNull(30_000) { awaitRead() } ?: return status("unavailable")
-                val screen = underGrant(read, CheckedTargetAppScreen(status("unavailable"))) ?: return status("rejected")
+                var expired = false
+                val screen = try {
+                    // The reader may keep listening until this scope ends, so that arrival, the
+                    // Grant check and the read share one watch for app switches.
+                    coroutineScope {
+                        val reading = this
+                        // 30 seconds for arrival and settling only.
+                        val deadline = launch {
+                            delay(30_000)
+                            expired = true
+                            reading.cancel()
+                        }
+                        val read = awaitRead()
+                        deadline.cancel()
+                        if (read == null) return@coroutineScope status("unavailable").let(::CheckedTargetAppScreen)
+                        underGrant(read, CheckedTargetAppScreen(status("unavailable")))
+                    }
+                } catch (cancelled: CancellationException) {
+                    if (!expired) throw cancelled
+                    currentCoroutineContext().ensureActive()
+                    return status("unavailable")
+                } ?: return status("rejected")
                 if (screenshot && (screen.observation["status"] as? JsonPrimitive)?.content == "screenshot_observed") {
                     coroutineContext[ScreenAttachment]?.image = screen.image
                 }
