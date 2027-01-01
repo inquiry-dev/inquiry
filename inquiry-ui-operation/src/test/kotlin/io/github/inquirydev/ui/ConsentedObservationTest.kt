@@ -813,13 +813,8 @@ class ConsentedObservationTest {
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun backFromAScreenTheModelHasNotReadIsRefusedBeforeApprovalUntilItReadsAgain() =
-        backAfterARead(backs = 2) { run ->
-            fun approvalAsked() = overlayWindows().flatMap(::labels).any { it.text == "Approve action" }
-            repeat(2) { attempt ->
-                run.prepareBack(screen = "Order D42")
-                await { run.results.size > attempt || approvalAsked() }
-                assertFalse("no approval may be asked for a stale Back", approvalAsked())
-            }
+        backAfterARead(back, back) { run ->
+            repeat(2) { run.refusedOn("Order D42") }
             await { run.task.state.value.result != null }
             assertEquals(2, run.results.size)
             run.results.forEach { assertStaleBack(it) }
@@ -829,27 +824,48 @@ class ConsentedObservationTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun backIsCheckedAgainWhenItIsDispatched() = backAfterARead { run ->
-        run.prepareBack(screen = "Order B24")
+    fun backIsCheckedAgainWhenItIsDispatchedAndStaysRefusedUntilTheModelReadsAgain() = backAfterARead(back, back) { run ->
+        run.prepareAction(screen = "Order B24")
         await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
         showWindow(run.service, run.target, "Order D42", sendEvent = false)
         exposeOverlayWindows(run.service)
         tapOverlay(run.service, "Approve action")
+        await { run.results.size == 1 }
+        run.refusedOn("Order D42")
         await { run.task.state.value.result != null }
-        assertStaleBack(run.results.single())
+        assertEquals(2, run.results.size)
+        run.results.forEach { assertStaleBack(it) }
         assertEquals(emptyList<Int>(), run.globalActions())
     }
 
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun backFromTheScreenTheModelReadIsDispatched() = backAfterARead { run ->
-        run.prepareBack(screen = "Order B24")
+    fun backAfterARefusedNumberIsRefusedUntilTheModelReadsAgain() =
+        backAfterARead(clickNumber(1), clickNumber(99), back) { run ->
+            repeat(3) { run.refusedOn("Order D42") }
+            await { run.task.state.value.result != null }
+            assertEquals(3, run.results.size)
+            assertTrue(run.results[0], run.results[0].contains("\"stale_number\""))
+            assertTrue(run.results[1], run.results[1].contains("number_not_in_latest_tree"))
+            assertStaleBack(run.results[2])
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backFromTheScreenTheModelReadIsDispatched() = backAfterARead(back) { run ->
+        run.prepareAction(screen = "Order B24")
         await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
         tapOverlay(run.service, "Approve action")
         await { run.globalActions().isNotEmpty() }
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
     }
+
+    private val back = """{"action":"back","consequential":false}"""
+
+    private fun clickNumber(number: Int) = """{"action":"click","number":$number,"consequential":false}"""
 
     private fun assertStaleBack(result: String) {
         assertTrue(result, result.contains("\"stale_number\""))
@@ -865,8 +881,17 @@ class ConsentedObservationTest {
     ) {
         fun globalActions() = (shadowOf(service) as ServiceConnection).globalActionsPerformed
 
-        /** The User opens [screen] by hand while the next Back is waiting for them. */
-        fun prepareBack(screen: String) {
+        /** The next action meets [screen], which the model has not read, and no approval is asked. */
+        fun refusedOn(screen: String) {
+            fun approvalAsked() = overlayWindows().flatMap(::labels).any { it.text == "Approve action" }
+            val before = results.size
+            prepareAction(screen)
+            await { results.size > before || approvalAsked() }
+            assertFalse("no approval may be asked on an unread screen", approvalAsked())
+        }
+
+        /** The User opens [screen] by hand while the next action is waiting for them. */
+        fun prepareAction(screen: String) {
             click("Operate Logistics screen", "Prepare action")
             await { service.serviceInfo.eventTypes != 0 }
             showWindow(service, target, screen)
@@ -875,8 +900,8 @@ class ConsentedObservationTest {
         }
     }
 
-    /** The model reads order B24 under a Task Grant and then proposes Back [backs] times. */
-    private fun backAfterARead(backs: Int = 1, block: (BackRun) -> Unit) {
+    /** The model reads order B24 under a Task Grant and then proposes [actions] in turn. */
+    private fun backAfterARead(vararg actions: String, block: (BackRun) -> Unit) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
@@ -889,8 +914,8 @@ class ConsentedObservationTest {
                     if (previous?.call?.name == "operate_fixture") results += previous.result.value.toString()
                     when {
                         previous == null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture", "{}")))
-                        results.size < backs -> emit(ModelOutput.Call(ToolCall("back${results.size}",
-                            "operate_fixture", """{"action":"back","consequential":false}""")))
+                        results.size < actions.size -> emit(ModelOutput.Call(ToolCall("act${results.size}",
+                            "operate_fixture", actions[results.size])))
                         else -> emit(ModelOutput.Text("done"))
                     }
                     TokenUsage(1, 1)
