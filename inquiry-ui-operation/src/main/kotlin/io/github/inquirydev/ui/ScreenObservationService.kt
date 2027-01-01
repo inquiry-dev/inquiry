@@ -476,9 +476,9 @@ class ScreenObservationService : AccessibilityService() {
             val addressedNumbers = listOfNotNull(actionNumber, submitNumber)
             val recorded = modelSnapshots.recorded(interaction.taskId)
             // Back names no number, so the whole screen must still be the one the model last read.
-            // With no recorded snapshot (before a first read, after a handoff or a restart) there is nothing to compare,
-            // and the User approves Back against the live screen. The dispatch check below compares
-            // with [before], so it also holds the screen to that snapshot.
+            // With no recorded snapshot (before a first read, after a handoff or a restart) there is
+            // nothing to compare, and the User approves Back against the live screen. The dispatch
+            // check below compares with [before], so it also holds the screen to that snapshot.
             if (action.kind == UiActionKind.Back && recorded != null &&
                 ScreenActions.isWholeSnapshotStale(recorded, before.entries)
             ) {
@@ -586,11 +586,12 @@ class ScreenObservationService : AccessibilityService() {
                     val deadline = SystemClock.uptimeMillis() + 3_000L
                     var previousTree = latest.tree
                     // After Back the Target App window can be gone before Android says what follows it.
-                    // A closing Target App can also stay listed without content, like a protected window.
+                    // A closing Target App can also stay listed without content, which otherwise counts as a
+                    // protected window.
                     // Back from its home screen only closes it, so wait there before asking the User.
                     val back = request.back
                     fun lost(seen: Observation) = back != null && (seen.status == "unexpected_screen" ||
-                        back.fromFixtureHome && seen.reason == "protected_window")
+                        back.fromFixtureHome && seen.withoutContent)
                     var lost = lost(latest)
                     while ((latest.status == "observed" || lost) && SystemClock.uptimeMillis() < deadline) {
                         if (!request.waitForReadback(200)) return@act stopped(true, accepted)
@@ -1006,7 +1007,7 @@ class ScreenObservationService : AccessibilityService() {
             val result = withTargetWindow(windowId, overlay) { window ->
                 val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
                 if (root == null) {
-                    Observation("waiting_for_user", "protected_window", targetPackage)
+                    Observation("waiting_for_user", "protected_window", targetPackage, withoutContent = true)
                 } else AndroidNode(root, targetPackage, windowId).use {
                     val app = packageManager.getApplicationInfo(targetPackage, 0)
                     VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString(), forScreenshot, operation)

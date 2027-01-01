@@ -593,6 +593,21 @@ class ConsentedObservationTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackFromTheDetailToAWindowWithoutContentIsHandedOverAtOnce() =
+        checkBack("protected_window", fromHome = false, emptyMillis = 600) { _, _ -> }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackBehindASystemWindowIsHandedOverAtOnce() =
+        checkBack("protected_window", landsOnHome = true, emptyMillis = 600, covered = true) { _, service ->
+            windowsChanged(service)
+            sendTransition(service, homeApp, 4)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun approvedBackWaitsForHomeToAnnounceItself() = checkBack(landsOnHome = true) { _, service ->
         windowsChanged(service)
         Handler(Looper.getMainLooper()).postDelayed({ sendTransition(service, homeApp, 4) }, 600)
@@ -1500,6 +1515,8 @@ class ConsentedObservationTest {
         landsOnHome: Boolean = false,
         /** How long the Logistics window stays listed without content after Back. */
         emptyMillis: Long = 0,
+        /** Whether a system window covers Logistics during that time. */
+        covered: Boolean = false,
         transition: (ComponentName, AccessibilityService) -> Unit,
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
@@ -1544,7 +1561,7 @@ class ConsentedObservationTest {
                     }
                     if (emptyMillis == 0L) leave() else {
                         showWindow(service, target, "", includeTree = false, sendEvent = false)
-                        exposeOverlayWindows(service)
+                        exposeOverlayWindows(service, covered)
                         Handler(Looper.getMainLooper()).postDelayed(::leave, emptyMillis)
                     }
                 }
@@ -1668,7 +1685,7 @@ class ConsentedObservationTest {
         canvas.restore()
     }
 
-    private fun exposeOverlayWindows(service: AccessibilityService) {
+    private fun exposeOverlayWindows(service: AccessibilityService, covered: Boolean = false) {
         val accessibility = shadowOf(service)
         val panels = overlayWindows().map { it.layoutParams as WindowManager.LayoutParams }
         val target = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
@@ -1684,7 +1701,14 @@ class ConsentedObservationTest {
                     setBoundsInScreen(Rect(params.x, params.y, params.x + params.width, params.y + params.height))
                 }
             }
-        })
+        } + listOfNotNull(if (covered) AccessibilityWindowInfo.obtain().also { window ->
+            shadowOf(window).apply {
+                setId(30)
+                setType(AccessibilityWindowInfo.TYPE_SYSTEM)
+                setLayer(30)
+                setBoundsInScreen(Rect(0, 0, 400, 800))
+            }
+        } else null))
     }
 
     @Test fun readsCurrentContentAndHandsOffNeutralIdSensitiveScreensThroughThePublicSdk() {

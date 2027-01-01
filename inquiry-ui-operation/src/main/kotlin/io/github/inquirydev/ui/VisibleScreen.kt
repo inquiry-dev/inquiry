@@ -44,6 +44,8 @@ internal data class Observation(
     @Transient val entries: List<ScreenEntry> = emptyList(),
     @Transient val markers: List<ScreenMarker> = emptyList(),
     @Transient val imageOnly: Boolean = false,
+    /** The Target App window is listed, but Android gives no content for it. */
+    @Transient val withoutContent: Boolean = false,
 )
 
 internal object VisibleScreen {
