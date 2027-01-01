@@ -488,15 +488,14 @@ class ScreenObservationService : AccessibilityService() {
             val actionNumber = action.number
             val submitNumber = action.submitNumber
             val before = observe(target, request.windowId, overlay)
+            // An action refused before it runs keeps the snapshot the model last read, so that no
+            // later action can pass as if nothing had been read. Only a handoff to the User drops it.
             if (before.status != "observed") {
-                modelSnapshots.invalidate(interaction.taskId)
+                if (before.status == "waiting_for_user") modelSnapshots.invalidate(interaction.taskId)
                 return@withContext nonObserved(before)
             }
             val preview = ScreenActions.preview(before.entries, action, extraConsequentialKeywords)
-                ?: run {
-                    modelSnapshots.invalidate(interaction.taskId)
-                    return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
-                }
+                ?: return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
             // Both addresses (target and submit) must be known in the current Task's fresh
             // model-visible snapshot and still match the fresh tree. A missing prior number,
             // another Task's snapshot, or approval from an earlier snapshot is never accepted.
@@ -505,8 +504,7 @@ class ScreenObservationService : AccessibilityService() {
             // Back names no number, so the whole screen must still be the one the model last read.
             // With no recorded snapshot (after a handoff or a restart) there is nothing to compare,
             // and the User approves Back against the live screen. The dispatch check below compares
-            // with [before], so it also holds the screen to that snapshot. A refused Back keeps
-            // the snapshot, so a repeated Back is refused too until the model reads again.
+            // with [before], so it also holds the screen to that snapshot.
             if (action.kind == UiActionKind.Back && recorded != null &&
                 ScreenActions.isWholeSnapshotStale(recorded, before.entries)
             ) {
@@ -522,7 +520,6 @@ class ScreenObservationService : AccessibilityService() {
                         ScreenActions.isStale(recorded!!.first { it.number == n }, before.entries, n)
                     }
                 if (stale) {
-                    modelSnapshots.invalidate(interaction.taskId)
                     return@withContext result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
                 }
             }
@@ -532,11 +529,9 @@ class ScreenObservationService : AccessibilityService() {
             if (!approved) return@withContext noReply()
             guardedAct act@{
                 val owner = currentCoroutineContext().job
-                fun stale(executed: Boolean = false): JsonObject {
-                    modelSnapshots.invalidate(interaction.taskId)
-                    return result("stale_number", changed = true, reason = "screen_changed_reread",
+                fun stale(executed: Boolean = false): JsonObject =
+                    result("stale_number", changed = true, reason = "screen_changed_reread",
                         accepted = false, executed = executed, preview = preview)
-                }
                 fun stopped(executed: Boolean, accepted: Boolean): JsonObject {
                     modelSnapshots.invalidate(interaction.taskId)
                     return result("waiting_for_user", reason = request.reason ?: "unexpected_window",
@@ -571,7 +566,7 @@ class ScreenObservationService : AccessibilityService() {
                     }
                     val pre = observe(target, request.windowId, overlay, operation = operation)
                     if (pre.status != "observed") {
-                        modelSnapshots.invalidate(interaction.taskId)
+                        if (pre.status == "waiting_for_user") modelSnapshots.invalidate(interaction.taskId)
                         return@act nonObserved(pre)
                     }
                     if (request.reason != null) return@act stopped(false, false)
