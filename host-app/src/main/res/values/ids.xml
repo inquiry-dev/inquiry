@@ -1,0 +1,29 @@
+<resources>
+    <item type="id" name="note_date" />
+    <item type="id" name="note_text" />
+    <item type="id" name="save_note" />
+    <item type="id" name="notes" />
+    <item type="id" name="find_meetings" />
+    <item type="id" name="summarize_meetings" />
+    <item type="id" name="create_weekly_pdf" />
+    <item type="id" name="follow_up" />
+    <item type="id" name="previous_reply" />
+    <item type="id" name="instruction" />
+    <item type="id" name="submit" />
+    <item type="id" name="forget_edit" />
+    <item type="id" name="approval_demo" />
+    <item type="id" name="question_demo" />
+    <item type="id" name="question" />
+    <item type="id" name="answer" />
+    <item type="id" name="send_answer" />
+    <item type="id" name="progress" />
+    <item type="id" name="reply" />
+    <item type="id" name="result" />
+    <item type="id" name="background_review" />
+    <item type="id" name="cancel_review" />
+    <item type="id" name="offline_review" />
+    <item type="id" name="restore_network" />
+    <item type="id" name="resume_review" />
+    <item type="id" name="model_selection" />
+    <item type="id" name="model_availability" />
+</resources>

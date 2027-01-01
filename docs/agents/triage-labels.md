@@ -1,6 +1,6 @@
 # Triage Labels
 
-The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in this project's issue tracker. The same labels exist in both `inquiry-dev/inquiry` (public, external reports) and `inquiry-dev/inquiry-planning` (private); see `docs/agents/issue-tracker.md` for which repo holds what.
+The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in this project's issue tracker.
 
 | Label in mattpocock/skills | Label in our tracker | Meaning                                  |
 | -------------------------- | -------------------- | ---------------------------------------- |

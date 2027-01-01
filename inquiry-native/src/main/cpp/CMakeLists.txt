@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(inquiry LANGUAGES C)
+
+add_library(inquiry SHARED inquiry.c inquiry_task.c)
+target_compile_features(inquiry PRIVATE c_std_11)
+target_compile_definitions(inquiry PRIVATE INQUIRY_EXPORTS)
+target_include_directories(inquiry PUBLIC include)
+set_target_properties(inquiry PROPERTIES C_VISIBILITY_PRESET hidden)
+if(ANDROID)
+    target_link_options(inquiry PRIVATE "-Wl,-z,max-page-size=16384")
+    # Prefab publishes the linked library as is. Debug information records build-machine paths.
+    target_link_options(inquiry PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")
+else()
+    find_package(JNI REQUIRED COMPONENTS JVM)
+    target_include_directories(inquiry PUBLIC ${JNI_INCLUDE_DIRS})
+endif()

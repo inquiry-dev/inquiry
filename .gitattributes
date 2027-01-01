@@ -1,0 +1,4 @@
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+*.jar binary
+host-app/src/core/assets/inquiry-sample.pdf binary
