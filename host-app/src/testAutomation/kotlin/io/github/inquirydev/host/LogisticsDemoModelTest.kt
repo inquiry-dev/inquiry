@@ -498,6 +498,18 @@ class LogisticsDemoModelTest {
     }
 
     @Test
+    fun aBackFromTheDetailThatNeverRanIsNotReportedAsAMissingList() {
+        for ((status, word) in listOf("cancelled" to "was cancelled", "rejected" to "was declined by the User")) {
+            val out = nextOutput(completeHistoryUpToSearch() + detailClick() +
+                backExchange(returnResult(status, tree = null), id = "t5-detail-back"))
+            val text = (out as ModelOutput.Text).text
+            assertTrue(text, text.contains("B24, D42"))
+            assertTrue(text, text.contains("Back to the orders list $word"))
+            assertFalse(text, text.contains("did not show the orders list"))
+        }
+    }
+
+    @Test
     fun noSecondBackOnSensitiveOrWrongPackageHomeTreeAfterFirstBack() {
         val sensitive = """
             Inquiry Logistics (dev.inquiry.logistics)

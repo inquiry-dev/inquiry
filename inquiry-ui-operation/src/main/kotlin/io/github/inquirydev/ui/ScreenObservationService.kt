@@ -476,7 +476,7 @@ class ScreenObservationService : AccessibilityService() {
             val addressedNumbers = listOfNotNull(actionNumber, submitNumber)
             val recorded = modelSnapshots.recorded(interaction.taskId)
             // Back names no number, so the whole screen must still be the one the model last read.
-            // With no recorded snapshot (after a handoff or a restart) there is nothing to compare,
+            // With no recorded snapshot (before a first read, after a handoff or a restart) there is nothing to compare,
             // and the User approves Back against the live screen. The dispatch check below compares
             // with [before], so it also holds the screen to that snapshot.
             if (action.kind == UiActionKind.Back && recorded != null &&
@@ -586,8 +586,12 @@ class ScreenObservationService : AccessibilityService() {
                     val deadline = SystemClock.uptimeMillis() + 3_000L
                     var previousTree = latest.tree
                     // After Back the Target App window can be gone before Android says what follows it.
+                    // A closing Target App can also stay listed without content, like a protected window.
+                    // Back from its home screen only closes it, so wait there before asking the User.
                     val back = request.back
-                    var lost = back != null && latest.status == "unexpected_screen"
+                    fun lost(seen: Observation) = back != null && (seen.status == "unexpected_screen" ||
+                        back.fromFixtureHome && seen.reason == "protected_window")
+                    var lost = lost(latest)
                     while ((latest.status == "observed" || lost) && SystemClock.uptimeMillis() < deadline) {
                         if (!request.waitForReadback(200)) return@act stopped(true, accepted)
                         // Leaving for Home or returning to the Host ends this action. Neither tree
@@ -610,7 +614,7 @@ class ScreenObservationService : AccessibilityService() {
                         }
                         if (back?.windowId != null) continue
                         val next = observe(target, request.windowId, overlay)
-                        lost = back != null && next.status == "unexpected_screen"
+                        lost = lost(next)
                         latest = next
                         // A tree read just after Back can still be the screen that is leaving.
                         if (next.tree != null && next.tree == previousTree &&
@@ -619,7 +623,7 @@ class ScreenObservationService : AccessibilityService() {
                         previousTree = next.tree
                     }
                     // A new window that Android never identified is not a known destination.
-                    if (back?.windowId != null || lost) {
+                    if (back?.windowId != null || lost && latest.status == "unexpected_screen") {
                         request.stop("unexpected_window")
                         return@act stopped(true, accepted)
                     }
@@ -654,7 +658,7 @@ class ScreenObservationService : AccessibilityService() {
     }.alsoForgetOnHandoff(interaction.taskId)
 
     /**
-     * The one place an overlay read or action forgets the screen the model last read: when it
+     * The outcome of an overlay read or action forgets the screen the model last read only when it
      * hands over to the User. Every other outcome (a refusal, an action that ran but could not
      * be read back, Back to Home or the Host) keeps it, so that Back is never approved as if the
      * model had read nothing. A kept snapshot authorizes nothing by itself: numbered actions and
