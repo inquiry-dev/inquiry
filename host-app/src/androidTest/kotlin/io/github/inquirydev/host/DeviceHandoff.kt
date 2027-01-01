@@ -7,7 +7,11 @@ import android.content.Intent
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.inquirydev.TaskHandle
+import io.github.inquirydev.TaskResult
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertTrue
 
 /** Screen helpers for tests that hand data to the receiver in the separately installed test APK. */
@@ -87,6 +91,14 @@ internal fun screenTexts(app: String = host.packageName): List<String> {
 internal fun back() {
     instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
 }
+
+internal fun openApproval() {
+    click("Grant access")
+    click("Switch apps")
+    nodeContaining("Data Transfer Approval")
+}
+
+internal fun TaskHandle.finished(): TaskResult = runBlocking { withTimeout(WAIT_MILLIS) { awaitResult() } }
 
 /** Leaves the receiver once it is on screen. Back sent earlier would reach the Host App instead. */
 internal fun closeReceiver(marker: String) {

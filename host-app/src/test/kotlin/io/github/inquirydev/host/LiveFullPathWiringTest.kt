@@ -146,6 +146,9 @@ class LiveFullPathWiringTest {
             "B24 and D42 haven't been delivered yet." to emptyList(),
             "B24 and D42 haven’t been delivered." to emptyList(),
             "The not-delivered orders are B24 and D42. Neither is marked \"Delivered\"." to emptyList(),
+            "B24 and D42 remain after excluding delivered orders." to emptyList(),
+            "The delivered orders are B24 and D42." to
+                listOf("B24", "D42").map { "reply reports an undelivered order as delivered: $it" },
         )) FakeServer().use { server ->
             orderActions.forEach { server.enqueueSse(toolCallSse(OPERATE, it)) }
             server.enqueueSse(textSse(reply))

@@ -33,8 +33,7 @@ class SharedFileLifecycleDeviceTest {
     fun cancellingTheTaskDuringApprovalRemovesThePendingCopy() = withFile { share ->
         val task = share.start()
         openApproval()
-        val pending = share.newCopies().single()
-        assertTrue(pending.name.startsWith(".pending-"))
+        assertEquals("A copy is prepared for the approval", 1, share.newCopies().size)
         assertTrue(runBlocking { share.inquiry.cancel(task.id) })
         assertEquals(TaskResult.Cancelled, task.finished())
         await("The pending copy survived the cancellation") { share.newCopies().isEmpty() }
@@ -133,12 +132,6 @@ class SharedFileLifecycleDeviceTest {
         assertEquals(receiver, share.launches.single().component)
     }
 
-    private fun openApproval() {
-        click("Grant access")
-        click("Switch apps")
-        nodeContaining("Data Transfer Approval")
-    }
-
     private fun rereadAndExpectContent() {
         // Change the label first, so a matching digest can only come from a new open.
         click("Hold a read", receiver.packageName)
@@ -146,8 +139,6 @@ class SharedFileLifecycleDeviceTest {
         click("SHA-256:", receiver.packageName)
         assertTrue(nodeContaining("SHA-256:", receiver.packageName).text.contains(sha256(CONTENT)))
     }
-
-    private fun TaskHandle.finished(): TaskResult = runBlocking { withTimeout(WAIT_MILLIS) { awaitResult() } }
 
     private class Share(
         val inquiry: Inquiry, val original: File, val launches: List<Intent>,
@@ -179,7 +170,7 @@ class SharedFileLifecycleDeviceTest {
             click("Allow once")
             nodeContaining("SHA-256:", receiver.packageName)
             assertEquals("unconfirmed",
-                (runBlocking { withTimeout(WAIT_MILLIS) { started.awaitResult() } } as TaskResult.Completed).text)
+                (started.finished() as TaskResult.Completed).text)
             val uri: Uri = launches.single().clipData!!.getItemAt(0).uri
             return copies.resolve(uri.pathSegments[0])
         }

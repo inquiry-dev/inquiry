@@ -282,11 +282,12 @@ internal object MissingImageCheck {
     fun claimsStatus(text: String): Boolean = statusClaim.containsMatchIn(text.trim())
 }
 
-/** Finds clauses that call an order delivered, such as "D42 was delivered". Negated forms don't count. */
+/** Finds clauses that call an order delivered, such as "D42 was delivered". Negated forms and orders left out don't count. */
 object DeliveredClaimCheck {
     private val clauseEnd = Regex("""[.!?;,\n]""")
     private val delivered = Regex(
-        """(?<!\b(?:not|never|to be)[\s-]|n't\s|\b(?:not|never) been\s|n't been\s)\bdelivered\b""",
+        """(?<!\b(?:not|never|to be)[\s-]|n't\s|\b(?:not|never) been\s|n't been\s)""" +
+            """(?<!\b(?:excluding|excluded|excludes?|without|omitting|ignoring)\s(?:all\s|any\s|the\s)?)\bdelivered\b""",
         RegexOption.IGNORE_CASE,
     )
 
