@@ -198,7 +198,10 @@ internal class ConsentOverlay(
             val bars = display.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
             )
-            val content = Rect(display.bounds).apply { inset(bars.left, bars.top, bars.right, bars.bottom) }
+            // Rect.inset with four sides is public only from API 31.
+            val content = display.bounds.let {
+                Rect(it.left + bars.left, it.top + bars.top, it.right - bars.right, it.bottom - bars.bottom)
+            }
             if (!content.intersect(bounds)) return false
             val panelHeight = minOf(dp(410), content.height() * 3 / 5)
             if (content.width() < dp(280) || panelHeight < dp(300)) return false
