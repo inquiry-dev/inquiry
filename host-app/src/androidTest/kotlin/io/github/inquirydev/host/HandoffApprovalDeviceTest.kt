@@ -25,7 +25,6 @@ import io.github.inquirydev.ToolCall
 import io.github.inquirydev.ToolModelClient
 import io.github.inquirydev.ToolResult
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -283,15 +282,7 @@ class HandoffApprovalDeviceTest {
         }
     }
 
-    private fun openApproval() {
-        click("Grant access")
-        click("Switch apps")
-        nodeContaining("Data Transfer Approval")
-    }
-
     private fun shareCall() = ToolCall("share", "share_text", """{"text":"Draft"}""")
-
-    private fun TaskHandle.finished(): TaskResult = runBlocking { withTimeout(WAIT_MILLIS) { awaitResult() } }
 
     /** Presses the middle of [node] through the system input pipeline, moving once with [moveFlags]. */
     private fun tap(node: AccessibilityNodeInfo, moveFlags: Int) {
