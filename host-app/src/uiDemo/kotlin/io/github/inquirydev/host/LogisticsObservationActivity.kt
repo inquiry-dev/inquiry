@@ -443,8 +443,8 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
         filtered != null && searched -> filtered.undelivered
         else -> null
     }
-    // Backs on the way out. A read directly after one means it never ran (refused as stale, or
-    // interrupted before dispatch). The status of an older exchange is omitted; its call is not.
+    // Backs on the way out. A read directly after one means it was refused as stale and never ran.
+    // The status of an older exchange is omitted; its call is not.
     val wayOut = history.indices.filter { actionOf(history[it]) == "back" && history[it].call.id !in detailBacks }
     val returnBacks = wayOut.count { history.getOrNull(it + 1)?.call?.name != READ_LOGISTICS_SCREEN }
     val last = history.lastOrNull()

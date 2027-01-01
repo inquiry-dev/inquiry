@@ -467,6 +467,7 @@ class LogisticsActorOverlayTest {
     fun continueWithoutArrivalAsksAgainAfterThirtySeconds() = awaitingAction("open_app") {
         pauseUnderAGrant()
         val first = continueFromTheHost()
+        assertStillWaiting()
         pass(25_000)
         assertStillWaiting()
         pass(6_000)
@@ -560,6 +561,8 @@ class LogisticsActorOverlayTest {
         inquiry.tools.hostUi.attach(host)
         click("Screen reading paused", "Continue")
         inquiry.tools.hostUi.detach(host)
+        // The wait starts after background work. Time that passes before it counts for nothing.
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationConsent }
         return prompt
     }
 
