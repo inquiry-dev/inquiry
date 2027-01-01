@@ -94,6 +94,8 @@ class ScreenObservationService : AccessibilityService() {
                     request.arrival = target
                     request.signal.trySend(target)
                 } else if (arrival.windowId != event.windowId) request.end("unexpected_window")
+            arrival != null && !request.settled && source in request.transitionPackages &&
+                inFront(arrival.windowId) -> request.mayHaveLeft = true
             // Before arrival the User is still on the way. Afterwards any other app ends the
             // read, even if the User comes straight back. As for an overlay read, only the
             // Target App's own package stays exempt: its starting window and dialogs.
@@ -163,7 +165,8 @@ class ScreenObservationService : AccessibilityService() {
     private suspend fun awaitTransition(target: ComponentName, reading: Job, freshEvent: Boolean = false): Transition? =
         withContext(Dispatchers.Main.immediate) {
             if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) return@withContext null
-            val request = PendingRead(target, if (freshEvent) SystemClock.uptimeMillis() else 0L)
+            val request = PendingRead(target, if (freshEvent) SystemClock.uptimeMillis() else 0L,
+                transitionPackages())
             pending = request
             // Covers refusal, cancellation and failure between arrival and the guarded callback.
             reading.invokeOnCompletion { release(request) }
@@ -189,7 +192,7 @@ class ScreenObservationService : AccessibilityService() {
         if (pending !== request) return
         pending = null
         request.signal.close()
-        if (connected === this) stopTransitionEvents(request.target.packageName)
+        if (connected === this) stopTransitionEvents()
     }
 
     /**
@@ -200,7 +203,9 @@ class ScreenObservationService : AccessibilityService() {
         var protected: Transition.Protected? = null
         stillBounds({ protected == null && request.ended == null }) {
             try {
-                withTargetWindow(arrival.windowId) { window -> Rect().also(window::getBoundsInScreen) }
+                withTargetWindow(arrival.windowId) { window -> Rect().also(window::getBoundsInScreen) }.also {
+                    if (it == null && request.mayHaveLeft) request.end("unexpected_window")
+                }
             } catch (failure: ProtectedWindow) {
                 protected = Transition.Protected(failure.reason)
                 null
@@ -208,6 +213,7 @@ class ScreenObservationService : AccessibilityService() {
                 null
             }
         }
+        request.settled = true
         return request.ended?.let(Transition::Protected) ?: protected ?: arrival
     }
 
@@ -367,7 +373,7 @@ class ScreenObservationService : AccessibilityService() {
             try {
                 request.overlay?.close()
             } finally {
-                if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+                if (connected === this@ScreenObservationService) stopTransitionEvents()
             }
         }
     }.alsoForgetOnHandoff(interaction.taskId)
@@ -476,9 +482,9 @@ class ScreenObservationService : AccessibilityService() {
             val addressedNumbers = listOfNotNull(actionNumber, submitNumber)
             val recorded = modelSnapshots.recorded(interaction.taskId)
             // Back names no number, so the whole screen must still be the one the model last read.
-            // With no recorded snapshot (before a first read, after a handoff or a restart) there is nothing to compare,
-            // and the User approves Back against the live screen. The dispatch check below compares
-            // with [before], so it also holds the screen to that snapshot.
+            // With no recorded snapshot (before a first read, after a handoff or a restart) there is
+            // nothing to compare, and the User approves Back against the live screen. The dispatch
+            // check below compares with [before], so it also holds the screen to that snapshot.
             if (action.kind == UiActionKind.Back && recorded != null &&
                 ScreenActions.isWholeSnapshotStale(recorded, before.entries)
             ) {
@@ -586,11 +592,12 @@ class ScreenObservationService : AccessibilityService() {
                     val deadline = SystemClock.uptimeMillis() + 3_000L
                     var previousTree = latest.tree
                     // After Back the Target App window can be gone before Android says what follows it.
-                    // A closing Target App can also stay listed without content, like a protected window.
-                    // Back from its home screen only closes it, so wait there before asking the User.
+                    // A closing Target App can also stay listed without content, which otherwise counts as
+                    // a protected window. Back from its home screen only closes it, so wait there before
+                    // asking the User.
                     val back = request.back
                     fun lost(seen: Observation) = back != null && (seen.status == "unexpected_screen" ||
-                        back.fromFixtureHome && seen.reason == "protected_window")
+                        back.fromFixtureHome && seen.withoutContent)
                     var lost = lost(latest)
                     while ((latest.status == "observed" || lost) && SystemClock.uptimeMillis() < deadline) {
                         if (!request.waitForReadback(200)) return@act stopped(true, accepted)
@@ -652,7 +659,7 @@ class ScreenObservationService : AccessibilityService() {
             try {
                 request.overlay?.close()
             } finally {
-                if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+                if (connected === this@ScreenObservationService) stopTransitionEvents()
             }
         }
     }.alsoForgetOnHandoff(interaction.taskId)
@@ -717,7 +724,7 @@ class ScreenObservationService : AccessibilityService() {
             }
         } finally {
             overlayRead = null
-            if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+            if (connected === this@ScreenObservationService) stopTransitionEvents()
         }
     }
 
@@ -813,7 +820,9 @@ class ScreenObservationService : AccessibilityService() {
      * done moving. Only the announced window ID is waited for, and only for a short time.
      */
     private suspend fun settledTargetBounds(request: OverlayRead): Rect? =
-        stillBounds({ request.reason == null }) { targetBounds(request) }
+        stillBounds({ request.reason == null }) {
+            targetBounds(request).also { if (it == null && request.mayHaveLeft) request.stop("unexpected_window") }
+        }
 
     private suspend fun stillBounds(wanted: () -> Boolean, current: () -> Rect?): Rect? = withTimeoutOrNull(10_000) {
         var last: Rect? = null
@@ -911,6 +920,8 @@ class ScreenObservationService : AccessibilityService() {
                 // The target's starting window can be announced before or after its activity.
                 // Until the overlay is placed, only the arrived window becoming focused decides.
                 !request.placed && source == request.target.packageName -> Unit
+                !request.placed && source in request.transitionPackages && targetBounds(request) != null ->
+                    request.mayHaveLeft = true
                 // A panel that was taken down to be placed again can be announced late.
                 !request.placed && source == packageName && request.retired?.announces(name) == true -> Unit
                 source == packageName && isOwnOverlayEvent(request, name, event.windowId) -> Unit
@@ -937,6 +948,12 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun sameWindow(request: OverlayRead): Boolean =
         request.reason == null && request.bounds != null && targetBounds(request) == request.bounds
+
+    private fun inFront(windowId: Int): Boolean = try {
+        withTargetWindow(windowId) { true } == true
+    } catch (_: RuntimeException) {
+        false
+    }
 
     private fun targetBounds(request: OverlayRead, id: Int = request.windowId): Rect? = try {
         withTargetWindow(id, request.overlay) { window -> Rect().also(window::getBoundsInScreen) }
@@ -984,12 +1001,13 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun Observation.json() = Json.encodeToJsonElement(this).jsonObject
 
-    private fun stopTransitionEvents(targetPackage: String) {
+    /**
+     * Without event types the service hears nothing. It never names a package here: Android 11
+     * adds names to its filter but never removes them, so later reads would miss every other app.
+     */
+    private fun stopTransitionEvents() {
         val info = serviceInfo ?: return
-        serviceInfo = info.apply {
-            eventTypes = 0
-            packageNames = arrayOf(targetPackage)
-        }
+        serviceInfo = info.apply { eventTypes = 0 }
     }
 
     private fun deviceLocked(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
@@ -1006,7 +1024,7 @@ class ScreenObservationService : AccessibilityService() {
             val result = withTargetWindow(windowId, overlay) { window ->
                 val root = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
                 if (root == null) {
-                    Observation("waiting_for_user", "protected_window", targetPackage)
+                    Observation("waiting_for_user", "protected_window", targetPackage, withoutContent = true)
                 } else AndroidNode(root, targetPackage, windowId).use {
                     val app = packageManager.getApplicationInfo(targetPackage, 0)
                     VisibleScreen.observe(it, targetPackage, app.loadLabel(packageManager).toString(), forScreenshot, operation)
@@ -1069,9 +1087,13 @@ class ScreenObservationService : AccessibilityService() {
             )
     }
 
-    private class PendingRead(val target: ComponentName, val armedAt: Long) {
+    private class PendingRead(val target: ComponentName, val armedAt: Long, val transitionPackages: Set<String>) {
         val signal = Channel<Transition>(1)
         var arrival: Transition.Target? = null
+        var settled = false
+
+        /** See [OverlayRead.mayHaveLeft]. */
+        var mayHaveLeft = false
 
         /** The first reason this read may no longer release anything. */
         @Volatile var ended: String? = null
@@ -1105,6 +1127,13 @@ class ScreenObservationService : AccessibilityService() {
         var back: DispatchedBack? = null
         var sawPanel = false
         var placed = false
+
+        /**
+         * Home or Recents was announced while the arrived Target App was in front and still settling.
+         * Recents on Android 11 does that when its closing animation ends, after the User has moved
+         * on. It is also what leaving looks like for an instant, so losing the window now ends this.
+         */
+        var mayHaveLeft = false
         var retired: ConsentOverlay? = null
         var reason: String? = null
             private set

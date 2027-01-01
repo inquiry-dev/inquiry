@@ -593,6 +593,21 @@ class ConsentedObservationTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackFromTheDetailToAWindowWithoutContentIsHandedOverAtOnce() =
+        checkBack("protected_window", fromHome = false, emptyMillis = 600) { _, _ -> }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackBehindASystemWindowIsHandedOverAtOnce() =
+        checkBack("protected_window", landsOnHome = true, emptyMillis = 600, covered = true) { _, service ->
+            windowsChanged(service)
+            sendTransition(service, homeApp, 4)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun approvedBackWaitsForHomeToAnnounceItself() = checkBack(landsOnHome = true) { _, service ->
         windowsChanged(service)
         Handler(Looper.getMainLooper()).postDelayed({ sendTransition(service, homeApp, 4) }, 600)
@@ -627,6 +642,27 @@ class ConsentedObservationTest {
     @Config(shadows = [CountingWindow::class])
     fun goingHomeWhileAReadSettlesEndsItWithoutATree() = settlingRead { service, host, inquiry, task, target ->
         sendTransition(service, homeApp, 5)
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        assertPausedForAnotherWindow(task)
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun recentsAnnouncedLateWhileTheTargetIsInFrontDoesNotEndTheRead() = settlingRead { service, _, _, task, target ->
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        sendTransition(service, homeApp, 5)
+        await { task.state.value.result != null || task.state.value.pendingHostUi != null }
+        val text = (task.state.value.result as TaskResult.Completed).text
+        assertTrue(text, text.contains("Held at depot"))
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun goingHomeEndsTheReadEvenIfTheTargetIsStillListedWhenHomeIsAnnounced() = settlingRead { service, _, _, task, target ->
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        sendTransition(service, homeApp, 5)
+        shadowOf(service).setWindows(emptyList())
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
         showWindow(service, target, "Held at depot", sendEvent = false)
         assertPausedForAnotherWindow(task)
     }
@@ -1384,6 +1420,7 @@ class ConsentedObservationTest {
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
+            installHome(host)
             val target = installSyntheticTarget(host)
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
@@ -1500,6 +1537,8 @@ class ConsentedObservationTest {
         landsOnHome: Boolean = false,
         /** How long the Logistics window stays listed without content after Back. */
         emptyMillis: Long = 0,
+        /** Whether a system window covers Logistics during that time. */
+        covered: Boolean = false,
         transition: (ComponentName, AccessibilityService) -> Unit,
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
@@ -1544,7 +1583,7 @@ class ConsentedObservationTest {
                     }
                     if (emptyMillis == 0L) leave() else {
                         showWindow(service, target, "", includeTree = false, sendEvent = false)
-                        exposeOverlayWindows(service)
+                        exposeOverlayWindows(service, covered)
                         Handler(Looper.getMainLooper()).postDelayed(::leave, emptyMillis)
                     }
                 }
@@ -1574,6 +1613,7 @@ class ConsentedObservationTest {
                 assertEquals(readsAtTransition, CountingWindow.reads)
                 assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), connection.globalActionsPerformed)
                 assertEquals(0, service.serviceInfo.eventTypes)
+                assertNull("Android 11 never widens a package filter again", service.serviceInfo.packageNames)
                 assertTrue(overlayWindows().isEmpty())
             } finally {
                 if (task.state.value.result == null) {
@@ -1668,7 +1708,7 @@ class ConsentedObservationTest {
         canvas.restore()
     }
 
-    private fun exposeOverlayWindows(service: AccessibilityService) {
+    private fun exposeOverlayWindows(service: AccessibilityService, covered: Boolean = false) {
         val accessibility = shadowOf(service)
         val panels = overlayWindows().map { it.layoutParams as WindowManager.LayoutParams }
         val target = service.windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
@@ -1684,7 +1724,14 @@ class ConsentedObservationTest {
                     setBoundsInScreen(Rect(params.x, params.y, params.x + params.width, params.y + params.height))
                 }
             }
-        })
+        } + listOfNotNull(if (covered) AccessibilityWindowInfo.obtain().also { window ->
+            shadowOf(window).apply {
+                setId(30)
+                setType(AccessibilityWindowInfo.TYPE_SYSTEM)
+                setLayer(30)
+                setBoundsInScreen(Rect(0, 0, 400, 800))
+            }
+        } else null))
     }
 
     @Test fun readsCurrentContentAndHandsOffNeutralIdSensitiveScreensThroughThePublicSdk() {
@@ -1749,6 +1796,7 @@ class ConsentedObservationTest {
                     "  1 Button: Held at depot [disabled]", result.text)
                 assertEquals(1, modelResults.get())
                 assertEquals(0, service.serviceInfo.eventTypes)
+                assertNull("Android 11 never widens a package filter again", service.serviceInfo.packageNames)
             } finally {
                 service.onDestroy()
             }

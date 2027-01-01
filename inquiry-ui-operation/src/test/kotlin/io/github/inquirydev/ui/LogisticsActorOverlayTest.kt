@@ -277,6 +277,32 @@ class LogisticsActorOverlayTest {
         assertPaused("unexpected_window")
     }
 
+    // Recents on Android 11 announces itself again when its closing animation ends.
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun recentsAnnouncedLateWhileTheTargetIsInFrontDoesNotStopTheRead() = awaitingRead {
+        showWindow(service, target)
+        pass(200)
+        assertStillWaiting()
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun goingHomeStopsTheReadEvenIfTheTargetIsStillListedWhenHomeIsAnnounced() = awaitingRead {
+        showWindow(service, target)
+        pass(200)
+        assertStillWaiting()
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        listWindows()
+        windowsChanged()
+        pass(100)
+        assertPaused("unexpected_window")
+    }
+
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
