@@ -240,6 +240,8 @@ private data class OrdersEvidence(val complete: Boolean, val undelivered: List<S
 private class OrderProgress {
     val lists = mutableMapOf<String, OrdersEvidence>()
     var successfulSearch: String? = null
+    /** The order shown by each exchange whose tree was an order detail. */
+    val details = mutableMapOf<String, String>()
 
     fun remember(exchange: ToolExchange) {
         val status = statusOf(exchange)
@@ -248,7 +250,10 @@ private class OrderProgress {
         if (actionOf(exchange) == "type" && status == "acted") successfulSearch = id
         val tree = treeOf(exchange) ?: return
         val labels = entriesOf(tree).map { it.second }
-        if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) {
+        // A detail repeats one order's heading and status; it is never list evidence.
+        val detail = detailOrder(tree)
+        if (detail != null) details[id] = detail
+        else if (labels.any { it.startsWith("Order ") || it == "Orders" || it == "Search orders" }) {
             lists[id] = ordersEvidence(tree)
         }
     }
@@ -260,6 +265,11 @@ private class OrderProgress {
     fun actionOf(exchange: ToolExchange?): String? =
         exchange?.takeIf { it.call.name == OPERATE_LOGISTICS_SCREEN }
             ?.let { Regex(""""action"\s*:\s*"([a-z_]+)"""").find(it.call.arguments)?.groupValues?.get(1) }
+
+    fun detailOrder(tree: String): String? {
+        if (entriesOf(tree).any { it.second == "Orders" || it.second == "Search orders" }) return null
+        return Regex("""(?m)^\s*1\s+Heading:\s+Order ([A-Za-z0-9]+)\s*\[""").find(tree)?.groupValues?.get(1)
+    }
 
     fun entriesOf(tree: String): List<Pair<Int, String>> = tree.lineSequence().mapNotNull { line ->
         val match = Regex("""^\s*(\d+)\s+[^:]+:\s+(.*?)\s*\[[^\]]*\]\s*$""").matchEntire(line) ?: return@mapNotNull null
@@ -399,9 +409,18 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
     var mixedIncomplete = false
     var filteredIncomplete = false
     var seenType = false
+    // A Back issued on an order detail returns to the list; it is not part of the way out.
+    var onDetail = false
+    val detailBacks = mutableSetOf<String>()
     for (exchange in history) {
         if (actionOf(exchange) == "type") seenType = true
         if (exchange.result.format != ToolResult.Format.ScreenOmitted) remember(exchange)
+        if (actionOf(exchange) == "back") {
+            if (onDetail) detailBacks += exchange.call.id
+            if (statusOf(exchange) == "acted") onDetail = false
+        }
+        if (exchange.call.id in details) onDetail = true
+        else if (exchange.call.id in lists) onDetail = false
         val evidence = lists[exchange.call.id] ?: continue
         // A later incomplete/malformed orders tree blocks any list claim until
         // a complete tree supersedes it; it never falls back to an earlier list.
@@ -424,11 +443,12 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
         filtered != null && searched -> filtered.undelivered
         else -> null
     }
-    val backCount = history.count { actionOf(it) == "back" }
+    val returnBacks = history.count { actionOf(it) == "back" && it.call.id !in detailBacks }
     val last = history.lastOrNull()
     val lastStatus = statusOf(last)
     val lastAction = actionOf(last)
     val lastForeground = field(last, "foreground")
+    val detailBack = last != null && last.call.id in detailBacks
 
     fun listText(): String = if (undelivered == null) {
         "No undelivered list is reported from incomplete or conflicting approved Logistics evidence."
@@ -453,14 +473,27 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
         // screen). Every other latest state -- uncertain or missing foreground
         // or metadata, waiting_for_user, declined/failed transitions, sensitive
         // or non-home trees -- stops with the manual fallback and no action.
-        lastAction == "back" -> when {
+        // Back from the detail goes on only from the list it returned to, or from a
+        // result that says nothing yet and can be read again.
+        detailBack && lastStatus != "stale_number" && !(lastStatus == "acted" &&
+            (treeOf(last)?.let { tree -> entriesOf(tree).any { it.second == "Search orders" } }
+                ?: (lastForeground == LOGISTICS_FIXTURE || field(last, "handoff") == "completed"))) ->
+            returnFallback("Back from the order detail did not show the orders list, so no further Back was issued.")
+
+        lastAction == "back" && !detailBack -> when {
             undelivered != null && !inconsistent && successfulActed(last) &&
                 lastForeground in hostPackages -> ModelOutput.Text(
                 "${listText()}\nReturned to the Host app: the latest action reported foreground " +
                     "$lastForeground (foreground evidence: $lastForeground).",
             )
-            undelivered != null && !inconsistent && backCount == 1 && successfulActed(last) &&
+            undelivered != null && !inconsistent && returnBacks == 1 && successfulActed(last) &&
                 isSafeLogisticsHome(treeOf(last), lastForeground) -> backCall()
+            // The SDK reports a Back that landed on the Home app with no tree and no foreground.
+            undelivered != null && !inconsistent && successfulActed(last) && treeOf(last) == null &&
+                lastForeground == "unknown" && field(last, "handoff") == null -> ModelOutput.Text(
+                "${listText()}\nThe list is complete. Inquiry could not confirm the return to the Host app. " +
+                    "Open the Inquiry Logistics Reader yourself.",
+            )
             else -> returnFallback(
                 when (lastStatus) {
                     "rejected" -> "The return action was declined by the User (rejected), so no further Back was issued."
@@ -548,10 +581,31 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
                         "The mixed and searched Logistics lists disagree, so the undelivered list is not " +
                             "reported from inconsistent evidence.",
                     )
+                    detailOrder(tree) != null -> if (detailOrder(tree) == undelivered?.firstOrNull()) {
+                        act("""{"action":"back","consequential":false,"explanation":"I have read the order detail and will go back to the orders list."}""")
+                    } else {
+                        ModelOutput.Text(
+                            "The open order detail is not the first undelivered order in the approved list, " +
+                                "so the operation stops here without guessing an outcome.",
+                        )
+                    }
                     isOrders && !searched && searchField != null && searchButton != null -> act(
                         """{"action":"type","consequential":false,"number":${searchField.first},"submit_number":${searchButton.first},"text":"Not delivered","explanation":"I will search the orders for the not delivered ones and submit the search as one combined approved action."}""",
                     )
-                    isOrders && currentUndelivered != null -> backCall()
+                    isOrders && currentUndelivered != null -> {
+                        val first = currentUndelivered.firstOrNull()
+                        val row = entries.firstOrNull { it.second == "Order $first" }
+                        when {
+                            details.isNotEmpty() || first == null -> backCall()
+                            row != null -> act(
+                                """{"action":"click","consequential":false,"number":${row.first},"explanation":"I will open order $first, the first one not delivered."}""",
+                            )
+                            else -> ModelOutput.Text(
+                                "The first undelivered order is not on the latest approved list, so the " +
+                                    "operation stops here without guessing an outcome.",
+                            )
+                        }
+                    }
                     isOrders -> ModelOutput.Text(
                         "The latest orders list is incomplete (an order row has no following status), so no " +
                             "undelivered list is guessed from it.",

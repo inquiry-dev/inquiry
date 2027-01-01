@@ -500,6 +500,26 @@ class LogisticsActorOverlayTest {
     }
 
     @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [ConsentedObservationTest.CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun grantRevokedWhileContinueSettlesIsTerminalWithoutReading() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        continueFromTheHost()
+        assertStillWaiting()
+        // Arrived: Android has announced the window but has not listed it yet.
+        stateEvent(target.packageName, target.className, 3)
+        pass(200)
+        kotlinx.coroutines.runBlocking {
+            inquiry.authorizations.list().forEach { assertTrue(inquiry.authorizations.revoke(it.id)) }
+        }
+        ConsentedObservationTest.CountingWindow.reads = 0
+        showWindow(service, target)
+        await { task.state.value.result != null }
+        assertEquals("""{"status":"unavailable"}""", (task.state.value.result as TaskResult.Completed).text)
+        assertEquals(0, ConsentedObservationTest.CountingWindow.reads)
+    }
+
+    @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun cancelWhileContinueWaitsEndsTheWait() = awaitingAction("open_app") {

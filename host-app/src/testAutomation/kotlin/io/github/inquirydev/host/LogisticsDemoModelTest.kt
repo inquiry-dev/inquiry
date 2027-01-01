@@ -54,9 +54,10 @@ class LogisticsDemoModelTest {
         val env = FakeLogistics(standardOrders(), signedIn = false)
         val (finalText, calls) = driveModel(env)
         assertEquals(
-            listOf("open_app", "click", "read", "type", "back", "back"),
+            listOf("open_app", "click", "read", "type", "click", "back", "back", "back"),
             calls.map { env.actionOf(it) },
         )
+        assertEquals("the first undelivered order is opened", listOf("B24"), env.opened)
         assertEquals("call ids must be unique", calls.size, calls.map { it.id }.toSet().size)
         calls.filter { it.name == OPERATE_LOGISTICS_SCREEN }.forEach { call ->
             val arguments = Json.parseToJsonElement(call.arguments) as JsonObject
@@ -86,6 +87,7 @@ class LogisticsDemoModelTest {
         )
         val env = FakeLogistics(orders, signedIn = true)
         val (finalText, _) = driveModel(env)
+        assertEquals(listOf("X9"), env.opened)
         assertTrue(finalText.contains("X9"))
         assertTrue(finalText.contains("Z7"))
         assertFalse(finalText.contains("B24"))
@@ -123,7 +125,8 @@ class LogisticsDemoModelTest {
             )
             val result = runBlocking { handle.awaitResult() }
             val completed = result as TaskResult.Completed
-            assertEquals(listOf("open_app", "click", "type", "back", "back"), actions)
+            assertEquals(listOf("open_app", "click", "type", "click", "back", "back", "back"), actions)
+            assertEquals(listOf("B24"), env.opened)
             assertTrue(oldScreensOmitted)
             assertTrue(completed.text.contains("B24"))
             assertTrue(completed.text.contains("D42"))
@@ -135,16 +138,30 @@ class LogisticsDemoModelTest {
 
     @Test
     @Config(application = HostApplication::class)
-    fun resumeAfterFirstBackReturnsOnceWithTheSavedUndeliveredList() = runBlocking {
+    fun resumeAfterFirstBackReturnsOnceWithTheSavedUndeliveredList() =
+        resumeAfter(listOf("open_app", "click", "read", "type", "click", "back", "back"), listOf("back"),
+            FakeLogistics.homeTree())
+
+    @Test
+    @Config(application = HostApplication::class)
+    fun resumeOnTheOrderDetailGoesBackToTheListAndReturns() =
+        resumeAfter(listOf("open_app", "click", "read", "type", "click"), listOf("back", "back", "back"), null)
+
+    @Test
+    @Config(application = HostApplication::class)
+    fun resumeAfterTheDetailBackNeverOpensTheOrderAgain() =
+        resumeAfter(listOf("open_app", "click", "read", "type", "click", "back"), listOf("back", "back"), null)
+
+    /** Interrupts after [through], restarts, and expects exactly [remaining] to follow. */
+    private fun resumeAfter(through: List<String>, remaining: List<String>, lastTree: String?) = runBlocking {
         val host = RuntimeEnvironment.getApplication() as HostApplication
-        val throughFirstBack = listOf("open_app", "click", "read", "type", "back")
         suspend fun snapshot(env: FakeLogistics, directory: String): String {
             val records = host.noBackupFilesDir.resolve(directory)
             val afterBack = CompletableDeferred<ModelRequest>()
             val original = Inquiry(mapOf("logistics" to {
                 val model = demoModel(false)
                 ToolModelClient { request, emit ->
-                    if (env.actions.lastOrNull() == "back") {
+                    if (env.actions == through) {
                         afterBack.complete(request)
                         awaitCancellation()
                     }
@@ -156,8 +173,9 @@ class LogisticsDemoModelTest {
                 integrations = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)))
             try {
                 val history = withTimeout(10_000) { afterBack.await() }.history
-                assertEquals(FakeLogistics.homeTree(),
-                    (history.last().result.value as JsonObject).getValue("tree").jsonPrimitive.content)
+                lastTree?.let {
+                    assertEquals(it, (history.last().result.value as JsonObject).getValue("tree").jsonPrimitive.content)
+                }
                 assertTrue(history.dropLast(1).all {
                     it.result.format == ToolResult.Format.ScreenOmitted && it.result.value == null
                 })
@@ -180,10 +198,10 @@ class LogisticsDemoModelTest {
         suspend fun resume(id: String, env: FakeLogistics): String {
             env.installScreens(host.inquiry)
             assertTrue(checkNotNull(host.inquiry.get(id)).state.value.isInterrupted)
-            assertEquals(throughFirstBack, env.actions)
+            assertEquals(through, env.actions)
             val resumed = checkNotNull(host.inquiry.resume(id))
             val result = withTimeout(10_000) { resumed.awaitResult() } as TaskResult.Completed
-            assertEquals(result.text, throughFirstBack + "back", env.actions)
+            assertEquals(result.text, through + remaining, env.actions)
             assertTrue(result.text, result.text.contains("Returned to the Host app"))
             return result.text
         }
@@ -193,6 +211,34 @@ class LogisticsDemoModelTest {
         val secondText = resume(second, changed)
         assertTrue(secondText, secondText.contains("X9"))
         assertFalse(secondText, secondText.contains("B24") || secondText.contains("D42") || secondText.contains("Y3"))
+    }
+
+    @Test
+    fun staleNumberOnTheDetailClickReadsAgainAndClicksTheFirstUndeliveredOrder() {
+        val stale = completeHistoryUpToSearch() + exchange("t5-detail", OPERATE_LOGISTICS_SCREEN,
+            """{"action":"click","consequential":false,"number":4,"explanation":"open"}""", result("stale_number"))
+        val read = (nextOutput(stale) as ModelOutput.Call).call
+        assertEquals(READ_LOGISTICS_SCREEN, read.name)
+        val next = nextOutput(stale + exchange(read.id, read.name, read.arguments,
+            result("observed", tree = filteredOrdersTree())))
+        val arguments = (next as ModelOutput.Call).call.arguments
+        assertTrue(arguments, arguments.contains(""""action":"click"""") && arguments.contains(""""number":4"""))
+    }
+
+    @Test
+    fun anUnexpectedOrderDetailStopsWithoutBack() {
+        val out = nextOutput(completeHistoryUpToSearch() + exchange("t5-detail", OPERATE_LOGISTICS_SCREEN,
+            """{"action":"click","consequential":false,"number":4,"explanation":"open"}""",
+            result("acted", tree = detailTree("D42"))))
+        assertTrue("was $out", out is ModelOutput.Text)
+    }
+
+    @Test
+    fun aDetailBackThatLeavesLogisticsStopsWithTheListAndNoFurtherBack() {
+        val out = nextOutput(completeHistoryUpToSearch() + detailClick() + backExchange(
+            returnResult("acted", foreground = "unknown"), id = "t5-detail-back"))
+        assertNoFurtherCallWithManualFallback(out)
+        assertTrue((out as ModelOutput.Text).text.contains("B24, D42"))
     }
 
     @Test
@@ -353,16 +399,18 @@ class LogisticsDemoModelTest {
     fun secondBackThatLandsOnHomeEndsWithTheListAndManualReturn() {
         val firstBack = backExchange(returnResult("acted", tree = FakeLogistics.homeTree()))
         val secondBack = backExchange(returnResult("acted", foreground = "unknown"), id = "t5-back-2")
-        val out = nextOutput(completeHistoryUpToSearch() + firstBack + secondBack)
+        val out = nextOutput(completeHistoryThroughDetail() + firstBack + secondBack)
         assertNoFurtherCallWithManualFallback(out)
         val text = (out as ModelOutput.Text).text
         assertTrue(text, text.contains("B24, D42"))
-        assertTrue(text, text.contains("could not be confirmed"))
+        assertTrue(text, text.contains("The list is complete."))
+        assertTrue(text, text.contains("could not confirm the return to the Host app"))
+        assertTrue(text, text.contains("Open the Inquiry Logistics Reader yourself"))
     }
 
     @Test
     fun secondBackRequiresPositiveLogisticsHomeEvidenceFromFirstBack() {
-        val out = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val out = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"),
         ))
         assertTrue("positive home evidence must permit one more Back, was $out", out is ModelOutput.Call)
@@ -374,11 +422,11 @@ class LogisticsDemoModelTest {
 
     @Test
     fun noSecondBackWhenFirstBackForegroundIsUncertainOrMissing() {
-        val missing = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val missing = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = null, foreground = null),
         ))
         assertNoFurtherCallWithManualFallback(missing)
-        val other = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val other = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "com.example.other"),
         ))
         assertNoFurtherCallWithManualFallback(other)
@@ -387,11 +435,11 @@ class LogisticsDemoModelTest {
     @Test
     fun noSecondBackWhenFirstBackStillShowsLogisticsOrdersOrUnknownTree() {
         val env = FakeLogistics(standardOrders(), signedIn = true)
-        val orders = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val orders = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = env.ordersTree(""), foreground = "dev.inquiry.logistics"),
         ))
         assertNoFurtherCallWithManualFallback(orders)
-        val noTree = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val noTree = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = null, foreground = "dev.inquiry.logistics"),
         ))
         assertNoFurtherCallWithManualFallback(noTree)
@@ -400,7 +448,7 @@ class LogisticsDemoModelTest {
     @Test
     fun noActionAfterWaitingDeclinedCancelledOrFailedBackTransition() {
         for (status in listOf("waiting_for_user", "rejected", "cancelled", "failed", "unreadable", "unexpected_screen", "unsupported")) {
-            val out = nextOutput(completeHistoryUpToSearch() + backExchange(
+            val out = nextOutput(completeHistoryThroughDetail() + backExchange(
                 returnResult(status, tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"),
             ))
             assertTrue("status=$status must not trigger further action, was $out", out is ModelOutput.Text)
@@ -419,16 +467,16 @@ class LogisticsDemoModelTest {
             2 Text: Demo account [enabled]
             3 Button: Sign in [enabled]
         """.trimIndent()
-        val sensitiveOut = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val sensitiveOut = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = sensitive, foreground = "dev.inquiry.logistics"),
         ))
         assertTrue("sensitive tree must not be acted on, was $sensitiveOut", sensitiveOut is ModelOutput.Text)
         val wrongPackage = FakeLogistics.homeTree().replace("(dev.inquiry.logistics)", "(com.example.fake)")
-        val wrongOut = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val wrongOut = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = wrongPackage, foreground = "dev.inquiry.logistics"),
         ))
         assertNoFurtherCallWithManualFallback(wrongOut)
-        val mismatched = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val mismatched = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "com.example.fake"),
         ))
         assertNoFurtherCallWithManualFallback(mismatched)
@@ -436,17 +484,17 @@ class LogisticsDemoModelTest {
 
     @Test
     fun noSecondBackWhenFirstBackMetadataIsMissingOrContradictory() {
-        val missingAccepted = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val missingAccepted = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics",
                 accepted = null, executed = null),
         ))
         assertNoFurtherCallWithManualFallback(missingAccepted)
-        val refused = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val refused = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics",
                 accepted = false, executed = false),
         ))
         assertNoFurtherCallWithManualFallback(refused)
-        val gapInNumbers = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val gapInNumbers = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult("acted", tree = FakeLogistics.homeTree().replace("3 Button:", "9 Button:"),
                 foreground = "dev.inquiry.logistics"),
         ))
@@ -455,7 +503,7 @@ class LogisticsDemoModelTest {
 
     @Test
     fun confirmedHostReturnRequiresSuccessfulActedEvidenceNotJustHostForegroundString() {
-        val missingStatus = nextOutput(completeHistoryUpToSearch() + backExchange(
+        val missingStatus = nextOutput(completeHistoryThroughDetail() + backExchange(
             returnResult(null, tree = null, foreground = "io.github.inquirydev.host.automation"),
         ) + backExchange(
             // second back exchange is appended below by rebuilding history; see helper use
@@ -467,7 +515,7 @@ class LogisticsDemoModelTest {
             (missingStatus as ModelOutput.Text).text.contains("Returned to the Host app"))
         assertTrue(missingStatus.text.contains("could not be confirmed"))
 
-        val waiting = nextOutput(completeHistoryUpToSearch() + listOf(
+        val waiting = nextOutput(completeHistoryThroughDetail() + listOf(
             backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
             backExchange(returnResult("waiting_for_user", foreground = "io.github.inquirydev.host.automation"), id = "t5-back-2"),
         ))
@@ -478,7 +526,7 @@ class LogisticsDemoModelTest {
 
     @Test
     fun positiveSecondBackResultConfirmsHostReturnWithCompleteList() {
-        val history = completeHistoryUpToSearch() + listOf(
+        val history = completeHistoryThroughDetail() + listOf(
             backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
             backExchange(returnResult("acted", tree = null, foreground = "io.github.inquirydev.host.automation"), id = "t5-back-2"),
         )
@@ -491,7 +539,7 @@ class LogisticsDemoModelTest {
 
     @Test
     fun noThirdBackAfterSecondBackStillInLogistics() {
-        val history = completeHistoryUpToSearch() + listOf(
+        val history = completeHistoryThroughDetail() + listOf(
             backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics")),
             backExchange(returnResult("acted", tree = FakeLogistics.homeTree(), foreground = "dev.inquiry.logistics"), id = "t5-back-2"),
         )
@@ -624,6 +672,19 @@ class LogisticsDemoModelTest {
             result("acted", tree = filteredOrdersTree())),
     )
 
+    private fun detailTree(id: String) = """
+        Inquiry Logistics (dev.inquiry.logistics)
+        1 Heading: Order $id [enabled]
+        2 Text: Not delivered [enabled]
+    """.trimIndent()
+
+    private fun detailClick() = exchange("t5-detail", OPERATE_LOGISTICS_SCREEN,
+        """{"action":"click","consequential":false,"number":4,"explanation":"open"}""",
+        result("acted", tree = detailTree("B24")))
+
+    private fun completeHistoryThroughDetail() = completeHistoryUpToSearch() + detailClick() +
+        backExchange(returnResult("acted", tree = filteredOrdersTree()), id = "t5-detail-back")
+
     private fun mixedOrdersTree() = """
         Inquiry Logistics (dev.inquiry.logistics)
         1 Heading: Orders [enabled]
@@ -696,7 +757,8 @@ class LogisticsDemoModelTest {
         private var signedIn: Boolean,
         private val leaveOnBack: Boolean = true,
     ) {
-        private enum class Screen { HOME, LOGIN, ORDERS }
+        private enum class Screen { HOME, LOGIN, ORDERS, DETAIL }
+        val opened = mutableListOf<String>()
         private var screen = Screen.HOME
         private var filter = ""
 
@@ -727,7 +789,7 @@ class LogisticsDemoModelTest {
                 signedIn = true
                 screen = Screen.ORDERS
             }
-            return treeResult(if (screen == Screen.ORDERS) ordersTree(filter) else homeTree(), foreground = FG)
+            return treeResult(tree(), foreground = FG)
         }
 
         fun operateResult(args: JsonObject): JsonObject {
@@ -749,6 +811,11 @@ class LogisticsDemoModelTest {
                                 put("tree", JsonPrimitive(null as String?))
                             }
                         }
+                        screen == Screen.ORDERS && label?.startsWith("Order ") == true -> {
+                            screen = Screen.DETAIL
+                            opened += label.removePrefix("Order ")
+                            acted(tree())
+                        }
                         else -> acted(tree())
                     }
                 }
@@ -757,6 +824,9 @@ class LogisticsDemoModelTest {
                     acted(ordersTree(filter))
                 }
                 "back" -> when (screen) {
+                    Screen.DETAIL -> {
+                        screen = Screen.ORDERS; acted(ordersTree(filter))
+                    }
                     Screen.ORDERS -> {
                         screen = Screen.HOME; acted(homeTree())
                     }
@@ -773,7 +843,12 @@ class LogisticsDemoModelTest {
             }
         }
 
-        private fun tree() = if (screen == Screen.ORDERS) ordersTree(filter) else homeTree()
+        private fun tree() = when (screen) {
+            Screen.ORDERS -> ordersTree(filter)
+            Screen.DETAIL -> "Inquiry Logistics (dev.inquiry.logistics)\n1 Heading: Order ${opened.last()} [enabled]\n" +
+                "2 Text: ${orders.first { it.first == opened.last() }.second} [enabled]"
+            else -> homeTree()
+        }
 
         private fun acted(tree: String): JsonObject = buildJsonObject {
             put("status", "acted"); put("accepted", true); put("executed", true)
