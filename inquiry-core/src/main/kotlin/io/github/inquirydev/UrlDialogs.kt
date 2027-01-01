@@ -118,10 +118,14 @@ internal fun resumePausedRead(
     target: UrlCandidate,
     reason: UiOperationPause,
     reply: (Unit?) -> Unit,
+    checksScreen: Boolean,
 ): Dialog = UrlDialog(activity, host, "Screen reading paused", reply).apply {
     label(reason.explanation)
     recipient(target)
-    label("Handle the current screen yourself. Continue here when you can return to Logistics for a fresh approval.")
+    label(if (checksScreen) {
+        "Handle the current screen yourself. When you can return to Logistics, tap Continue, then switch to " +
+            "the app within 30 seconds. Reading the screen still needs a fresh approval."
+    } else "Handle the current screen yourself. Continue here when you can return to Logistics for a fresh approval.")
     actions("Cancel", "Continue") { Unit }
 }
 
@@ -131,10 +135,14 @@ internal fun resumeSensitiveScreen(
     target: UrlCandidate,
     reason: SensitiveScreenReason,
     reply: (Unit?) -> Unit,
+    checksScreen: Boolean,
 ): Dialog = UrlDialog(activity, host, "Sensitive screen", reply).apply {
     label(reason.explanation)
     recipient(target)
-    label("Finish this step yourself. When you have left the sensitive screen, return here and continue.")
+    label(if (checksScreen) {
+        "Finish this step yourself. When you have left the sensitive screen, return here, tap Continue, " +
+            "then switch to the app within 30 seconds."
+    } else "Finish this step yourself. When you have left the sensitive screen, return here and continue.")
     actions("Cancel", "Continue") { Unit }
 }
 

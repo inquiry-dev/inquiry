@@ -553,8 +553,13 @@ class TaskInspectorTest {
                 assertEquals(id, intent.getStringExtra(INSPECTOR_TASK_ID))
                 Robolectric.buildActivity(MainActivity::class.java, intent).setup().use { main ->
                     await("SDK handoff prompt") { dialogHas("Sensitive screen") }
-                    showOrders(sensitive = false)
+                    shadowOf(service).setWindows(emptyList())
                     dialogLabel("Continue").performClick()
+                    inquiry.tools.hostUi.detach(main.get())
+                    await("Continue waits for Logistics") { service.serviceInfo.eventTypes != 0 }
+                    showOrders(sensitive = false)
+                    await("Logistics is checked") { service.serviceInfo.eventTypes == 0 }
+                    inquiry.tools.hostUi.attach(main.get())
                     val approval = prepareRead(main.get(), resumed, sensitive = false)
                     assertNull(resumed.state.value.result)
                     assertFalse(resumed.state.value.toString().contains("Order B24"))

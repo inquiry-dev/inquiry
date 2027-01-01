@@ -10,6 +10,7 @@ import android.app.Dialog
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -232,7 +233,14 @@ class ConsentedObservationTest {
                 assertEquals("No tree read before Continue", expectedReads, CountingWindow.reads)
                 assertEquals("ui_operation_paused", task.state.value.pendingHostUi?.category)
                 assertEquals(0, service.serviceInfo.eventTypes)
+                // Continue is tapped in the Host App; the User then returns to the Target App.
+                shadowOf(service).setWindows(emptyList())
                 click("Screen reading paused", "Continue")
+                inquiry.tools.hostUi.detach(host)
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, "After pause")
+                await { CountingWindow.reads > expectedReads }
+                inquiry.tools.hostUi.attach(host)
                 await { task.state.value.result != null }
                 val result = (task.state.value.result as TaskResult.Completed).text
                 assertTrue(result.contains("\"handoff\":\"completed\""))
@@ -543,6 +551,84 @@ class ConsentedObservationTest {
         touch(overlayWindows().flatMap(::labels).single { it.text == "Stop & pause" })
     }
 
+    // The fixture was opened by the SDK, so Back from its first screen lands on the Home app.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackThatLandsOnHomeEndsTheActionWithoutReadingHome() = checkBack(landsOnHome = true) { _, service ->
+        windowsChanged(service)
+        sendTransition(service, homeApp, 4)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackWaitsForHomeToAnnounceItself() = checkBack(landsOnHome = true) { _, service ->
+        windowsChanged(service)
+        Handler(Looper.getMainLooper()).postDelayed({ sendTransition(service, homeApp, 4) }, 600)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackFromOrdersThatLandsOnHomeAlsoEndsTheAction() =
+        checkBack(fromHome = false, landsOnHome = true) { _, service ->
+            windowsChanged(service)
+            Handler(Looper.getMainLooper()).postDelayed({ sendTransition(service, homeApp, 4) }, 600)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackRejectsAHomeEventFromBeforeDispatch() = checkBack("unexpected_window") { _, service ->
+        sendTransition(service, homeApp, 4, eventTime = 0L)
+    }
+
+    @Test fun targetListedAndFocusedAfterItsArrivalEventIsStillRead() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        if (previous == null) emit(ModelOutput.Call(ToolCall("read", "read_fixture", "{}")))
+                        else emit(ModelOutput.Text(previous.result.value.toString()))
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target, isTrustedTarget = { true })
+                inquiry.tools.hostUi.attach(host)
+                val task = inquiry.submit(TaskRequest("Read the synthetic shipment", "fixture",
+                    allowedApps = setOf(target.packageName)))
+                click("Target App Grant", "Grant access")
+                click("Read visible screen", "Read once")
+                await { service.serviceInfo.eventTypes == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED }
+                inquiry.tools.hostUi.detach(host)
+                // Android announces the activity before its window is listed.
+                shadowOf(service).setWindows(emptyList())
+                sendTransition(service, target, 3)
+                repeat(30) {
+                    shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+                    Thread.sleep(10)
+                }
+                assertNull("the announced window is not listed yet", task.state.value.result)
+                showWindow(service, target, "Held at depot", sendEvent = false)
+                await { task.state.value.result != null }
+                val text = (task.state.value.result as TaskResult.Completed).text
+                assertTrue(text, text.contains("Held at depot"))
+                assertEquals(0, service.serviceInfo.eventTypes)
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    private val homeApp = ComponentName("com.example.home", "com.example.home.Launcher")
+
     private fun windowsChanged(service: AccessibilityService) {
         service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOWS_CHANGED).apply {
             eventTime = SystemClock.uptimeMillis()
@@ -553,6 +639,7 @@ class ConsentedObservationTest {
     private fun checkBack(
         expectedPause: String? = null,
         fromHome: Boolean = true,
+        landsOnHome: Boolean = false,
         transition: (ComponentName, AccessibilityService) -> Unit,
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
@@ -560,6 +647,16 @@ class ConsentedObservationTest {
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            shadowOf(host.packageManager).addResolveInfoForIntent(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                ResolveInfo().apply {
+                    activityInfo = ActivityInfo().apply {
+                        packageName = homeApp.packageName
+                        name = homeApp.className
+                        applicationInfo = ApplicationInfo().apply { packageName = homeApp.packageName }
+                    }
+                },
+            )
             val calls = AtomicInteger()
             val inquiry = Inquiry(host, mapOf("fixture" to {
                 ToolModelClient { request, emit ->
@@ -605,7 +702,7 @@ class ConsentedObservationTest {
                     assertEquals(JsonPrimitive(true), result["accepted"])
                     assertEquals(JsonPrimitive(true), result["executed"])
                     assertEquals(JsonPrimitive(true), result["changed"])
-                    assertEquals(JsonPrimitive(host.packageName), result["foreground"])
+                    assertEquals(JsonPrimitive(if (landsOnHome) "unknown" else host.packageName), result["foreground"])
                     assertNull(result["tree"])
                     assertFalse(text.contains("Private Host content"))
                     assertEquals(2, calls.get())

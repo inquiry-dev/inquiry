@@ -435,6 +435,148 @@ class LogisticsActorOverlayTest {
         assertEquals("""{"status":"unavailable"}""", completed)
     }
 
+    // On a device the Host App is in front when the User taps Continue. The Target App's
+    // window is listed only after the User has switched to it.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun continueWaitsForTheUserToReachTheTargetThenAsksThemBack() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        continueFromTheHost()
+        assertStillWaiting()
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertStillWaiting()
+        showWindow(service, target)
+        await { notifications().isNotEmpty() || task.state.value.result != null }
+        assertNull("the User is still in Logistics", task.state.value.result)
+        assertTrue(notifications().single().notification.extras
+            .getCharSequence(android.app.Notification.EXTRA_TITLE).toString().startsWith("Return to"))
+        assertTrue(overlayWindows().isEmpty())
+        inquiry.tools.hostUi.attach(host)
+        await { task.state.value.result != null }
+        val completed = (task.state.value.result as TaskResult.Completed).text
+        assertTrue(completed, completed.contains("\"status\":\"launched\""))
+        assertTrue(completed, completed.contains("\"tree\":null"))
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun continueWithoutArrivalAsksAgainAfterThirtySeconds() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        val first = continueFromTheHost()
+        pass(25_000)
+        assertStillWaiting()
+        pass(6_000)
+        assertAskedAgain(first, "ui_operation_paused")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anotherAppAfterContinueAsksAgain() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        val first = continueFromTheHost()
+        assertStillWaiting()
+        stateEvent("com.example.other", "com.example.other.Main", 9)
+        assertAskedAgain(first, "ui_operation_paused")
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun grantRevokedWhileContinueWaitsIsTerminal() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        continueFromTheHost()
+        assertStillWaiting()
+        kotlinx.coroutines.runBlocking {
+            inquiry.authorizations.list().forEach { assertTrue(inquiry.authorizations.revoke(it.id)) }
+        }
+        showWindow(service, target)
+        await { task.state.value.result != null }
+        assertEquals("""{"status":"unavailable"}""", (task.state.value.result as TaskResult.Completed).text)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun cancelWhileContinueWaitsEndsTheWait() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        continueFromTheHost()
+        assertStillWaiting()
+        val cancelled = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+            .async { inquiry.cancel(task.id) }
+        await { cancelled.isCompleted && task.state.value.result != null }
+        assertEquals(TaskResult.Cancelled, task.state.value.result)
+        assertEquals(0, service.serviceInfo.eventTypes)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun homeWithoutABackStillPauses() = awaitingAction("back") {
+        showWindow(service, target)
+        assertGrantPanel()
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        assertPaused("unexpected_window")
+    }
+
+    private fun Waiting.pauseUnderAGrant() {
+        showWindow(service, target)
+        assertGrantPanel()
+        touch(overlayWindows().flatMap(::labels).single { it.text == "Grant for this task" })
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        exposeOverlayWindows(service)
+        touch(overlayWindows().flatMap(::labels).single { it.text == "Stop & pause" })
+        assertPaused("ui_operation_paused")
+        listWindows()
+    }
+
+    /** Taps Continue with the Host App in front, then lets the User leave it. */
+    private fun Waiting.continueFromTheHost(): String {
+        val prompt = checkNotNull(task.state.value.pendingHostUi).id
+        inquiry.tools.hostUi.attach(host)
+        click("Screen reading paused", "Continue")
+        inquiry.tools.hostUi.detach(host)
+        return prompt
+    }
+
+    private fun Waiting.assertAskedAgain(previous: String, category: String) {
+        await {
+            task.state.value.result != null || task.state.value.pendingHostUi?.let {
+                it.kind == HostUiKind.UiOperationPaused && it.id != previous
+            } == true
+        }
+        assertEquals(category, task.state.value.pendingHostUi?.category)
+        assertNull(task.state.value.result)
+    }
+
+    private fun Waiting.notifications() =
+        host.getSystemService(android.app.NotificationManager::class.java).activeNotifications.toList()
+
+    // A pause voids every screen number, so a numbered action cannot be previewed again.
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun continueAfterAPausedNumberedActionAsksForAFreshReadInstead() = awaiting(
+        ToolCall("act", "operate_fixture", """{"action":"click","number":2,"consequential":false}"""),
+        "Operate Logistics screen", "Prepare action",
+    ) {
+        stateEvent("com.example.other", "com.example.other.Main", 9)
+        assertPaused("unexpected_window")
+        inquiry.tools.hostUi.attach(host)
+        click("Screen reading paused", "Continue")
+        await {
+            task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || task.state.value.result != null
+        }
+        val completed = (task.state.value.result as? TaskResult.Completed)?.text.orEmpty()
+        assertTrue("expected handoff_completed, got ${task.state.value}", completed.contains("\"status\":\"handoff_completed\""))
+        assertTrue(completed, completed.contains("\"executed\":false"))
+        assertTrue(completed, completed.contains("\"tree\":null"))
+    }
+
     private class Waiting(
         val host: Activity,
         val target: ComponentName,
@@ -1056,10 +1198,18 @@ class LogisticsActorOverlayTest {
                 assertEquals(1, launches())
                 await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
                 inquiry.tools.hostUi.attach(host)
-                showWindow(service, target, sensitive = true)
+                // The Host App is in front at Continue; the User reaches the Target App afterwards.
+                fun continueThenReachTarget(sensitive: Boolean) {
+                    shadowOf(service).setWindows(emptyList())
+                    click("Sensitive screen", "Continue")
+                    inquiry.tools.hostUi.detach(host)
+                    await { service.serviceInfo.eventTypes != 0 }
+                    showWindow(service, target, sensitive = sensitive)
+                }
                 val firstRequest = task.state.value.pendingHostUi!!
                 val firstPrompt = dialog("Sensitive screen")
-                click("Sensitive screen", "Continue")
+                continueThenReachTarget(sensitive = true)
+                inquiry.tools.hostUi.attach(host)
                 // Still sensitive: a fresh handoff prompt, no polling-driven continuation, no relaunch.
                 // The first request and dialog can outlive the click, so only a new pair proves the
                 // sensitive screen was checked again before the fixture is allowed to change.
@@ -1073,9 +1223,8 @@ class LogisticsActorOverlayTest {
                 assertEquals(1, launches())
                 // Leaving the sensitive screen and continuing once more recovers safely, still
                 // without replaying the launch or leaking the sensitive content.
-                showWindow(service, target)
+                continueThenReachTarget(sensitive = false)
                 inquiry.tools.hostUi.attach(host)
-                click("Sensitive screen", "Continue")
                 await { task.state.value.result != null }
                 val completed = (task.state.value.result as TaskResult.Completed).text
                 // Continue alone never authorizes releasing a tree: the completed handoff

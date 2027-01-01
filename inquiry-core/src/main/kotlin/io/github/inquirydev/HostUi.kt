@@ -174,6 +174,19 @@ internal suspend fun <T : Any> HostUiCall.targetPromptOn(
     withContext(Dispatchers.Main.immediate) { promptOnScreen(screen, kind, prompt) }
 }
 
+/** The handoff deadline also bounds the wait for the User that follows an explicit Continue. */
+internal suspend fun <T : Any> HostUiCall.withinHandoffDeadline(block: suspend () -> T): T {
+    val deadline = task.checkpoint.sensitiveHandoff?.takeIf { it.toolCallId == callId }?.deadlineEpochMillis
+        ?: return block()
+    return withTimeoutOrNull(deadline - System.currentTimeMillis()) { block() }
+        ?.takeIf { System.currentTimeMillis() < deadline } ?: throw SensitiveHandoffExpired()
+}
+
+/** Wait for a Host screen again, showing [notify] while the User is elsewhere. */
+internal suspend fun HostUiCall.awaitReturn(notify: () -> (() -> Unit)) {
+    lock.withLock { withContext(Dispatchers.Main.immediate) { awaitForeground(notify) } }
+}
+
 /** Keep the handoff pending while the User is in the Target App. */
 internal suspend fun HostUiCall.screenHandoffPrompt(
     kind: HostUiKind,

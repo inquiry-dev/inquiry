@@ -95,8 +95,10 @@ internal class TargetAppReader(
                 category = pause?.code ?: reason.code, targetPackage = targetPackage,
                 resumeInHandoff = pause == null,
             ) { activity, reply ->
-                if (pause == null) resumeSensitiveScreen(activity, host, target, reason, reply)
-                else resumePausedRead(activity, host, target, pause, reply)
+                // Only a restarted handoff with the SDK overlay checks the screen at Continue.
+                val check = resumed != null && logistics != null
+                if (pause == null) resumeSensitiveScreen(activity, host, target, reason, reply, check)
+                else resumePausedRead(activity, host, target, pause, reply, check)
             }.value != null
         }
 
@@ -111,13 +113,19 @@ internal class TargetAppReader(
                 // Readers without the Logistics safety probe re-enter their explicit
                 // read confirmation, which checks the fresh screen before releasing data.
                 if (logistics == null) break
-                val check = logistics.verifySafeAfterHandoff(consent, interaction) { verify ->
-                    underGrant(verify, status("unavailable")) ?: status("rejected")
+                val check = call.withinHandoffDeadline {
+                    logistics.verifySafeAfterHandoff(consent, interaction) { verify ->
+                        underGrant(verify, status("unavailable")) ?: status("rejected")
+                    }
                 }
                 if (!targetIsCurrent()) return status("unavailable")
+                if (!authorizations.allowsTargetApp(target, task.id)) return status("rejected")
                 val result = (check["status"] as? JsonPrimitive)?.content
                 if (result == "rejected") return status("rejected")
                 if (result == "observed" && (check["safe"] as? JsonPrimitive)?.content == "true") {
+                    call.awaitReturn { notifyHandoffChecked(context, task.id) }
+                    if (!targetIsCurrent()) return status("unavailable")
+                    if (!authorizations.allowsTargetApp(target, task.id)) return status("rejected")
                     return handoffCompletedResult(resumed.category, targetPackage)
                 }
                 reason = (check["reason"] as? JsonPrimitive)?.content ?: reason
@@ -177,6 +185,9 @@ internal fun Context.installedTarget(component: ComponentName): UrlCandidate? {
     val info = packageInfo(manager, activity.packageName) ?: return null
     return targetCandidate(manager, activity, info)
 }
+
+internal fun notifyHandoffChecked(context: Context, taskId: String, returnTo: ComponentName? = null) =
+    notifyTargetForeground(context, taskId, "Inquiry finished checking the screen. Return to continue.", returnTo)
 
 internal enum class UiOperationPause(val code: String, val explanation: String) {
     Stopped("ui_operation_paused", "You paused screen reading."),

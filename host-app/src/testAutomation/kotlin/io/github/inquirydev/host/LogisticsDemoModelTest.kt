@@ -348,6 +348,18 @@ class LogisticsDemoModelTest {
         assertTrue(calls.count { env.actionOf(it) == "back" } >= 1)
     }
 
+    // What the SDK reports when the second Back lands on the Home app: no tree, no Host claim.
+    @Test
+    fun secondBackThatLandsOnHomeEndsWithTheListAndManualReturn() {
+        val firstBack = backExchange(returnResult("acted", tree = FakeLogistics.homeTree()))
+        val secondBack = backExchange(returnResult("acted", foreground = "unknown"), id = "t5-back-2")
+        val out = nextOutput(completeHistoryUpToSearch() + firstBack + secondBack)
+        assertNoFurtherCallWithManualFallback(out)
+        val text = (out as ModelOutput.Text).text
+        assertTrue(text, text.contains("B24, D42"))
+        assertTrue(text, text.contains("could not be confirmed"))
+    }
+
     @Test
     fun secondBackRequiresPositiveLogisticsHomeEvidenceFromFirstBack() {
         val out = nextOutput(completeHistoryUpToSearch() + backExchange(
