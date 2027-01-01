@@ -67,6 +67,20 @@ public class LogisticsActivityTest {
     }
 
     @Test
+    public void tappingTheIconKeepsTheScreenAnAppOpenedTheFixtureOn() {
+        // An app that opens the fixture does not add the launcher's action and category.
+        try (ActivityController<LogisticsActivity> controller =
+                Robolectric.buildActivity(LogisticsActivity.class, new Intent()).setup()) {
+            tap(controller.get(), "Browse orders");
+            controller.newIntent(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+            assertTrue(visibleText(controller.get()).contains("Demo account"));
+            controller.newIntent(new Intent());
+            assertTrue("An app that opens the fixture gets its home screen",
+                visibleText(controller.get()).contains("Browse orders"));
+        }
+    }
+
+    @Test
     public void simulatedSignInReturnsControlBeforeShowingMixedOrders() {
         try (ActivityController<LogisticsActivity> controller = launch()) {
             LogisticsActivity activity = controller.get();
