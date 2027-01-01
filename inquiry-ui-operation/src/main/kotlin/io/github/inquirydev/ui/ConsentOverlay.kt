@@ -216,6 +216,10 @@ internal class ConsentOverlay(
         }
     }
 
+    /** Whether a window event's class is that of one of the two overlay windows. */
+    fun announces(className: String?): Boolean = className != null &&
+        (className == frame.accessibilityClassName.toString() || className == panel.accessibilityClassName.toString())
+
     fun owns(window: AccessibilityWindowInfo): Boolean = isPanel(window) ||
         window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && window.title?.toString() == "$windowTitlePrefix outline"
 

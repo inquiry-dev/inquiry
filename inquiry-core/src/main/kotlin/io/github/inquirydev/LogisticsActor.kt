@@ -49,6 +49,11 @@ internal class LogisticsTargetActor(
         val consent = TargetAppReadConsent(host, target.label, targetPackage, taskRequest.instruction, explanation)
         fun targetIsCurrent() = available() && target.identity == context.installedTarget(component)?.identity
         val interaction = TargetAppReadInteraction(call, authorizations, target, name, ::targetIsCurrent)
+        // A Grant this call started with or was given must still stand at Continue. A saved
+        // record that does not say is treated the same way.
+        val grantAtStart = if (resumed != null) resumed.grantHeld != false
+            else authorizations.allowsTargetApp(target, task.id)
+        fun grantHeld() = grantAtStart || interaction.grantHeld
 
         suspend fun <T : Any> underGrant(read: suspend () -> T, unavailable: T): T? =
             authorizations.withTargetGrant(target, task.id) {
@@ -72,39 +77,58 @@ internal class LogisticsTargetActor(
                 kind, notify,
                 category = if (pause == null) SensitiveScreenReason.from(code).code else pause.code,
                 targetPackage = targetPackage,
-                executed = executed, launched = launched, accepted = accepted,
+                executed = executed, launched = launched, accepted = accepted, grantHeld = grantHeld(),
             ) { activity, reply ->
-                if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply)
-                else resumePausedRead(activity, host, target, pause, reply)
+                if (pause == null) resumeSensitiveScreen(activity, host, target, SensitiveScreenReason.from(code), reply, grantHeld())
+                else resumePausedRead(activity, host, target, pause, reply, grantHeld())
             }
             return resume.value != null
         }
 
         // After an explicit Continue, model continuation requires all of: current Task
         // scope, a still-valid Grant for this Task, the same signed target identity, and
-        // one fresh safe-screen check. That check is content-free and internal only:
+        // one fresh safe-screen check, made once the User has brought the Target App back
+        // to the front. That check is content-free and internal only:
         // Continue itself never authorizes releasing a tree (the Grant panel promises
         // a separate approval per read), so any newly read tree must come from a fresh
         // one-read approval through the normal read path. Still-sensitive stays in
         // handoff (one check per Continue, no polling, no sensitive content returned);
         // scope/Grant/target loss is terminal and never continues the model.
-        suspend fun verifyContinuation(): HandoffContinuation = when {
+        // A call that never held a Grant has none to lose and may not read the screen: it
+        // continues without the check, and the next read asks for Grant and approval.
+        suspend fun verifyContinuation(returnTo: ComponentName?): HandoffContinuation = when {
             !scopeIsCurrent() || !targetIsCurrent() -> HandoffContinuation.NotCurrent
+            !grantHeld() -> HandoffContinuation.Safe
             !authorizations.allowsTargetApp(target, task.id) -> HandoffContinuation.NotCurrent
             else -> {
-                val check = actor.verifySafeAfterHandoff(consent, interaction) { verify ->
-                    underGrant(verify, status("unavailable")) ?: status("rejected")
+                val check = call.withinHandoffDeadline {
+                    actor.verifySafeAfterHandoff(consent, interaction) { verify ->
+                        underGrant(verify, status("unavailable")) ?: status("rejected")
+                    }
                 }
-                // Grant was current above and re-checked inside underGrant; scope/target are
-                // re-evaluated after the screen check so nothing stale can continue the model.
-                handoffContinuation(
+                // Grant was current above and re-checked inside underGrant; Grant, scope and
+                // target are re-evaluated after the wait so nothing stale can continue the model.
+                suspend fun current(status: String?, reason: String?) = handoffContinuation(
                     scopeCurrent = scopeIsCurrent(),
-                    grantCurrent = (check["status"] as? JsonPrimitive)?.content != "rejected",
+                    grantCurrent = authorizations.allowsTargetApp(target, task.id),
                     targetCurrent = targetIsCurrent(),
-                    safeScreenStatus = (check["status"] as? JsonPrimitive)?.content
-                        ?.takeIf { (check["safe"] as? JsonPrimitive)?.content == "true" },
-                    safeScreenReason = (check["reason"] as? JsonPrimitive)?.content,
+                    safeScreenStatus = status,
+                    safeScreenReason = reason,
                 )
+                val status = (check["status"] as? JsonPrimitive)?.content
+                val continuation = current(
+                    status?.takeIf { (check["safe"] as? JsonPrimitive)?.content == "true" },
+                    (check["reason"] as? JsonPrimitive)?.content,
+                )
+                when {
+                    status == "rejected" -> HandoffContinuation.NotCurrent
+                    continuation != HandoffContinuation.Safe -> continuation
+                    else -> {
+                        // The User is still in Logistics: ask them back before going on.
+                        call.awaitReturn { notifyHandoffChecked(context, task.id, returnTo) }
+                        current("observed", null)
+                    }
+                }
             }
         }
 
@@ -118,7 +142,7 @@ internal class LogisticsTargetActor(
                 if (!awaitHandoff(currentCode, null, resumed.executed, resumed.launched, resumed.accepted)) {
                     return status("cancelled")
                 }
-                when (val continuation = verifyContinuation()) {
+                when (val continuation = verifyContinuation(null)) {
                     HandoffContinuation.Safe -> return if (resumed.executed || resumed.launched) {
                         afterHandoffEffectResult(synthesizedHandoffObservation(resumed), resumed.executed)
                     } else {
@@ -168,7 +192,7 @@ internal class LogisticsTargetActor(
                     if (!awaitHandoff(currentCode, confirm.screen.activity.componentName, executed, launched, accepted)) {
                         return status("cancelled")
                     }
-                    when (val continuation = verifyContinuation()) {
+                    when (val continuation = verifyContinuation(confirm.screen.activity.componentName)) {
                         HandoffContinuation.Safe -> {
                             // The handoff is complete and the screen is verified safe, but
                             // no tree is released here: Continue is not a read approval.
@@ -186,15 +210,19 @@ internal class LogisticsTargetActor(
             }
             if (!waiting) return observation
             // Nothing executed or launched yet: after Continue, require the same fresh
-            // verification before re-entering the takeover/approval flow (which re-previews
-            // and re-approves; the old action is never silently replayed).
+            // verification before going on. The pause voided every screen number, so a numbered
+            // action goes back to the model for a fresh read. Any other action re-enters the
+            // takeover/approval flow, which re-approves it; nothing is silently replayed.
             var currentCode = code
             while (true) {
                 if (!awaitHandoff(currentCode, confirm.screen.activity.componentName)) return status("cancelled")
-                when (val continuation = verifyContinuation()) {
+                when (val continuation = verifyContinuation(confirm.screen.activity.componentName)) {
                     HandoffContinuation.Safe -> {
                         // Verified safe: the handoff is over, so later saves are normal
                         // again before the takeover/approval flow re-previews the action.
+                        if (actionRequest.number != null || actionRequest.submitNumber != null) {
+                            return handoffCompletedResult(checkNotNull(currentCode), targetPackage)
+                        }
                         call.task.clearSensitiveHandoff()
                         break
                     }

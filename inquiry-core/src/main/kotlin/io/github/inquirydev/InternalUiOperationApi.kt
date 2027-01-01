@@ -34,6 +34,11 @@ class TargetAppReadInteraction internal constructor(
     /** Current Task identity, so screen snapshots are addressable only within their owning Task. */
     @get:JvmSynthetic
     val taskId: String get() = call.task.id
+
+    /** Whether this call has found or been given a Target App Grant. */
+    internal var grantHeld = false
+        private set
+
     @JvmSynthetic
     suspend fun awaitTarget(wait: suspend () -> Boolean): Boolean =
         call.waitForUser(HostUiKind.UiOperationConsent) { wait() }
@@ -44,10 +49,14 @@ class TargetAppReadInteraction internal constructor(
         present: suspend (HostUiRequest) -> ApprovalScope?,
     ): Boolean {
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
-        if (authorizations.allowsTargetApp(target, call.task.id)) return true
+        if (authorizations.allowsTargetApp(target, call.task.id)) {
+            grantHeld = true
+            return true
+        }
         val scope = awaitApproval(HostUiKind.UiOperationGrant, present) ?: return false
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
         authorizations.rememberTargetApp(target, scope, call.task.id, name)
+        grantHeld = true
         return true
     }
 

@@ -119,6 +119,27 @@ class SensitiveHandoffRestartTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun handoffDeadlineExpiresWhileContinueWaitsForTheTarget() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-sensitive-wait-deadline").toFile()
+        val (inquiry, task) = startSensitiveLaunch(host, target, service, records)
+        shadowOf(service).setWindows(emptyList())
+        inquiry.tools.hostUi.attach(host)
+        click("Sensitive screen", "Continue")
+        inquiry.tools.hostUi.detach(host)
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        try {
+            await { task.state.value.result != null }
+        } finally {
+            runBlockingSdk { inquiry.cancel(task.id) }
+        }
+        assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired), task.state.value.result)
+        assertEquals("nothing is inspected before the Target App arrives", checks, shadow.windowQueries)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun handoffDeadlineExpiresAcrossRestartWithoutReadingOrCallingTheModel() = withFixture { host, target, service ->
         val records = Files.createTempDirectory("inquiry-sensitive-deadline").toFile()
         val (original, task) = startSensitiveLaunch(host, target, service, records)
@@ -212,8 +233,8 @@ class SensitiveHandoffRestartTest {
         assertNull(resumed.state.value.result)
         assertEquals(0, modelCalls.get())
         recovered.tools.hostUi.attach(host)
-        showWindow(service, target, effects = effects)
-        click("Sensitive screen", "Continue")
+        continueThenReachTarget(recovered, host) { showWindow(service, target, effects = effects) }
+        recovered.tools.hostUi.attach(host)
         prepareType(target, service, effects)
         await {
             modelCalls.get() == 2 || resumed.state.value.result != null ||
@@ -234,6 +255,45 @@ class SensitiveHandoffRestartTest {
         await { resumed.state.value.result != null }
         assertTrue(resumed.state.value.result is TaskResult.Completed)
         assertEquals(1, effects.get())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun restartedLaunchThatNeverHeldAGrantContinuesWithoutReading() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-pause-before-grant").toFile()
+        val original = fixtureInquiry(host, target, records) { request, emit ->
+            check(request.history.isEmpty())
+            emit(ModelOutput.Call(ToolCall("old-launch", "operate_fixture",
+                """{"action":"open_app","consequential":false}""")))
+        }
+        original.tools.hostUi.attach(host)
+        val task = original.submit(fixtureRequest(target, setOf("operate_fixture", "read_fixture")))
+        click("Operate Logistics screen", "Prepare action")
+        await { service.serviceInfo.eventTypes != 0 }
+        original.tools.hostUi.detach(host)
+        service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            packageName = "com.example.other"
+            className = "com.example.other.Main"
+        })
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused }
+        val restarted = restartRecords(original, task, records)
+        val recovered = fixtureInquiry(host, target, restarted) { request, emit ->
+            emit(ModelOutput.Text(request.history.single().result.value.toString()))
+        }
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await { resumed.state.value.pendingHostUi != null || resumed.state.value.result != null }
+        assertNull(resumed.state.value.result)
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        recovered.tools.hostUi.attach(host)
+        click("Screen reading paused", "Continue")
+        await { resumed.state.value.result != null }
+        val completed = (resumed.state.value.result as TaskResult.Completed).text
+        assertTrue(completed, completed.contains("\"status\":\"launched\""))
+        assertTrue(completed, completed.contains("\"tree\":null"))
+        assertEquals(checks, shadow.windowQueries)
+        assertTrue(overlayWindows().isEmpty())
     }
 
     @Test
@@ -282,15 +342,17 @@ class SensitiveHandoffRestartTest {
 
         recovered.tools.hostUi.attach(host)
         val firstPrompt = resumed.state.value.pendingHostUi?.id
-        click("Sensitive screen", "Continue")
+        continueThenReachTarget(recovered, host) { showWindow(service, target, sensitive = true) }
         await {
             resumed.state.value.pendingHostUi?.let { it.kind == HostUiKind.SensitiveScreen && it.id != firstPrompt } == true
         }
         assertEquals(0, modelCalls.get())
         assertTrue(shadow.windowQueries > checksAtRestart)
+        assertEquals("protected_input", resumed.state.value.pendingHostUi?.category)
 
-        showWindow(service, target, sensitive = false)
-        click("Sensitive screen", "Continue")
+        recovered.tools.hostUi.attach(host)
+        continueThenReachTarget(recovered, host) { showWindow(service, target, sensitive = false) }
+        recovered.tools.hostUi.attach(host)
         await { resumed.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover || resumed.state.value.result != null }
         assertEquals(1, modelCalls.get())
         prepareRead(recovered, host, target, service, grant = false, approve = false)
@@ -422,8 +484,7 @@ class SensitiveHandoffRestartTest {
                 available.set(true)
                 val firstRequestId = resumed.state.value.pendingHostUi?.id
                 secondInquiry.tools.hostUi.attach(host)
-                showWindow(service, target, sensitive = true)
-                click("Sensitive screen", "Continue")
+                continueThenReachTarget(secondInquiry, host) { showWindow(service, target, sensitive = true) }
                 await {
                     val pending = resumed.state.value.pendingHostUi
                     pending?.kind == HostUiKind.SensitiveScreen && pending.id != firstRequestId &&
@@ -436,8 +497,8 @@ class SensitiveHandoffRestartTest {
                 // passes and the Task continues from the fresh screen with the launch
                 // reported honestly -- no tree, no replay, no sensitive content.
                 secondInquiry.tools.hostUi.attach(host)
-                showWindow(service, target, sensitive = false)
-                click("Sensitive screen", "Continue")
+                continueThenReachTarget(secondInquiry, host) { showWindow(service, target, sensitive = false) }
+                secondInquiry.tools.hostUi.attach(host)
                 await { resumed.state.value.result != null }
                 val completed = (resumed.state.value.result as TaskResult.Completed).text
                 assertTrue("expected launched, was $completed", completed.contains("\"status\":\"launched\""))
@@ -551,6 +612,16 @@ class SensitiveHandoffRestartTest {
     private fun typeCall(id: String, text: String) = ToolCall(
         id, "operate_fixture", """{"action":"type","consequential":false,"number":2,"text":"$text"}""",
     )
+
+    /** The Host App is in front at Continue; the Target App is listed only after the User switches. */
+    private fun continueThenReachTarget(inquiry: Inquiry, host: Activity, reach: () -> Unit) {
+        val shadow = shadowOf(currentService())
+        shadow.setWindows(emptyList())
+        click("Sensitive screen", "Continue")
+        inquiry.tools.hostUi.detach(host)
+        await { (currentService() as ScreenObservationService).serviceInfo.eventTypes != 0 }
+        reach()
+    }
 
     private fun prepareType(target: ComponentName, service: ScreenObservationService, effects: AtomicInteger) {
         click("Operate Logistics screen", "Prepare action")
@@ -745,7 +816,7 @@ class SensitiveHandoffRestartTest {
             ?.window?.decorView?.let(::labels)?.map { it.text } ?: emptyList()
 
     private fun await(condition: () -> Boolean) {
-        val deadline = System.nanoTime() + 7_000_000_000L
+        val deadline = System.nanoTime() + 40_000_000_000L
         while (!condition() && System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(10)

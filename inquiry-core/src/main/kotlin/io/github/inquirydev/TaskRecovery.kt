@@ -20,6 +20,8 @@ internal data class SensitiveHandoffPending(
     /** Older read checkpoints set this to false even for Sensitive Screens. */
     val resumeInHandoff: Boolean = true,
     val deadlineEpochMillis: Long? = null,
+    /** False only when the parked call never held a Target App Grant; null when unrecorded. */
+    val grantHeld: Boolean? = null,
 ) {
     fun resumesHandoff() = resumeInHandoff || SensitiveScreenReason.entries.any { it.code == category }
 }
