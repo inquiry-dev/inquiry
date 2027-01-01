@@ -578,6 +578,21 @@ class ConsentedObservationTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackWaitsWhileTheClosingWindowHasNoContent() =
+        checkBack(landsOnHome = true, emptyMillis = 600) { _, service ->
+            windowsChanged(service)
+            sendTransition(service, homeApp, 4)
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun approvedBackToAWindowThatStaysWithoutContentIsHandedOver() =
+        checkBack("protected_window", emptyMillis = 60_000) { _, _ -> }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun approvedBackWaitsForHomeToAnnounceItself() = checkBack(landsOnHome = true) { _, service ->
         windowsChanged(service)
         Handler(Looper.getMainLooper()).postDelayed({ sendTransition(service, homeApp, 4) }, 600)
@@ -1483,6 +1498,8 @@ class ConsentedObservationTest {
         expectedPause: String? = null,
         fromHome: Boolean = true,
         landsOnHome: Boolean = false,
+        /** How long the Logistics window stays listed without content after Back. */
+        emptyMillis: Long = 0,
         transition: (ComponentName, AccessibilityService) -> Unit,
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
@@ -1520,9 +1537,16 @@ class ConsentedObservationTest {
                 var readsAtTransition = 0
                 connection.afterBack = {
                     readsAtTransition = CountingWindow.reads
-                    showWindow(service, host.componentName, "Private Host content", sendEvent = false, windowId = 4)
-                    exposeOverlayWindows(service)
-                    transition(host.componentName, service)
+                    fun leave() {
+                        showWindow(service, host.componentName, "Private Host content", sendEvent = false, windowId = 4)
+                        exposeOverlayWindows(service)
+                        transition(host.componentName, service)
+                    }
+                    if (emptyMillis == 0L) leave() else {
+                        showWindow(service, target, "", includeTree = false, sendEvent = false)
+                        exposeOverlayWindows(service)
+                        Handler(Looper.getMainLooper()).postDelayed(::leave, emptyMillis)
+                    }
                 }
                 tapOverlay(service, "Approve action")
                 await { task.state.value.pendingHostUi?.kind in setOf(HostUiKind.UiOperationPaused, HostUiKind.SensitiveScreen) ||
@@ -1542,7 +1566,8 @@ class ConsentedObservationTest {
                     assertFalse(text.contains("Private other content"))
                     assertEquals(2, calls.get())
                 } else {
-                    assertEquals(HostUiKind.UiOperationPaused, task.state.value.pendingHostUi?.kind)
+                    assertEquals(if (expectedPause == "protected_window") HostUiKind.SensitiveScreen
+                        else HostUiKind.UiOperationPaused, task.state.value.pendingHostUi?.kind)
                     assertEquals(expectedPause, task.state.value.pendingHostUi?.category)
                     assertEquals(1, calls.get())
                 }
