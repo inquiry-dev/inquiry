@@ -53,6 +53,11 @@ public final class LogisticsActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Android delivers a tap on the icon here when another app opened this one. The User is
+        // switching back to the screen they left, not starting over.
+        if (intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            return;
+        }
         setIntent(intent);
         displayIntent(intent);
     }
