@@ -172,10 +172,11 @@ continues saved work).
    service is enabled, choose **Resume Task**, and confirm. The Task must
    wait for you again without observing the screen.
 4. Complete the synthetic sign-in yourself. In the Inspector choose
-   **Continue in Host**, then tap **Continue** in the SDK prompt. This
-   requests a fresh safety check. If the screen is still sensitive, the
-   handoff stays pending. Once safe, confirm **Prepare read**, switch back
-   to Logistics and approve a new read. Only this approval can release
+   **Continue in Host**, tap **Continue** in the SDK prompt, then switch
+   to Logistics within 30 seconds for a fresh safety check. If you don't
+   arrive in time or the screen is still sensitive, the handoff stays
+   pending. Once safe, return to the Host, confirm **Prepare read**,
+   switch back to Logistics and approve a new read. Only this approval can release
    the new tree. The old action and approval must never be replayed.
 
 The Host test uses the real reader and Inspector with controlled Android
