@@ -137,6 +137,165 @@ class SensitiveHandoffRestartTest {
         assertEquals("nothing is inspected before the Target App arrives", checks, shadow.windowQueries)
     }
 
+    // After a safe check the User is still in Logistics. That wait belongs to the same handoff.
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun handoffDeadlineExpiresWhileTheUserStaysInTheTargetAfterASafeCheck() =
+        withFixture { host, target, service ->
+            val records = Files.createTempDirectory("inquiry-sensitive-return-deadline").toFile()
+            val (inquiry, task) = startSensitiveLaunch(host, target, service, records, handoffMillis = 6_000)
+            try {
+                passCheckAndStayInTarget(inquiry, task, host, target, service)
+                await { task.state.value.result != null }
+                assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired), task.state.value.result)
+                assertNull(task.state.value.pendingHostUi)
+                assertTrue(notifications(host).isEmpty())
+            } finally {
+                if (task.state.value.result == null) runBlockingSdk { inquiry.cancel(task.id) }
+            }
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun restartedLaunchDeadlineExpiresWhileTheUserStaysInTheTarget() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-restarted-return-deadline").toFile()
+        val (original, task) = startSensitiveLaunch(host, target, service, records, handoffMillis = 20_000)
+        val restarted = restartRecords(original, task, records)
+        assertRestartedDeadline(host, target, service, restarted, task.id, setOf("operate_fixture"))
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun restartedReadDeadlineExpiresWhileTheUserStaysInTheTarget() = withFixture { host, target, service ->
+        val names = setOf("read_fixture")
+        val records = Files.createTempDirectory("inquiry-restarted-read-deadline").toFile()
+        val original = fixtureInquiry(host, target, records) { request, emit ->
+            check(request.history.isEmpty())
+            emit(ModelOutput.Call(ToolCall("old-read", "read_fixture", "{}")))
+        }
+        original.tools.hostUi.attach(host)
+        val task = original.submit(fixtureRequest(target, names).copy(
+            limits = TaskLimits(sensitiveHandoffTimeoutMillis = 20_000),
+        ))
+        prepareRead(original, host, target, service, grant = true, sensitive = true)
+        await { task.state.value.pendingHostUi?.kind == HostUiKind.SensitiveScreen }
+        val restarted = restartRecords(original, task, records)
+        assertRestartedDeadline(host, target, service, restarted, task.id, names)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun cancelEndsTheWaitForTheUserToReturnAfterASafeCheck() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-return-cancel").toFile()
+        val (inquiry, task) = startSensitiveLaunch(host, target, service, records, handoffMillis = 60_000)
+        passCheckAndStayInTarget(inquiry, task, host, target, service)
+        val cancelled = CoroutineScope(Dispatchers.Default).async { inquiry.cancel(task.id) }
+        await { cancelled.isCompleted && task.state.value.result != null }
+        assertEquals(TaskResult.Cancelled, task.state.value.result)
+        assertTrue(notifications(host).isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun totalDeadlineEndsTheWaitForTheUserToReturnAfterASafeCheck() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-return-total").toFile()
+        val (inquiry, task) = startSensitiveLaunch(host, target, service, records,
+            handoffMillis = 60_000, totalMillis = 8_000)
+        try {
+            passCheckAndStayInTarget(inquiry, task, host, target, service)
+            await { task.state.value.result != null }
+            assertEquals(TaskResult.LimitReached, task.state.value.result)
+            assertTrue(notifications(host).isEmpty())
+        } finally {
+            if (task.state.value.result == null) runBlockingSdk { inquiry.cancel(task.id) }
+        }
+    }
+
+    // A record saved before the field existed must not read as "no Grant was ever needed".
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [ConsentedObservationTest.CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun savedHandoffWithoutGrantHeldAndNoGrantIsTerminalOnContinue() = withFixture { host, target, service ->
+        val records = Files.createTempDirectory("inquiry-old-record").toFile()
+        val (original, task) = startSensitiveLaunch(host, target, service, records, handoffMillis = 60_000)
+        runBlockingSdk { original.authorizations.list().forEach { assertTrue(original.authorizations.revoke(it.id)) } }
+        val restarted = restartRecords(original, task, records)
+        var removed = 0
+        restarted.walk().filter { it.isFile }.forEach { file ->
+            val saved = file.readText()
+            val old = saved.replace(Regex(""","grantHeld":(true|false)|"grantHeld":(true|false),"""), "")
+            if (old != saved) { removed++; file.writeText(old) }
+        }
+        assertTrue("the saved record carried grantHeld", removed > 0)
+        val recovered = fixtureInquiry(host, target, restarted) { request, emit ->
+            emit(ModelOutput.Text(request.history.single().result.value.toString()))
+        }
+        runBlockingSdk { recovered.authorizations.list().forEach { assertTrue(recovered.authorizations.revoke(it.id)) } }
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(task.id) })
+        await { resumed.state.value.pendingHostUi != null || resumed.state.value.result != null }
+        val shadow = shadowOf(service) as ServiceConnection
+        val checks = shadow.windowQueries
+        ConsentedObservationTest.CountingWindow.reads = 0
+        while (shadowOf(host.application).nextStartedActivity != null) Unit
+        recovered.tools.hostUi.attach(host)
+        click("Sensitive screen", "Continue")
+        await { resumed.state.value.result != null }
+        assertEquals("""{"status":"unavailable"}""", (resumed.state.value.result as TaskResult.Completed).text)
+        assertEquals(checks, shadow.windowQueries)
+        assertEquals(0, ConsentedObservationTest.CountingWindow.reads)
+        assertNull(shadowOf(host.application).nextStartedActivity)
+        assertEquals(0, service.serviceInfo.eventTypes)
+    }
+
+    private fun notifications(host: Activity) =
+        host.getSystemService(NotificationManager::class.java).activeNotifications.toList()
+
+    /** Continue, switch to a safe Target App, and leave the User there. */
+    private fun passCheckAndStayInTarget(
+        inquiry: Inquiry,
+        task: TaskHandle,
+        host: Activity,
+        target: ComponentName,
+        service: ScreenObservationService,
+    ) {
+        inquiry.tools.hostUi.attach(host)
+        continueThenReachTarget(inquiry, host) { showWindow(service, target, sensitive = false) }
+        await { task.state.value.result != null || task.state.value.pendingHostUi?.kind == HostUiKind.Foreground }
+        assertNull("the check passed and the User is still in the Target App", task.state.value.result)
+    }
+
+    private fun assertRestartedDeadline(
+        host: Activity,
+        target: ComponentName,
+        service: ScreenObservationService,
+        records: File,
+        taskId: String,
+        names: Set<String>,
+    ) {
+        val modelCalls = AtomicInteger()
+        val recovered = fixtureInquiry(host, target, records) { _, emit ->
+            modelCalls.incrementAndGet()
+            emit(ModelOutput.Text("The model must not continue"))
+        }
+        val resumed = requireNotNull(runBlockingSdk { recovered.resume(taskId) })
+        try {
+            await { resumed.state.value.pendingHostUi != null || resumed.state.value.result != null }
+            passCheckAndStayInTarget(recovered, resumed, host, target, service)
+            await { resumed.state.value.result != null }
+            assertEquals(TaskResult.Failed(TaskResult.Failed.Reason.SensitiveHandoffExpired), resumed.state.value.result)
+            assertNull(resumed.state.value.pendingHostUi)
+            assertEquals(0, modelCalls.get())
+            assertTrue(notifications(host).isEmpty())
+        } finally {
+            if (resumed.state.value.result == null) runBlockingSdk { recovered.cancel(taskId) }
+        }
+    }
+
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -576,6 +735,8 @@ class SensitiveHandoffRestartTest {
         target: ComponentName,
         service: ScreenObservationService,
         records: File,
+        handoffMillis: Long = 2_000,
+        totalMillis: Long? = null,
     ): Pair<Inquiry, TaskHandle> {
         val inquiry = fixtureInquiry(host, target, records) { request, emit ->
             check(request.history.isEmpty())
@@ -584,7 +745,7 @@ class SensitiveHandoffRestartTest {
         }
         inquiry.tools.hostUi.attach(host)
         val task = inquiry.submit(fixtureRequest(target, setOf("operate_fixture")).copy(
-            limits = TaskLimits(sensitiveHandoffTimeoutMillis = 2_000),
+            limits = TaskLimits(sensitiveHandoffTimeoutMillis = handoffMillis, totalTimeoutMillis = totalMillis),
         ))
         click("Operate Logistics screen", "Prepare action")
         await { service.serviceInfo.eventTypes != 0 }

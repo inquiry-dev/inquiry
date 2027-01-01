@@ -182,9 +182,14 @@ internal suspend fun <T : Any> HostUiCall.withinHandoffDeadline(block: suspend (
         ?.takeIf { System.currentTimeMillis() < deadline } ?: throw SensitiveHandoffExpired()
 }
 
-/** Wait for a Host screen again, showing [notify] while the User is elsewhere. */
+/**
+ * Wait for a Host screen again, showing [notify] while the User is elsewhere. The handoff is
+ * still pending until then, so its deadline bounds this wait too.
+ */
 internal suspend fun HostUiCall.awaitReturn(notify: () -> (() -> Unit)) {
-    lock.withLock { withContext(Dispatchers.Main.immediate) { awaitForeground(notify) } }
+    withinHandoffDeadline {
+        lock.withLock { withContext(Dispatchers.Main.immediate) { awaitForeground(notify) } }
+    }
 }
 
 /** Keep the handoff pending while the User is in the Target App. */

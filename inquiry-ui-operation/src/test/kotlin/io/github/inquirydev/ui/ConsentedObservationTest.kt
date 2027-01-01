@@ -2,6 +2,10 @@
 
 package io.github.inquirydev.ui
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.coroutines.CompletableDeferred
+import io.github.inquirydev.ModelImage
+import io.github.inquirydev.CheckedTargetAppScreen
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
@@ -10,6 +14,7 @@ import android.app.Dialog
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
@@ -43,6 +48,7 @@ import io.github.inquirydev.HostUiKind
 import io.github.inquirydev.Inquiry
 import io.github.inquirydev.ModelRequest
 import io.github.inquirydev.ModelOutput
+import io.github.inquirydev.ScreenshotCapability
 import io.github.inquirydev.TaskHandle
 import io.github.inquirydev.TaskRequest
 import io.github.inquirydev.TaskResult
@@ -53,6 +59,10 @@ import io.github.inquirydev.UiOperationCapability
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -585,6 +595,195 @@ class ConsentedObservationTest {
         sendTransition(service, homeApp, 4, eventTime = 0L)
     }
 
+    // Settling can last seconds, long enough to leave for another app and come back.
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppWhileAReadSettlesEndsItWithoutATree() = settlingRead { service, host, inquiry, task, target ->
+        sendTransition(service, ComponentName("other.app", "other.app.Activity"), 5)
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        assertPausedForAnotherWindow(task)
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun goingHomeWhileAReadSettlesEndsItWithoutATree() = settlingRead { service, host, inquiry, task, target ->
+        sendTransition(service, homeApp, 5)
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        assertPausedForAnotherWindow(task)
+    }
+
+    // A starting window or dialog of the Target App itself is announced under its package.
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun theTargetsOwnWindowWhileAReadSettlesDoesNotEndIt() = settlingRead { service, _, _, task, target ->
+        sendTransition(service, ComponentName(target.packageName, "android.widget.FrameLayout"), 3)
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        await { task.state.value.result != null }
+        val text = (task.state.value.result as TaskResult.Completed).text
+        assertTrue(text, text.contains("Held at depot"))
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun aGrantRevokedWhileAReadSettlesIsTerminalWithoutReading() = settlingRead { service, _, inquiry, task, target ->
+        runBlocking { inquiry.authorizations.list().forEach { assertTrue(inquiry.authorizations.revoke(it.id)) } }
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        await { task.state.value.result != null }
+        val text = (task.state.value.result as TaskResult.Completed).text
+        assertTrue(text, text.contains("rejected"))
+        assertEquals(0, CountingWindow.reads)
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppWhileAScreenshotSettlesEndsItWithoutAnImage() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                CountingWindow.reads = 0
+                val reader = ReflectionHelpers.callConstructor(
+                    ScopedScreenshotReader::class.java,
+                    ReflectionHelpers.ClassParameter.from(Context::class.java, host.applicationContext),
+                    ReflectionHelpers.ClassParameter.from(MutableStateFlow::class.java,
+                        MutableStateFlow<ScreenshotCapability>(ScreenshotCapability.Ready)),
+                )
+                val scope = CoroutineScope(Dispatchers.Main)
+                val screen = scope.async { checkNotNull(service.awaitScreenshot(reader))() }
+                await { service.serviceInfo.eventTypes != 0 }
+                shadowOf(service).setWindows(emptyList())
+                sendTransition(service, target, 3)
+                shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+                val heardFrom = service.serviceInfo.packageNames
+                sendTransition(service, ComponentName("other.app", "other.app.Activity"), 5)
+                showWindow(service, target, "Held at depot", sendEvent = false)
+                await { screen.isCompleted }
+                val checked = runBlocking { screen.await() }
+                assertEquals(JsonPrimitive("waiting_for_user"), checked.observation["status"])
+                assertEquals(JsonPrimitive("unexpected_window"), checked.observation["reason"])
+                assertNull(checked.observation["tree"])
+                assertNull(checked.image)
+                assertEquals(0, CountingWindow.reads)
+                assertNull("other apps must be heard from while settling", heardFrom)
+                assertEquals(0, service.serviceInfo.eventTypes)
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    // Recognition runs after settling and can take seconds too.
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppWhileAScreenshotIsCheckedDiscardsTheImage() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val reader = ReflectionHelpers.callConstructor(
+                    ScopedScreenshotReader::class.java,
+                    ReflectionHelpers.ClassParameter.from(Context::class.java, host.applicationContext),
+                    ReflectionHelpers.ClassParameter.from(MutableStateFlow::class.java,
+                        MutableStateFlow<ScreenshotCapability>(ScreenshotCapability.Ready)),
+                )
+                val recognized = CompletableDeferred<Unit>()
+                var left: () -> String? = { null }
+                var checking = false
+                val scope = CoroutineScope(Dispatchers.Main)
+                val screen = scope.async {
+                    checkNotNull(service.awaitScreenshot(reader) { _, ended ->
+                        left = ended
+                        checking = true
+                        recognized.await()
+                        CheckedTargetAppScreen(
+                            buildJsonObject { put("status", "screenshot_observed") },
+                            ModelImage("image/png", "AQ=="),
+                        )
+                    })()
+                }
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, "Held at depot")
+                await { checking }
+                assertNull(left())
+                sendTransition(service, ComponentName("other.app", "other.app.Activity"), 5)
+                sendTransition(service, target, 3)
+                assertEquals("unexpected_window", left())
+                recognized.complete(Unit)
+                await { screen.isCompleted }
+                val checked = runBlocking { screen.await() }
+                assertEquals(JsonPrimitive("waiting_for_user"), checked.observation["status"])
+                assertNull(checked.image)
+                assertEquals(0, service.serviceInfo.eventTypes)
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    /** Approves a generic read, then announces the Target App before its window is listed. */
+    private fun settlingRead(
+        block: (ScreenObservationService, Activity, Inquiry, TaskHandle, ComponentName) -> Unit,
+    ) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host)
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            try {
+                val inquiry = Inquiry(host, mapOf("fixture" to {
+                    ToolModelClient { request, emit ->
+                        val previous = request.history.lastOrNull()
+                        if (previous == null) emit(ModelOutput.Call(ToolCall("read", "read_fixture", "{}")))
+                        else emit(ModelOutput.Text(previous.result.value.toString()))
+                        TokenUsage(1, 1)
+                    }
+                }))
+                UiOperation.install(host, inquiry, "read_fixture", target, isTrustedTarget = { true })
+                inquiry.tools.hostUi.attach(host)
+                val task = inquiry.submit(TaskRequest("Read the synthetic shipment", "fixture",
+                    allowedApps = setOf(target.packageName)))
+                click("Target App Grant", "Grant access")
+                click("Read visible screen", "Read once")
+                await { service.serviceInfo.eventTypes == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED }
+                inquiry.tools.hostUi.detach(host)
+                CountingWindow.reads = 0
+                shadowOf(service).setWindows(emptyList())
+                sendTransition(service, target, 3)
+                shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+                try {
+                    block(service, host, inquiry, task, target)
+                } finally {
+                    if (task.state.value.result == null) {
+                        val cancelled = CoroutineScope(Dispatchers.Default).async { inquiry.cancel(task.id) }
+                        await { cancelled.isCompleted && task.state.value.result != null }
+                    }
+                }
+            } finally {
+                service.onDestroy()
+            }
+        }
+    }
+
+    private fun assertPausedForAnotherWindow(task: TaskHandle) {
+        await { task.state.value.result != null ||
+            task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused }
+        assertNull("no tree may follow an app switch", task.state.value.result)
+        assertEquals("unexpected_window", task.state.value.pendingHostUi?.category)
+        assertEquals(0, CountingWindow.reads)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi", shadows = [CountingWindow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anotherAppAfterHomeAndBeforeTheBackReadbackIsNeverRead() = checkBack(landsOnHome = true) { _, service ->
+        sendTransition(service, homeApp, 4)
+        showWindow(service, ComponentName("other.app", "other.app.Activity"), "Private other content", windowId = 5)
+    }
+
     @Test fun targetListedAndFocusedAfterItsArrivalEventIsStillRead() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
@@ -705,6 +904,7 @@ class ConsentedObservationTest {
                     assertEquals(JsonPrimitive(if (landsOnHome) "unknown" else host.packageName), result["foreground"])
                     assertNull(result["tree"])
                     assertFalse(text.contains("Private Host content"))
+                    assertFalse(text.contains("Private other content"))
                     assertEquals(2, calls.get())
                 } else {
                     assertEquals(HostUiKind.UiOperationPaused, task.state.value.pendingHostUi?.kind)
