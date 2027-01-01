@@ -306,6 +306,18 @@ class LogisticsActorOverlayTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun homeAnnouncedLastWhileTheTargetSettlesMakesItSettleAgain() = awaitingRead {
+        showWindow(service, target)
+        pass(400)
+        stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        pass(200)
+        assertTrue("no panel before the target has settled again", overlayWindows().isEmpty())
+        assertGrantPanel()
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun targetThatNeverGetsFocusTimesOutPaused() = awaitingRead {
         stateEvent(target.packageName, target.className, 3)
         listWindows(applicationWindow(3, focused = false))
@@ -514,6 +526,22 @@ class LogisticsActorOverlayTest {
     @Test
     @Config(qualifiers = "w420dp-h820dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun homeAnnouncedAfterTheTargetSettledOnContinueAsksAgain() = awaitingAction("open_app") {
+        pauseUnderAGrant()
+        val first = continueFromTheHost()
+        assertStillWaiting()
+        onTrustCheck = {
+            onTrustCheck = null
+            stateEvent(HOME_PACKAGE, "$HOME_PACKAGE.Launcher", 7)
+        }
+        showWindow(service, target)
+        assertAskedAgain(first, "ui_operation_paused")
+        assertNull("the trust check ran", onTrustCheck)
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun grantRevokedWhileContinueWaitsIsTerminal() = awaitingAction("open_app") {
         pauseUnderAGrant()
         continueFromTheHost()
@@ -641,6 +669,8 @@ class LogisticsActorOverlayTest {
         ToolCall("act", "operate_fixture", """{"action":"$action","consequential":false}"""),
         "Operate Logistics screen", "Prepare action", block)
 
+    private var onTrustCheck: (() -> Unit)? = null
+
     private fun awaiting(call: ToolCall, title: String, button: String, block: Waiting.() -> Unit) =
         withActor { host, target ->
             shadowOf(host.packageManager).addResolveInfoForIntent(
@@ -665,7 +695,10 @@ class LogisticsActorOverlayTest {
                     TokenUsage(1, 1)
                 }
             }))
-            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) {
+                onTrustCheck?.invoke()
+                true
+            }
             inquiry.tools.hostUi.attach(host)
             val task = inquiry.submit(TaskRequest("Operate the synthetic orders", "fixture",
                 integrations = setOf("operate_fixture", "read_fixture"), allowedApps = setOf(target.packageName),

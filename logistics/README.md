@@ -65,7 +65,7 @@ In the Automation build's **Inquiry Logistics Reader**, tap **Operate orders dem
 
 Build `:host-app:assembleFullDebug` from the repository root and install it alongside the Logistics debug APK built with the same signing key. Open **Inquiry Logistics Reader** from the full build on Android 14 or newer and enable its **Inquiry Screen Reader** in Accessibility Settings. On Android 11–13 the full build reports screenshots as unsupported and still offers the tree reader.
 
-Waiting for the Target App window to settle counts toward the 30-second switch wait, and the eight-second capture limit starts only after it. Once Logistics has arrived, switching to any other app ends that read or capture, even if you switch straight back.
+Waiting for the Target App window to settle counts toward the 30-second switch wait, and the eight-second capture limit starts only after it. Once Logistics has arrived and settled, switching to any other app ends that read or capture, even if you switch straight back.
 
 1. In the synthetic Logistics app, open **Delivery status image**. Return to the full reader, tap **Read logistics screen**, then confirm **Prepare read**. Switch to Logistics within 30 seconds, grant access if prompted, answer the question, and approve one read.
 2. After the tree read, return to the reader. Confirm **Capture once**, then switch back to the same Logistics screen. Inquiry checks the whole window at its original resolution with the three recognizers in sequence. It adds the tree's component numbers after the checks pass.
