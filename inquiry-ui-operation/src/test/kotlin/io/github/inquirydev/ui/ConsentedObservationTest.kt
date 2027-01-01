@@ -646,6 +646,27 @@ class ConsentedObservationTest {
         assertPausedForAnotherWindow(task)
     }
 
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun recentsAnnouncedLateWhileTheTargetIsInFrontDoesNotEndTheRead() = settlingRead { service, _, _, task, target ->
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        sendTransition(service, homeApp, 5)
+        await { task.state.value.result != null || task.state.value.pendingHostUi != null }
+        val text = (task.state.value.result as TaskResult.Completed).text
+        assertTrue(text, text.contains("Held at depot"))
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun goingHomeEndsTheReadEvenIfTheTargetIsStillListedWhenHomeIsAnnounced() = settlingRead { service, _, _, task, target ->
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        sendTransition(service, homeApp, 5)
+        shadowOf(service).setWindows(emptyList())
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        assertPausedForAnotherWindow(task)
+    }
+
     // A starting window or dialog of the Target App itself is announced under its package.
     @Test
     @Config(shadows = [CountingWindow::class])
@@ -1399,6 +1420,7 @@ class ConsentedObservationTest {
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
+            installHome(host)
             val target = installSyntheticTarget(host)
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")

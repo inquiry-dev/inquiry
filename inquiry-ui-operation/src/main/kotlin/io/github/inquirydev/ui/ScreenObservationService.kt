@@ -94,6 +94,8 @@ class ScreenObservationService : AccessibilityService() {
                     request.arrival = target
                     request.signal.trySend(target)
                 } else if (arrival.windowId != event.windowId) request.end("unexpected_window")
+            arrival != null && !request.settled && source in request.transitionPackages &&
+                inFront(arrival.windowId) -> request.mayHaveLeft = true
             // Before arrival the User is still on the way. Afterwards any other app ends the
             // read, even if the User comes straight back. As for an overlay read, only the
             // Target App's own package stays exempt: its starting window and dialogs.
@@ -163,7 +165,8 @@ class ScreenObservationService : AccessibilityService() {
     private suspend fun awaitTransition(target: ComponentName, reading: Job, freshEvent: Boolean = false): Transition? =
         withContext(Dispatchers.Main.immediate) {
             if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) return@withContext null
-            val request = PendingRead(target, if (freshEvent) SystemClock.uptimeMillis() else 0L)
+            val request = PendingRead(target, if (freshEvent) SystemClock.uptimeMillis() else 0L,
+                transitionPackages())
             pending = request
             // Covers refusal, cancellation and failure between arrival and the guarded callback.
             reading.invokeOnCompletion { release(request) }
@@ -200,7 +203,9 @@ class ScreenObservationService : AccessibilityService() {
         var protected: Transition.Protected? = null
         stillBounds({ protected == null && request.ended == null }) {
             try {
-                withTargetWindow(arrival.windowId) { window -> Rect().also(window::getBoundsInScreen) }
+                withTargetWindow(arrival.windowId) { window -> Rect().also(window::getBoundsInScreen) }.also {
+                    if (it == null && request.mayHaveLeft) request.end("unexpected_window")
+                }
             } catch (failure: ProtectedWindow) {
                 protected = Transition.Protected(failure.reason)
                 null
@@ -208,6 +213,7 @@ class ScreenObservationService : AccessibilityService() {
                 null
             }
         }
+        request.settled = true
         return request.ended?.let(Transition::Protected) ?: protected ?: arrival
     }
 
@@ -814,7 +820,9 @@ class ScreenObservationService : AccessibilityService() {
      * done moving. Only the announced window ID is waited for, and only for a short time.
      */
     private suspend fun settledTargetBounds(request: OverlayRead): Rect? =
-        stillBounds({ request.reason == null }) { targetBounds(request) }
+        stillBounds({ request.reason == null }) {
+            targetBounds(request).also { if (it == null && request.mayHaveLeft) request.stop("unexpected_window") }
+        }
 
     private suspend fun stillBounds(wanted: () -> Boolean, current: () -> Rect?): Rect? = withTimeoutOrNull(10_000) {
         var last: Rect? = null
@@ -912,6 +920,8 @@ class ScreenObservationService : AccessibilityService() {
                 // The target's starting window can be announced before or after its activity.
                 // Until the overlay is placed, only the arrived window becoming focused decides.
                 !request.placed && source == request.target.packageName -> Unit
+                !request.placed && source in request.transitionPackages && targetBounds(request) != null ->
+                    request.mayHaveLeft = true
                 // A panel that was taken down to be placed again can be announced late.
                 !request.placed && source == packageName && request.retired?.announces(name) == true -> Unit
                 source == packageName && isOwnOverlayEvent(request, name, event.windowId) -> Unit
@@ -938,6 +948,12 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun sameWindow(request: OverlayRead): Boolean =
         request.reason == null && request.bounds != null && targetBounds(request) == request.bounds
+
+    private fun inFront(windowId: Int): Boolean = try {
+        withTargetWindow(windowId) { true } == true
+    } catch (_: RuntimeException) {
+        false
+    }
 
     private fun targetBounds(request: OverlayRead, id: Int = request.windowId): Rect? = try {
         withTargetWindow(id, request.overlay) { window -> Rect().also(window::getBoundsInScreen) }
@@ -1071,9 +1087,13 @@ class ScreenObservationService : AccessibilityService() {
             )
     }
 
-    private class PendingRead(val target: ComponentName, val armedAt: Long) {
+    private class PendingRead(val target: ComponentName, val armedAt: Long, val transitionPackages: Set<String>) {
         val signal = Channel<Transition>(1)
         var arrival: Transition.Target? = null
+        var settled = false
+
+        /** See [OverlayRead.mayHaveLeft]. */
+        var mayHaveLeft = false
 
         /** The first reason this read may no longer release anything. */
         @Volatile var ended: String? = null
@@ -1107,6 +1127,13 @@ class ScreenObservationService : AccessibilityService() {
         var back: DispatchedBack? = null
         var sawPanel = false
         var placed = false
+
+        /**
+         * Home or Recents was announced while the arrived Target App was in front and still settling.
+         * Recents on Android 11 does that when its closing animation ends, after the User has moved
+         * on. It is also what leaving looks like for an instant, so losing the window now ends this.
+         */
+        var mayHaveLeft = false
         var retired: ConsentOverlay? = null
         var reason: String? = null
             private set
