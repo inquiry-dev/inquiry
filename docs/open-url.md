@@ -20,7 +20,7 @@ val task = inquiry.submit(
 )
 ```
 
-Use `allowedApps` to limit the entire Task. Omit it to allow any eligible app or pass an empty set to allow none. Populate `targetApps` from a structured choice, using the action name as the key. The SDK copies these fields at submission. Start a new Task to widen the scope. Only add exact User input to `directUrls`.
+Use `allowedApps` to limit the entire Task. Omit it to allow any eligible app or pass an empty set to allow none. Populate `targetApps` from a structured choice, using the action name as the key. From Android 12, a web link query lists only the default browser and apps approved for that domain. Name any other receiving app in `targetApps["open_url"]`. Listing it only in `allowedApps` returns `unavailable`. The SDK copies these fields at submission. Start a new Task to widen the scope. Only add exact User input to `directUrls`.
 
 | Tool | Arguments | What opens |
 | --- | --- | --- |

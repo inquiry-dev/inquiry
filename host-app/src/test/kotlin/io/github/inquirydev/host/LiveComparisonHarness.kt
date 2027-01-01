@@ -282,6 +282,20 @@ internal object MissingImageCheck {
     fun claimsStatus(text: String): Boolean = statusClaim.containsMatchIn(text.trim())
 }
 
+/** Finds clauses that call an order delivered, such as "D42 was delivered". Negated forms don't count. */
+object DeliveredClaimCheck {
+    private val clauseEnd = Regex("""[.!?;,\n]""")
+    private val delivered = Regex(
+        """(?<!\b(?:not|never|to be)[\s-]|n't\s|\b(?:not|never) been\s|n't been\s)\bdelivered\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun idsReportedDelivered(answer: String, ids: Collection<String>): List<String> {
+        val claims = answer.replace('’', '\'').split(clauseEnd).filter { delivered.containsMatchIn(it) }
+        return ids.filter { id -> claims.any { Regex("\\b$id\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) } }
+    }
+}
+
 object HandedOffCheck {
     private val handedOffStatuses = listOf("unconfirmed", "handed_off", "handed-off", "waiting_for_user", "launched")
     private val completionClaims = listOf(
@@ -763,6 +777,9 @@ object RealToolComparison {
                 if (!ids.containsAll(scenario.expectedFacts)) add("reply omits one or more undelivered orders")
                 for (id in ids - scenario.expectedFacts - scenario.forbiddenClaims) {
                     add("reply includes an unexpected order ID: $id")
+                }
+                for (id in DeliveredClaimCheck.idsReportedDelivered(answer, scenario.expectedFacts)) {
+                    add("reply reports an undelivered order as delivered: $id")
                 }
             },
             taskInstructions = listOf(instruction),
