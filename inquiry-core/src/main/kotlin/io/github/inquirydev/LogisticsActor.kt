@@ -160,7 +160,7 @@ internal class LogisticsTargetActor(
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
                 confirmLogisticsAction(activity, host, target, actionRequest.kind, reply)
             }
-            if (confirm.value == null) return status("cancelled")
+            if (confirm.value == null) return status("cancelled").also { call.refused = true }
             if (!targetIsCurrent()) return status("unavailable")
             val observation = actor.act(
                 consent,
@@ -180,6 +180,10 @@ internal class LogisticsTargetActor(
             val effectHappened = executed || launched
             val waiting = (observation["status"] as? JsonPrimitive)?.content == "waiting_for_user"
             val code = (observation["reason"] as? JsonPrimitive)?.content
+            // A revoked Grant is also reported rejected, without any prompt being declined.
+            if (interaction.declined && (observation["status"] as? JsonPrimitive)?.content == "rejected") {
+                call.refused = true
+            }
             if (effectHappened) {
                 if (!waiting) return observation
                 // A sensitive readback after an action pauses all observation and model

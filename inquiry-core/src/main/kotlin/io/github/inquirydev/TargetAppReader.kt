@@ -144,7 +144,7 @@ internal class TargetAppReader(
                 call.targetPrompt<ApprovalScope>(HostUiKind.TargetAppGrant, { {} }) { activity, reply ->
                     grantTargetApp(activity, host, null, target, reply)
                 }.value
-            } ?: return status("rejected")
+            } ?: return status("rejected").also { call.refused = true }
             if (target.identity != context.installedTarget(component)?.identity) return status("unavailable")
             authorizations.rememberTargetApp(target, scope, task.id, name)
         }
@@ -155,7 +155,7 @@ internal class TargetAppReader(
             val confirm = call.targetPrompt<Unit>(HostUiKind.ScreenTakeover, { {} }) { activity, reply ->
                 confirmTargetAppRead(activity, host, target, screenshot, screenScope.overlay, reply)
             }
-            if (confirm.value == null) return status("cancelled")
+            if (confirm.value == null) return status("cancelled").also { call.refused = true }
             if (!targetIsCurrent()) return status("unavailable")
             val observation = if (logistics != null) {
                 logistics.read(consent, interaction) { read ->
@@ -190,7 +190,13 @@ internal class TargetAppReader(
                 screen.observation
             }
 
-            if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") return observation
+            if ((observation["status"] as? JsonPrimitive)?.content != "waiting_for_user") {
+                // A revoked Grant is also reported rejected, without any prompt being declined.
+                if (interaction.declined && (observation["status"] as? JsonPrimitive)?.content == "rejected") {
+                    call.refused = true
+                }
+                return observation
+            }
             val code = (observation["reason"] as? JsonPrimitive)?.content
             if (!awaitHandoff(code, confirm.screen.activity.componentName)) return status("cancelled")
             if (UiOperationPause.entries.any { it.code == code }) call.task.clearSensitiveHandoff()

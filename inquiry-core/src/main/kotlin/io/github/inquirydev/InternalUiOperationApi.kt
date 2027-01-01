@@ -39,6 +39,13 @@ class TargetAppReadInteraction internal constructor(
     internal var grantHeld = false
         private set
 
+    /**
+     * Whether the User refused, or let time out, a prompt since the last [requireGrant]. A Stop
+     * also leaves a prompt unanswered, but its result is a pause, never a rejection.
+     */
+    internal var declined = false
+        private set
+
     @JvmSynthetic
     suspend fun awaitTarget(wait: suspend () -> Boolean): Boolean =
         call.waitForUser(HostUiKind.UiOperationConsent) { wait() }
@@ -48,12 +55,13 @@ class TargetAppReadInteraction internal constructor(
         presentationIsCurrent: () -> Boolean,
         present: suspend (HostUiRequest) -> ApprovalScope?,
     ): Boolean {
+        declined = false
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
         if (authorizations.allowsTargetApp(target, call.task.id)) {
             grantHeld = true
             return true
         }
-        val scope = awaitApproval(HostUiKind.UiOperationGrant, present) ?: return false
+        val scope = awaitApproval(HostUiKind.UiOperationGrant, present) ?: return decline()
         if (!targetIsCurrent() || !presentationIsCurrent()) return false
         authorizations.rememberTargetApp(target, scope, call.task.id, name)
         grantHeld = true
@@ -61,20 +69,28 @@ class TargetAppReadInteraction internal constructor(
     }
 
     @JvmSynthetic
-    suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): Boolean =
-        call.waitForUser(HostUiKind.UiOperationQuestion) {
+    suspend fun askScreenQuestion(present: suspend (UserQuestion) -> LogisticsScreenChoice?): Boolean {
+        val answered = call.waitForUser(HostUiKind.UiOperationQuestion) {
             call.task.askOnTarget("Which Logistics screen are you checking?", call.callId) {
                 present(it)?.label
             }.also { call.userAnswer = it } != null
         }
+        return answered || decline()
+    }
 
     @JvmSynthetic
     suspend fun approveRead(present: suspend (HostUiRequest) -> Boolean?): Boolean =
-        awaitApproval(HostUiKind.UiOperationConsent, present) == true
+        awaitApproval(HostUiKind.UiOperationConsent, present) == true || decline()
 
     @JvmSynthetic
     suspend fun approveAction(present: suspend (HostUiRequest) -> Boolean?): Boolean =
-        awaitApproval(HostUiKind.UiOperationConsent, present) == true
+        awaitApproval(HostUiKind.UiOperationConsent, present) == true || decline()
+
+    // A target that changed meanwhile is the reason for the rejection, not the User.
+    private fun decline(): Boolean {
+        declined = targetIsCurrent()
+        return false
+    }
 
     private suspend fun <T : Any> awaitApproval(kind: HostUiKind, present: suspend (HostUiRequest) -> T?): T? =
         call.waitForUser(kind) { request ->

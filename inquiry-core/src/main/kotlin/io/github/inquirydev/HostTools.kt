@@ -336,7 +336,8 @@ class HostTools internal constructor(
             return ToolResult(error = "Tool not found")
         }
         val action = name to arguments
-        if (action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
+        // A restarted handoff's arguments are redacted, so they cannot identify a refused call.
+        if (!resumingHandoff && action in task.rejectedCalls) return ToolResult(error = "Rejected", rejected = true)
         val approval = entry.approval
         if (approval.mode == Approval.Required &&
             (task.checkpoint.renewApproval || !task.authorizations.allows(entry, task.id))
@@ -373,7 +374,8 @@ class HostTools internal constructor(
                     (files?.let { ToolFiles(this@HostTools, it) } ?: EmptyCoroutineContext)
                 val value = if (context == EmptyCoroutineContext) entry.handler(arguments)
                 else withContext(context) { entry.handler(arguments) }
-                ToolResult(value, screen = entry.screen)
+                val refused = currentCoroutineContext()[HostUiCall]?.refused == true
+                ToolResult(value, rejected = refused, screen = entry.screen)
             }
         } catch (error: TaskRecords.WriteFailure) {
             throw error
