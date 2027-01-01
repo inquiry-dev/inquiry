@@ -147,6 +147,9 @@ class LiveFullPathWiringTest {
             "B24 and D42 haven’t been delivered." to emptyList(),
             "The not-delivered orders are B24 and D42. Neither is marked \"Delivered\"." to emptyList(),
             "B24 and D42 remain after excluding delivered orders." to emptyList(),
+            "Delivered orders were excluded from these results leaving B24 and D42." to emptyList(),
+            "Delivered orders were checked and include B24 and D42." to
+                listOf("B24", "D42").map { "reply reports an undelivered order as delivered: $it" },
             "The delivered orders are B24 and D42." to
                 listOf("B24", "D42").map { "reply reports an undelivered order as delivered: $it" },
         )) FakeServer().use { server ->

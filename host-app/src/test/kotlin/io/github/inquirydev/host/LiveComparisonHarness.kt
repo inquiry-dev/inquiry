@@ -287,7 +287,8 @@ object DeliveredClaimCheck {
     private val clauseEnd = Regex("""[.!?;,\n]""")
     private val delivered = Regex(
         """(?<!\b(?:not|never|to be)[\s-]|n't\s|\b(?:not|never) been\s|n't been\s)""" +
-            """(?<!\b(?:excluding|excluded|excludes?|without|omitting|ignoring)\s(?:all\s|any\s|the\s)?)\bdelivered\b""",
+            """(?<!\b(?:excluding|excluded|excludes?|without|omitting|ignoring)\s(?:all\s|any\s|the\s)?)\bdelivered\b""" +
+            """(?!\s+(?:orders?|ones)\s+(?:(?:is|are|was|were|have been)\s+)?(?:excluded|omitted|ignored|left out|filtered out)\b)""",
         RegexOption.IGNORE_CASE,
     )
 
