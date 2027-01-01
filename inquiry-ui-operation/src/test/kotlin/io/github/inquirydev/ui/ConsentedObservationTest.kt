@@ -667,6 +667,17 @@ class ConsentedObservationTest {
         assertPausedForAnotherWindow(task)
     }
 
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun goingHomeJustBeforeTheTargetHasSettledEndsTheRead() = settlingRead { service, _, _, task, target ->
+        showWindow(service, target, "Held at depot", sendEvent = false)
+        shadowOf(Looper.getMainLooper()).idleFor(400, TimeUnit.MILLISECONDS)
+        sendTransition(service, homeApp, 5)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        shadowOf(service).setWindows(emptyList())
+        assertPausedForAnotherWindow(task)
+    }
+
     // A starting window or dialog of the Target App itself is announced under its package.
     @Test
     @Config(shadows = [CountingWindow::class])
