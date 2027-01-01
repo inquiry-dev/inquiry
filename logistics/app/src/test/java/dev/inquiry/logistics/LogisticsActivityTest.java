@@ -193,6 +193,28 @@ public class LogisticsActivityTest {
         }
     }
 
+    @Test
+    public void backFromAnOrderOpenedInTheListReturnsToTheSameSearchResults() {
+        try (ActivityController<LogisticsActivity> controller = launch()) {
+            LogisticsActivity activity = controller.get();
+            signIn(activity);
+            EditText search = activity.findViewById(R.id.fixture_search);
+            search.setText("Not delivered");
+            tap(activity, "Search");
+            List<String> results = visibleText(activity);
+            assertTrue(activity.findViewById(R.id.fixture_order_b24).performClick());
+            assertEquals(List.of("Order B24", "Not delivered"), visibleText(activity));
+
+            activity.onBackPressed();
+
+            assertEquals(results, visibleText(activity));
+            assertFalse(activity.isFinishing());
+            activity.onBackPressed();
+            tap(activity, "Browse orders");
+            assertEquals("Browse orders starts unfiltered", orderRows(), visibleText(activity));
+        }
+    }
+
     private static List<String> orderRows() {
         return List.of("Orders", "", "Search", "Order A17", "Delivered", "Order B24", "Not delivered",
                 "Order C31", "Delivered", "Order D42", "Not delivered");

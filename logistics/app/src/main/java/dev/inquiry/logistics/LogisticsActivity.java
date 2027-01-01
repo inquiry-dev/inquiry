@@ -30,6 +30,9 @@ public final class LogisticsActivity extends Activity {
 
     private Screen screen = Screen.HOME;
     private Order lookupOrder;
+    private String ordersFilter = "";
+    // A lookup opened from the list goes back to it; one opened by a link leaves the app.
+    private boolean openedFromList;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,6 +44,8 @@ public final class LogisticsActivity extends Activity {
             if (orderId != null) {
                 lookupOrder = Order.valueOf(orderId);
             }
+            ordersFilter = savedInstanceState.getString("orders_filter", "");
+            openedFromList = savedInstanceState.getBoolean("opened_from_list");
             show(Screen.valueOf(savedInstanceState.getString("screen")));
         }
     }
@@ -56,6 +61,8 @@ public final class LogisticsActivity extends Activity {
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putString("screen", screen.name());
+        state.putString("orders_filter", ordersFilter);
+        state.putBoolean("opened_from_list", openedFromList);
         if (lookupOrder != null) {
             state.putString("lookup_order", lookupOrder.name());
         }
@@ -67,13 +74,22 @@ public final class LogisticsActivity extends Activity {
         switch (screen) {
             case VERIFY -> show(Screen.LOGIN);
             case LOGIN, CONTINUE, ORDERS, STATUS_IMAGE -> show(Screen.HOME);
-            case HOME, LOOKUP -> super.onBackPressed();
+            case LOOKUP -> {
+                if (openedFromList) {
+                    openedFromList = false;
+                    show(Screen.ORDERS);
+                } else {
+                    super.onBackPressed();
+                }
+            }
+            case HOME -> super.onBackPressed();
         }
     }
 
     private void displayIntent(Intent intent) {
         boolean isLookup = intent != null && Intent.ACTION_VIEW.equals(intent.getAction());
         lookupOrder = isLookup ? resolveOrder(intent.getData()) : null;
+        openedFromList = false;
         show(isLookup ? Screen.LOOKUP : Screen.HOME);
     }
 
@@ -90,7 +106,7 @@ public final class LogisticsActivity extends Activity {
             case LOGIN -> showLogin();
             case VERIFY -> showVerification();
             case CONTINUE -> showContinue();
-            case ORDERS -> showOrders();
+            case ORDERS -> showOrders(ordersFilter);
             case STATUS_IMAGE -> showImageStatus();
         }
     }
@@ -99,6 +115,7 @@ public final class LogisticsActivity extends Activity {
         LinearLayout content = page("Inquiry Logistics", R.id.fixture_home);
         addButton(content, "Browse orders", () -> {
             boolean signedIn = getPreferences(MODE_PRIVATE).getBoolean(SIGNED_IN, false);
+            ordersFilter = "";
             show(signedIn ? Screen.ORDERS : Screen.LOGIN);
         }).setId(R.id.fixture_browse);
         addButton(content, "Delivery status image", () -> show(Screen.STATUS_IMAGE))
@@ -154,11 +171,8 @@ public final class LogisticsActivity extends Activity {
         });
     }
 
-    private void showOrders() {
-        showOrders("");
-    }
-
     private void showOrders(String filter) {
+        ordersFilter = filter;
         LinearLayout content = page("Orders", R.id.fixture_orders);
         EditText search = new EditText(this);
         search.setSingleLine();
@@ -181,6 +195,7 @@ public final class LogisticsActivity extends Activity {
             status.setId(order.statusId);
             View.OnClickListener open = view -> {
                 lookupOrder = order;
+                openedFromList = true;
                 show(Screen.LOOKUP);
             };
             orderId.setOnClickListener(open);
