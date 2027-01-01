@@ -14,6 +14,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
 import android.view.WindowInsets
@@ -36,6 +38,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -121,21 +124,35 @@ class ScreenObservationService : AccessibilityService() {
         if (connected === this) connected = null
     }
 
-    // During an explicitly armed read, subscribe to transition metadata for the target and
-    // framework authentication only. Release the subscription before inspecting any nodes.
+    // An explicitly armed read keeps one subscription from before arrival until its result. It
+    // hears the window transitions of every app, so that leaving the Target App and coming back is
+    // never missed, and it inspects no nodes before the guarded callback runs. The caller calls
+    // [awaitRead] or [awaitScreenshot] in a coroutine that also runs the returned callback: the
+    // subscription ends when the callback finishes, or with that coroutine if it never runs.
     internal suspend fun awaitRead(target: ComponentName): (() -> Observation)? =
-        when (val transition = awaitTransition(target)) {
+        when (val transition = awaitTransition(target, currentCoroutineContext().job)) {
             is Transition.Protected -> { { Observation("waiting_for_user", transition.reason, target.packageName) } }
-            is Transition.Target -> { { observe(target, transition.windowId) } }
+            is Transition.Target -> { { observeArrival(transition) } }
             null -> null
         }
+
+    private fun observeArrival(arrival: Transition.Target): Observation {
+        val request = arrival.request
+        val target = request.target
+        return try {
+            request.ended?.let { Observation("waiting_for_user", it, target.packageName) }
+                ?: if (pending === request) observe(target, arrival.windowId) else Observation("unavailable")
+        } finally {
+            release(request)
+        }
+    }
 
     @JvmSynthetic
     internal suspend fun awaitScreenshot(
         reader: ScopedScreenshotReader,
         check: suspend (Int, () -> String?) -> CheckedTargetAppScreen = { id, left -> checkScreenshot(id, reader, left) },
     ): (suspend () -> CheckedTargetAppScreen)? =
-        when (val transition = awaitTransition(screenshotFixture, freshEvent = true)) {
+        when (val transition = awaitTransition(screenshotFixture, currentCoroutineContext().job, freshEvent = true)) {
             is Transition.Protected -> suspend {
                 Observation("waiting_for_user", transition.reason, screenshotFixture.packageName).checked()
             }
@@ -143,22 +160,37 @@ class ScreenObservationService : AccessibilityService() {
             null -> null
         }
 
-    private suspend fun awaitTransition(target: ComponentName, freshEvent: Boolean = false): Transition? =
+    private suspend fun awaitTransition(target: ComponentName, reading: Job, freshEvent: Boolean = false): Transition? =
         withContext(Dispatchers.Main.immediate) {
             if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) return@withContext null
             val request = PendingRead(target, if (freshEvent) SystemClock.uptimeMillis() else 0L)
             pending = request
+            // Covers refusal, cancellation and failure between arrival and the guarded callback.
+            reading.invokeOnCompletion { release(request) }
+            var arrived = false
             try {
-                if (!watchReadTransitions()) return@withContext null
-                val arrival = if (deviceLocked()) Transition.Protected("system_authentication")
+                if (!watchEveryApp(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) return@withContext null
+                val first = if (deviceLocked()) Transition.Protected("system_authentication")
                 else request.signal.receiveCatching().getOrNull()
-                if (arrival is Transition.Target) settledArrival(request, arrival) else arrival
+                val transition = if (first is Transition.Target) settledArrival(request, first) else first
+                arrived = transition is Transition.Target
+                transition
             } finally {
-                pending = null
-                request.signal.close()
-                if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
+                if (!arrived) release(request)
             }
         }
+
+    /** Ends the subscription of [request]; does nothing once it has ended. */
+    private fun release(request: PendingRead) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Handler(Looper.getMainLooper()).post { release(request) }
+            return
+        }
+        if (pending !== request) return
+        pending = null
+        request.signal.close()
+        if (connected === this) stopTransitionEvents(request.target.packageName)
+    }
 
     /**
      * The announced window is listed and focused only later. Wait for it as an overlay read
@@ -179,10 +211,7 @@ class ScreenObservationService : AccessibilityService() {
         return request.ended?.let(Transition::Protected) ?: protected ?: arrival
     }
 
-    /**
-     * Recognition can take seconds after the window settled. Keep listening until it is done,
-     * so that leaving for another app and coming back never releases an image.
-     */
+    /** Recognition can take seconds, so the subscription is kept until it is done. */
     private suspend fun whileStaying(
         arrival: Transition.Target,
         check: suspend (Int, () -> String?) -> CheckedTargetAppScreen,
@@ -191,27 +220,14 @@ class ScreenObservationService : AccessibilityService() {
         fun left(reason: String) =
             Observation("waiting_for_user", reason, request.target.packageName).checked()
         try {
-            val listening = withContext(Dispatchers.Main.immediate) {
-                if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) false
-                else {
-                    pending = request
-                    watchReadTransitions()
-                }
-            }
-            if (!listening) return Observation("unavailable").checked()
             request.ended?.let { return left(it) }
+            val listening = withContext(Dispatchers.Main.immediate) { pending === request }
+            if (!listening) return Observation("unavailable").checked()
             val screen = check(arrival.windowId) { request.ended }
             // Events already queued on the main thread are handled before the result leaves.
             return withContext(Dispatchers.Main) { request.ended?.let(::left) ?: screen }
         } finally {
-            withContext(NonCancellable + Dispatchers.Main.immediate) {
-                if (pending === request) {
-                    pending = null
-                    if (connected === this@ScreenObservationService) {
-                        stopTransitionEvents(request.target.packageName)
-                    }
-                }
-            }
+            withContext(NonCancellable + Dispatchers.Main.immediate) { release(request) }
         }
     }
 
@@ -318,7 +334,7 @@ class ScreenObservationService : AccessibilityService() {
         }
         overlayRead = request
         try {
-            if (!watchEveryApp()) return@withContext paused("overlay_unavailable")
+            if (!watchEveryApp(overlayEvents)) return@withContext paused("overlay_unavailable")
             val ready = interaction.awaitTarget {
                 prepareOverlay(request, consent, accent)
             }
@@ -442,7 +458,7 @@ class ScreenObservationService : AccessibilityService() {
         }
         overlayRead = request
         try {
-            if (!watchEveryApp()) return@withContext paused("overlay_unavailable")
+            if (!watchEveryApp(overlayEvents)) return@withContext paused("overlay_unavailable")
             // open_app is launched only after the Host ScreenTakeover confirmation that precedes
             // this call; the overlay approval below never retroactively covers a launch, and a
             // paused result reports launched=true so the caller never relaunches on handoff.
@@ -485,8 +501,18 @@ class ScreenObservationService : AccessibilityService() {
             // model-visible snapshot and still match the fresh tree. A missing prior number,
             // another Task's snapshot, or approval from an earlier snapshot is never accepted.
             val addressedNumbers = listOfNotNull(actionNumber, submitNumber)
+            val recorded = modelSnapshots.recorded(interaction.taskId)
+            // Back names no number, so the whole screen must still be the one the model last read.
+            // With no recorded snapshot (after a handoff or a restart) there is nothing to compare,
+            // and the User approves Back against the live screen. The dispatch check below compares
+            // with [before], so it also holds the screen to that snapshot. A refused Back keeps
+            // the snapshot, so a repeated Back is refused too until the model reads again.
+            if (action.kind == UiActionKind.Back && recorded != null &&
+                ScreenActions.isWholeSnapshotStale(recorded, before.entries)
+            ) {
+                return@withContext result("stale_number", changed = true, reason = "screen_changed_reread", preview = preview)
+            }
             if (addressedNumbers.isNotEmpty()) {
-                val recorded = modelSnapshots.recorded(interaction.taskId)
                 val missing = ScreenActions.missingNumbers(recorded, addressedNumbers)
                 if (missing.isNotEmpty()) {
                     return@withContext result("invalid_number", reason = "number_not_in_model_snapshot")
@@ -703,7 +729,7 @@ class ScreenObservationService : AccessibilityService() {
         }
         overlayRead = request
         try {
-            if (!watchEveryApp()) return@withContext notChecked()
+            if (!watchEveryApp(overlayEvents)) return@withContext notChecked()
             val arrived = interaction.awaitTarget {
                 awaitArrival(request) && settledTargetBounds(request)?.also { request.bounds = it } != null
             }
@@ -724,25 +750,11 @@ class ScreenObservationService : AccessibilityService() {
         }
     }
 
-    /**
-     * A read also has to hear when another app takes over from the Target App. Only window
-     * transitions are delivered, and only their package, class and window ID are compared.
-     */
-    private fun watchReadTransitions(): Boolean {
+    /** Watch [eventTypes] across apps, without inspecting event sources or text. */
+    private fun watchEveryApp(eventTypes: Int): Boolean {
         val info = serviceInfo ?: return false
         serviceInfo = info.apply {
-            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            packageNames = null
-        }
-        return true
-    }
-
-    /** Watch transitions across apps, without inspecting event sources or text. */
-    private fun watchEveryApp(): Boolean {
-        val info = serviceInfo ?: return false
-        serviceInfo = info.apply {
-            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-                AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            this.eventTypes = eventTypes
             packageNames = null
         }
         return true
@@ -1194,6 +1206,8 @@ class ScreenObservationService : AccessibilityService() {
 
         private val systemPackages = setOf("android", "com.android.systemui")
         private val systemAuthentication = Regex("biometric|keyguard|confirmdevicecredential", RegexOption.IGNORE_CASE)
+        private const val overlayEvents = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         private val imageExecutor = Executor { Dispatchers.Default.dispatch(EmptyCoroutineContext, it) }
     }
 }

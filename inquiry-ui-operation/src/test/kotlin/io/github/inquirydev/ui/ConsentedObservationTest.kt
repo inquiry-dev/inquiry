@@ -62,10 +62,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -656,7 +658,6 @@ class ConsentedObservationTest {
                 shadowOf(service).setWindows(emptyList())
                 sendTransition(service, target, 3)
                 shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
-                val heardFrom = service.serviceInfo.packageNames
                 sendTransition(service, ComponentName("other.app", "other.app.Activity"), 5)
                 showWindow(service, target, "Held at depot", sendEvent = false)
                 await { screen.isCompleted }
@@ -666,7 +667,6 @@ class ConsentedObservationTest {
                 assertNull(checked.observation["tree"])
                 assertNull(checked.image)
                 assertEquals(0, CountingWindow.reads)
-                assertNull("other apps must be heard from while settling", heardFrom)
                 assertEquals(0, service.serviceInfo.eventTypes)
             } finally {
                 service.onDestroy()
@@ -724,8 +724,281 @@ class ConsentedObservationTest {
         }
     }
 
+    // Core takes the Grant between arrival and the read. The same subscription covers that gap.
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppBetweenArrivalAndTheTreeReadEndsItWithoutATree() = heldBeforeTheRead(treeRead) {
+        sendTransition(service, otherApp, 5)
+        sendTransition(service, target, 3)
+        assertEndedForAnotherApp(release())
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppBetweenArrivalAndTheCaptureEndsItWithoutAnImage() = heldBeforeTheRead(screenshotRead) {
+        sendTransition(service, otherApp, 5)
+        sendTransition(service, target, 3)
+        assertEndedForAnotherApp(release())
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun cancellingATreeReadThatNeverRunsStopsListening() = heldBeforeTheRead(treeRead) {
+        assertTrue("still listening before the read", service.serviceInfo.eventTypes != 0)
+        cancel()
+        await { service.serviceInfo.eventTypes == 0 }
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun cancellingACaptureThatNeverRunsStopsListening() = heldBeforeTheRead(screenshotRead) {
+        assertTrue("still listening before the capture", service.serviceInfo.eventTypes != 0)
+        cancel()
+        await { service.serviceInfo.eventTypes == 0 }
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun anotherAppDuringTheGrantCheckEndsTheReadWithoutATree() {
+        var atGrantCheck: (() -> Unit)? = null
+        settlingRead(trusted = { atGrantCheck?.invoke(); true }) { service, _, _, task, target ->
+            atGrantCheck = {
+                atGrantCheck = null
+                sendTransition(service, otherApp, 5)
+                sendTransition(service, target, 3)
+            }
+            showWindow(service, target, "Held at depot", sendEvent = false)
+            assertPausedForAnotherWindow(task)
+            await { service.serviceInfo.eventTypes == 0 }
+        }
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun aReadRefusedAtTheGrantCheckStopsListening() {
+        var refuse = false
+        var listening: Int? = null
+        var connected: ScreenObservationService? = null
+        settlingRead(trusted = {
+            if (refuse) listening = connected?.serviceInfo?.eventTypes
+            !refuse
+        }) { service, _, _, task, target ->
+            connected = service
+            refuse = true
+            showWindow(service, target, "Held at depot", sendEvent = false)
+            await { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("unavailable"))
+            assertEquals("listening until the guard refused",
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, listening)
+            await { service.serviceInfo.eventTypes == 0 }
+            assertEquals(0, CountingWindow.reads)
+        }
+    }
+
+    @Test
+    @Config(shadows = [CountingWindow::class])
+    fun aReadWithoutAnArrivalIsUnavailableAfterThirtySecondsAndStopsListening() {
+        settlingRead(arrive = false) { service, _, _, task, _ ->
+            shadowOf(Looper.getMainLooper()).idleFor(31, TimeUnit.SECONDS)
+            await { task.state.value.result != null }
+            val text = (task.state.value.result as TaskResult.Completed).text
+            assertTrue(text, text.contains("unavailable"))
+            assertEquals(0, service.serviceInfo.eventTypes)
+        }
+    }
+
+    // Back has no number, so the whole screen is compared with the one the model last read.
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backFromAScreenTheModelHasNotReadIsRefusedBeforeApprovalUntilItReadsAgain() =
+        backAfterARead(backs = 2) { run ->
+            fun approvalAsked() = overlayWindows().flatMap(::labels).any { it.text == "Approve action" }
+            repeat(2) { attempt ->
+                run.prepareBack(screen = "Order D42")
+                await { run.results.size > attempt || approvalAsked() }
+                assertFalse("no approval may be asked for a stale Back", approvalAsked())
+            }
+            await { run.task.state.value.result != null }
+            assertEquals(2, run.results.size)
+            run.results.forEach { assertStaleBack(it) }
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backIsCheckedAgainWhenItIsDispatched() = backAfterARead { run ->
+        run.prepareBack(screen = "Order B24")
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        showWindow(run.service, run.target, "Order D42", sendEvent = false)
+        exposeOverlayWindows(run.service)
+        tapOverlay(run.service, "Approve action")
+        await { run.task.state.value.result != null }
+        assertStaleBack(run.results.single())
+        assertEquals(emptyList<Int>(), run.globalActions())
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backFromTheScreenTheModelReadIsDispatched() = backAfterARead { run ->
+        run.prepareBack(screen = "Order B24")
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        tapOverlay(run.service, "Approve action")
+        await { run.globalActions().isNotEmpty() }
+        assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
+    }
+
+    private fun assertStaleBack(result: String) {
+        assertTrue(result, result.contains("\"stale_number\""))
+        assertTrue(result, result.contains("screen_changed_reread"))
+        assertTrue(result, result.contains("\"executed\":false"))
+    }
+
+    private inner class BackRun(
+        val service: ScreenObservationService,
+        val target: ComponentName,
+        val task: TaskHandle,
+        val results: List<String>,
+    ) {
+        fun globalActions() = (shadowOf(service) as ServiceConnection).globalActionsPerformed
+
+        /** The User opens [screen] by hand while the next Back is waiting for them. */
+        fun prepareBack(screen: String) {
+            click("Operate Logistics screen", "Prepare action")
+            await { service.serviceInfo.eventTypes != 0 }
+            showWindow(service, target, screen)
+            await { overlayWindows().isNotEmpty() || task.state.value.result != null }
+            if (overlayWindows().isNotEmpty()) exposeOverlayWindows(service)
+        }
+    }
+
+    /** The model reads order B24 under a Task Grant and then proposes Back [backs] times. */
+    private fun backAfterARead(backs: Int = 1, block: (BackRun) -> Unit) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val results = mutableListOf<String>()
+            val inquiry = Inquiry(host, mapOf("fixture" to {
+                ToolModelClient { request, emit ->
+                    val previous = request.history.lastOrNull()
+                    if (previous?.call?.name == "operate_fixture") results += previous.result.value.toString()
+                    when {
+                        previous == null -> emit(ModelOutput.Call(ToolCall("read", "read_fixture", "{}")))
+                        results.size < backs -> emit(ModelOutput.Call(ToolCall("back${results.size}",
+                            "operate_fixture", """{"action":"back","consequential":false}""")))
+                        else -> emit(ModelOutput.Text("done"))
+                    }
+                    TokenUsage(1, 1)
+                }
+            }))
+            UiOperation.install(host, inquiry, "read_fixture", target, 0, "operate_fixture", emptySet()) { true }
+            inquiry.tools.hostUi.attach(host)
+            val task = inquiry.submit(TaskRequest("Check the order", "fixture",
+                integrations = setOf("read_fixture", "operate_fixture"), allowedApps = setOf(target.packageName),
+                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName)))
+            try {
+                click("Read visible screen", "Prepare read")
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, "Order B24")
+                await { overlayWindows().isNotEmpty() }
+                exposeOverlayWindows(service)
+                tapOverlay(service, "Grant for this task")
+                tapOverlay(service, "Order details")
+                tapOverlay(service, "Approve one read")
+                block(BackRun(service, target, task, results))
+            } finally {
+                if (task.state.value.result == null) {
+                    val cancelled = CoroutineScope(Dispatchers.Default).async { inquiry.cancel(task.id) }
+                    await { cancelled.isCompleted && task.state.value.result != null }
+                }
+                service.onDestroy()
+            }
+        }
+    }
+
+    private val otherApp = ComponentName("other.app", "other.app.Activity")
+
+    private val treeRead: suspend (ScreenObservationService, Context, ComponentName) -> suspend () -> CheckedTargetAppScreen =
+        { service, _, target ->
+            val read = checkNotNull(service.awaitRead(target))
+            suspend { CheckedTargetAppScreen(Json.encodeToJsonElement(read()).jsonObject) }
+        }
+
+    private val screenshotRead: suspend (ScreenObservationService, Context, ComponentName) -> suspend () -> CheckedTargetAppScreen =
+        { service, context, _ ->
+            val reader = ReflectionHelpers.callConstructor(
+                ScopedScreenshotReader::class.java,
+                ReflectionHelpers.ClassParameter.from(Context::class.java, context),
+                ReflectionHelpers.ClassParameter.from(MutableStateFlow::class.java,
+                    MutableStateFlow<ScreenshotCapability>(ScreenshotCapability.Ready)),
+            )
+            checkNotNull(service.awaitScreenshot(reader) { _, _ ->
+                CheckedTargetAppScreen(buildJsonObject { put("status", "screenshot_observed") },
+                    ModelImage("image/png", "AQ=="))
+            })
+        }
+
+    private class HeldRead(
+        val service: ScreenObservationService,
+        val target: ComponentName,
+        val release: () -> CheckedTargetAppScreen,
+        val cancel: () -> Unit,
+    )
+
+    /** Arms a read as core does and holds it after arrival, before the guarded callback runs. */
+    private fun heldBeforeTheRead(
+        arm: suspend (ScreenObservationService, Context, ComponentName) -> suspend () -> CheckedTargetAppScreen,
+        block: HeldRead.() -> Unit,
+    ) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val host = controller.get()
+            val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
+            val service = Robolectric.setupService(ScreenObservationService::class.java)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            val scope = CoroutineScope(Dispatchers.Main)
+            try {
+                CountingWindow.reads = 0
+                var armed = false
+                val guard = CompletableDeferred<Unit>()
+                val reading = scope.async {
+                    val read = arm(service, host.applicationContext, target)
+                    armed = true
+                    guard.await()
+                    read()
+                }
+                await { service.serviceInfo.eventTypes != 0 }
+                showWindow(service, target, "Held at depot")
+                await { armed }
+                HeldRead(service, target, release = {
+                    guard.complete(Unit)
+                    await { reading.isCompleted }
+                    runBlocking { reading.await() }
+                }, cancel = { reading.cancel() }).block()
+            } finally {
+                scope.cancel()
+                service.onDestroy()
+            }
+        }
+    }
+
+    private fun HeldRead.assertEndedForAnotherApp(checked: CheckedTargetAppScreen) {
+        assertEquals(JsonPrimitive("waiting_for_user"), checked.observation["status"])
+        assertEquals(JsonPrimitive("unexpected_window"), checked.observation["reason"])
+        assertNull(checked.observation["tree"])
+        assertNull(checked.image)
+        assertEquals(0, CountingWindow.reads)
+        assertEquals(0, service.serviceInfo.eventTypes)
+    }
+
     /** Approves a generic read, then announces the Target App before its window is listed. */
     private fun settlingRead(
+        trusted: () -> Boolean = { true },
+        arrive: Boolean = true,
         block: (ScreenObservationService, Activity, Inquiry, TaskHandle, ComponentName) -> Unit,
     ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
@@ -742,7 +1015,7 @@ class ConsentedObservationTest {
                         TokenUsage(1, 1)
                     }
                 }))
-                UiOperation.install(host, inquiry, "read_fixture", target, isTrustedTarget = { true })
+                UiOperation.install(host, inquiry, "read_fixture", target, isTrustedTarget = trusted)
                 inquiry.tools.hostUi.attach(host)
                 val task = inquiry.submit(TaskRequest("Read the synthetic shipment", "fixture",
                     allowedApps = setOf(target.packageName)))
@@ -752,8 +1025,13 @@ class ConsentedObservationTest {
                 inquiry.tools.hostUi.detach(host)
                 CountingWindow.reads = 0
                 shadowOf(service).setWindows(emptyList())
-                sendTransition(service, target, 3)
-                shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+                if (arrive) {
+                    val connection = shadowOf(service) as ServiceConnection
+                    connection.windowQueries = 0
+                    sendTransition(service, target, 3)
+                    // The settling wait is what lists the windows.
+                    await { connection.windowQueries > 0 }
+                }
                 try {
                     block(service, host, inquiry, task, target)
                 } finally {
@@ -1226,6 +1504,7 @@ class ConsentedObservationTest {
     class ServiceConnection : ShadowAccessibilityService() {
         private var info = AccessibilityServiceInfo()
         var afterBack: (() -> Unit)? = null
+        var windowQueries = 0
 
         @Implementation
         override fun performGlobalAction(action: Int): Boolean {
@@ -1245,6 +1524,7 @@ class ConsentedObservationTest {
 
         @Implementation
         override fun getWindowsOnAllDisplays(): SparseArray<List<AccessibilityWindowInfo>> {
+            windowQueries++
             val windows = super.getWindowsOnAllDisplays()
             return SparseArray<List<AccessibilityWindowInfo>>(windows.size()).apply {
                 for (index in 0 until windows.size()) {

@@ -226,6 +226,44 @@ class LogisticsDemoModelTest {
     }
 
     @Test
+    @Config(application = HostApplication::class)
+    fun aStaleBackFromTheDetailIsReadAgainBeforeBack() = staleBack(attempt = 1,
+        listOf("open_app", "click", "type", "click", "back", "read", "back", "back", "back"))
+
+    @Test
+    @Config(application = HostApplication::class)
+    fun aStaleBackFromTheListOnTheWayOutIsReadAgain() = staleBack(attempt = 2,
+        listOf("open_app", "click", "type", "click", "back", "back", "read", "back", "back"))
+
+    @Test
+    @Config(application = HostApplication::class)
+    fun aStaleBackFromHomeOnTheWayOutIsReadAgainWithoutBrowsingAgain() = staleBack(attempt = 3,
+        listOf("open_app", "click", "type", "click", "back", "back", "back", "read", "back"))
+
+    /** The SDK refuses the Back number [attempt] as stale; older screens are omitted as on a device. */
+    private fun staleBack(attempt: Int, expected: List<String>) = runBlocking {
+        val host = RuntimeEnvironment.getApplication() as HostApplication
+        host.onCreate()
+        val env = FakeLogistics(standardOrders(), signedIn = true, staleBack = attempt)
+        val model = demoModel(false)
+        val inquiry = Inquiry(mapOf("logistics" to { model }), host.noBackupFilesDir.resolve("stale$attempt"))
+        env.installScreens(inquiry)
+        val handle = inquiry.submit(TaskRequest(instruction, "logistics",
+            integrations = setOf(READ_LOGISTICS_SCREEN, OPERATE_LOGISTICS_SCREEN)))
+        val result = withTimeout(10_000) { handle.awaitResult() } as TaskResult.Completed
+        assertEquals(result.text, expected, env.actions)
+        assertTrue(result.text, result.text.contains("B24, D42"))
+        assertTrue(result.text, result.text.contains("Returned to the Host app"))
+    }
+
+    @Test
+    fun aStaleBackOnTheWayOutAsksForAFreshRead() {
+        val out = nextOutput(completeHistoryThroughDetail() + backExchange(
+            buildJsonObject { put("status", "stale_number"); put("executed", false) }))
+        assertEquals(READ_LOGISTICS_SCREEN, (out as? ModelOutput.Call)?.call?.name)
+    }
+
+    @Test
     fun anUnexpectedOrderDetailStopsWithoutBack() {
         val out = nextOutput(completeHistoryUpToSearch() + exchange("t5-detail", OPERATE_LOGISTICS_SCREEN,
             """{"action":"click","consequential":false,"number":4,"explanation":"open"}""",
@@ -756,7 +794,9 @@ class LogisticsDemoModelTest {
         private val orders: List<Pair<String, String>>,
         private var signedIn: Boolean,
         private val leaveOnBack: Boolean = true,
+        private val staleBack: Int = 0,
     ) {
+        private var backs = 0
         private enum class Screen { HOME, LOGIN, ORDERS, DETAIL }
         val opened = mutableListOf<String>()
         private var screen = Screen.HOME
@@ -789,7 +829,10 @@ class LogisticsDemoModelTest {
                 signedIn = true
                 screen = Screen.ORDERS
             }
-            return treeResult(tree(), foreground = FG)
+            return buildJsonObject {
+                put("status", "observed"); put("app", FG)
+                put("tree", JsonPrimitive(tree()))
+            }
         }
 
         fun operateResult(args: JsonObject): JsonObject {
@@ -823,7 +866,9 @@ class LogisticsDemoModelTest {
                     filter = args["text"]?.jsonPrimitive?.content.orEmpty()
                     acted(ordersTree(filter))
                 }
-                "back" -> when (screen) {
+                "back" -> if (++backs == staleBack) buildJsonObject {
+                    put("status", "stale_number"); put("executed", false); put("foreground", FG)
+                } else when (screen) {
                     Screen.DETAIL -> {
                         screen = Screen.ORDERS; acted(ordersTree(filter))
                     }
@@ -853,11 +898,6 @@ class LogisticsDemoModelTest {
         private fun acted(tree: String): JsonObject = buildJsonObject {
             put("status", "acted"); put("accepted", true); put("executed", true)
             put("changed", true); put("stable", true); put("foreground", FG)
-            put("tree", JsonPrimitive(tree))
-        }
-
-        private fun treeResult(tree: String, foreground: String): JsonObject = buildJsonObject {
-            put("status", "observed"); put("foreground", foreground)
             put("tree", JsonPrimitive(tree))
         }
 

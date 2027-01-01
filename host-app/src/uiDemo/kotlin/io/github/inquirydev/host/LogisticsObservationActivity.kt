@@ -443,7 +443,10 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
         filtered != null && searched -> filtered.undelivered
         else -> null
     }
-    val returnBacks = history.count { actionOf(it) == "back" && it.call.id !in detailBacks }
+    // Backs on the way out. A read directly after one means it never ran (refused as stale, or
+    // interrupted before dispatch). The status of an older exchange is omitted; its call is not.
+    val wayOut = history.indices.filter { actionOf(history[it]) == "back" && history[it].call.id !in detailBacks }
+    val returnBacks = wayOut.count { history.getOrNull(it + 1)?.call?.name != READ_LOGISTICS_SCREEN }
     val last = history.lastOrNull()
     val lastStatus = statusOf(last)
     val lastAction = actionOf(last)
@@ -480,7 +483,7 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
                 ?: (lastForeground == LOGISTICS_FIXTURE || field(last, "handoff") == "completed"))) ->
             returnFallback("Back from the order detail did not show the orders list, so no further Back was issued.")
 
-        lastAction == "back" && !detailBack -> when {
+        lastAction == "back" && !detailBack && lastStatus != "stale_number" -> when {
             undelivered != null && !inconsistent && successfulActed(last) &&
                 lastForeground in hostPackages -> ModelOutput.Text(
                 "${listText()}\nReturned to the Host app: the latest action reported foreground " +
@@ -580,6 +583,16 @@ private suspend fun OrderProgress.operateDemo(request: ModelRequest, emit: suspe
                     inconsistent -> ModelOutput.Text(
                         "The mixed and searched Logistics lists disagree, so the undelivered list is not " +
                             "reported from inconsistent evidence.",
+                    )
+                    // A refused Back was read again: only the return rules apply from here. A read
+                    // reports its app, not a foreground.
+                    wayOut.isNotEmpty() -> if (undelivered != null && (
+                            returnBacks == 0 && isOrders ||
+                                returnBacks <= 1 && isSafeLogisticsHome(tree, field(last, "foreground") ?: field(last, "app"))
+                            )
+                    ) backCall() else returnFallback(
+                        "The screen read after a refused Back does not show where another Back would lead, " +
+                            "so no further Back was issued.",
                     )
                     detailOrder(tree) != null -> if (detailOrder(tree) == undelivered?.firstOrNull()) {
                         act("""{"action":"back","consequential":false,"explanation":"I have read the order detail and will go back to the orders list."}""")
