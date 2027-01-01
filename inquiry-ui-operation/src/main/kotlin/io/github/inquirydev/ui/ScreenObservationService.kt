@@ -103,8 +103,6 @@ class ScreenObservationService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // No model-visible snapshot survives an interrupt/disconnect: contents may have changed unseen.
-        modelSnapshots.clear()
         pending?.signal?.close()
         overlayRead?.stop("overlay_unavailable")
     }
@@ -121,6 +119,8 @@ class ScreenObservationService : AccessibilityService() {
 
     private fun disconnect() {
         onInterrupt()
+        // Like a restart: a disconnected service keeps no screen the model read.
+        modelSnapshots.clear()
         if (connected === this) connected = null
     }
 
@@ -320,15 +320,8 @@ class ScreenObservationService : AccessibilityService() {
         guardedRead: suspend (() -> JsonObject) -> JsonObject,
     ): JsonObject = withContext(Dispatchers.Main.immediate) {
         val request = OverlayRead(target, interaction.taskId, transitionPackages(), homePackage())
-        fun paused(reason: String): JsonObject {
-            // A wait must never leave a stale model-visible snapshot addressable.
-            modelSnapshots.invalidate(interaction.taskId)
-            return Observation("waiting_for_user", reason, target.packageName).json()
-        }
-        fun noReply(): JsonObject {
-            modelSnapshots.invalidate(interaction.taskId)
-            return request.reason?.let(::paused) ?: Observation("rejected").json()
-        }
+        fun paused(reason: String) = Observation("waiting_for_user", reason, target.packageName).json()
+        fun noReply() = request.reason?.let(::paused) ?: Observation("rejected").json()
         if (connected !== this@ScreenObservationService || pending != null || overlayRead != null) {
             return@withContext paused("overlay_unavailable")
         }
@@ -363,14 +356,8 @@ class ScreenObservationService : AccessibilityService() {
                                 modelSnapshots.record(interaction.taskId, it.entries)
                                 it.json()
                             }
-                            it.status == "unexpected_screen" -> {
-                                modelSnapshots.invalidate(interaction.taskId)
-                                paused("unexpected_window")
-                            }
-                            else -> {
-                                modelSnapshots.invalidate(interaction.taskId)
-                                it.json()
-                            }
+                            it.status == "unexpected_screen" -> paused("unexpected_window")
+                            else -> it.json()
                         }
                     }
                 }
@@ -383,7 +370,7 @@ class ScreenObservationService : AccessibilityService() {
                 if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
             }
         }
-    }
+    }.alsoForgetOnHandoff(interaction.taskId)
 
     @JvmSynthetic
     internal suspend fun actWithOverlay(
@@ -408,8 +395,7 @@ class ScreenObservationService : AccessibilityService() {
             action.number?.let { put("number", it) }
         }
         fun noReply(): JsonObject {
-            // A denied/stopped overlay wait invalidates the snapshot; launched state is preserved.
-            modelSnapshots.invalidate(interaction.taskId)
+            // A denied or stopped overlay wait still reports whether the app was launched.
             return request.reason?.let(::paused)
                 ?: buildJsonObject {
                     put("status", "rejected")
@@ -470,30 +456,18 @@ class ScreenObservationService : AccessibilityService() {
             val overlay = checkNotNull(request.overlay)
             if (action.kind == UiActionKind.OpenApp && !launched) {
                 // Nothing was launched or executed; never claim otherwise on this path.
-                modelSnapshots.invalidate(interaction.taskId)
                 return@withContext result("action_failed", accepted = false, executed = false, reason = "launch_failed")
             }
             val granted = interaction.requireGrant({ canReply(request) }) {
                 prompt<ApprovalScope>(request, overlay::grant)
             }
             if (!granted) return@withContext noReply()
-            if (!sameWindow(request)) {
-                modelSnapshots.invalidate(interaction.taskId)
-                return@withContext paused(request.reason ?: "unexpected_window")
-            }
-            if (!panelVisible(request)) {
-                modelSnapshots.invalidate(interaction.taskId)
-                return@withContext paused("overlay_unavailable")
-            }
+            if (!sameWindow(request)) return@withContext paused(request.reason ?: "unexpected_window")
+            if (!panelVisible(request)) return@withContext paused("overlay_unavailable")
             val actionNumber = action.number
             val submitNumber = action.submitNumber
             val before = observe(target, request.windowId, overlay)
-            // An action refused before it runs keeps the snapshot the model last read, so that no
-            // later action can pass as if nothing had been read. Only a handoff to the User drops it.
-            if (before.status != "observed") {
-                if (before.status == "waiting_for_user") modelSnapshots.invalidate(interaction.taskId)
-                return@withContext nonObserved(before)
-            }
+            if (before.status != "observed") return@withContext nonObserved(before)
             val preview = ScreenActions.preview(before.entries, action, extraConsequentialKeywords)
                 ?: return@withContext result("invalid_number", reason = "number_not_in_latest_tree")
             // Both addresses (target and submit) must be known in the current Task's fresh
@@ -532,11 +506,9 @@ class ScreenObservationService : AccessibilityService() {
                 fun stale(executed: Boolean = false): JsonObject =
                     result("stale_number", changed = true, reason = "screen_changed_reread",
                         accepted = false, executed = executed, preview = preview)
-                fun stopped(executed: Boolean, accepted: Boolean): JsonObject {
-                    modelSnapshots.invalidate(interaction.taskId)
-                    return result("waiting_for_user", reason = request.reason ?: "unexpected_window",
+                fun stopped(executed: Boolean, accepted: Boolean) =
+                    result("waiting_for_user", reason = request.reason ?: "unexpected_window",
                         executed = executed, accepted = accepted)
-                }
                 if (!canReply(request)) return@act stopped(false, false)
                 request.executing = true
                 try {
@@ -565,10 +537,7 @@ class ScreenObservationService : AccessibilityService() {
                         }
                     }
                     val pre = observe(target, request.windowId, overlay, operation = operation)
-                    if (pre.status != "observed") {
-                        if (pre.status == "waiting_for_user") modelSnapshots.invalidate(interaction.taskId)
-                        return@act nonObserved(pre)
-                    }
+                    if (pre.status != "observed") return@act nonObserved(pre)
                     if (request.reason != null) return@act stopped(false, false)
                     if (!fresh) return@act stale()
                     owner.ensureActive()
@@ -606,7 +575,6 @@ class ScreenObservationService : AccessibilityService() {
                             mid = observe(target, request.windowId, overlay, operation = submit)
                         }
                         if (mid.status != "observed") {
-                            modelSnapshots.invalidate(interaction.taskId)
                             return@act result(mid.status, reason = mid.reason, executed = true, accepted = false)
                         }
                         if (request.reason != null) return@act stopped(true, false)
@@ -623,9 +591,8 @@ class ScreenObservationService : AccessibilityService() {
                     while ((latest.status == "observed" || lost) && SystemClock.uptimeMillis() < deadline) {
                         if (!request.waitForReadback(200)) return@act stopped(true, accepted)
                         // Leaving for Home or returning to the Host ends this action. Neither tree
-                        // is read, and the old Logistics numbers are no longer valid.
+                        // is read.
                         if (back?.landedHome == true) {
-                            modelSnapshots.invalidate(interaction.taskId)
                             return@act result(if (accepted) "acted" else "action_failed", accepted = accepted,
                                 executed = true, changed = true, foreground = "unknown", preview = preview)
                         }
@@ -638,7 +605,6 @@ class ScreenObservationService : AccessibilityService() {
                                 request.stop("overlay_unavailable")
                                 return@act stopped(true, accepted)
                             }
-                            modelSnapshots.invalidate(interaction.taskId)
                             return@act result("acted", accepted = true, executed = true, changed = true,
                                 foreground = packageName, preview = preview)
                         }
@@ -658,17 +624,12 @@ class ScreenObservationService : AccessibilityService() {
                         return@act stopped(true, accepted)
                     }
                     when {
-                        latest.status == "waiting_for_user" -> {
-                            // Failed/sensitive readback: no stale snapshot survives the wait.
-                            modelSnapshots.invalidate(interaction.taskId)
+                        latest.status == "waiting_for_user" ->
                             result("waiting_for_user", accepted = accepted, executed = true,
                                 reason = latest.reason)
-                        }
-                        latest.status != "observed" -> {
-                            modelSnapshots.invalidate(interaction.taskId)
+                        latest.status != "observed" ->
                             result("action_failed", accepted = accepted, changed = null,
                                 stable = stable, reason = latest.status, executed = true, preview = preview)
-                        }
                         else -> {
                             // The returned tree is model-visible; it becomes the
                             // only addressable snapshot for this Task.
@@ -690,6 +651,17 @@ class ScreenObservationService : AccessibilityService() {
                 if (connected === this@ScreenObservationService) stopTransitionEvents(target.packageName)
             }
         }
+    }.alsoForgetOnHandoff(interaction.taskId)
+
+    /**
+     * The one place an overlay read or action forgets the screen the model last read: when it
+     * hands over to the User. Every other outcome (a refusal, an action that ran but could not
+     * be read back, Back to Home or the Host) keeps it, so that Back is never approved as if the
+     * model had read nothing. A kept snapshot authorizes nothing by itself: numbered actions and
+     * Back still require the whole live tree to equal it, and the next read replaces it.
+     */
+    private fun JsonObject.alsoForgetOnHandoff(taskId: String): JsonObject = also {
+        if ((it["status"] as? JsonPrimitive)?.content == "waiting_for_user") modelSnapshots.invalidate(taskId)
     }
 
     /**

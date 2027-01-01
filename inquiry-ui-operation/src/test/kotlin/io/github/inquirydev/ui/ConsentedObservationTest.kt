@@ -863,7 +863,95 @@ class ConsentedObservationTest {
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
     }
 
+    // Only a handoff to the User forgets the screen the model last read.
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnApprovalThatTimedOutIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(back, explainedBack, approvalTimeoutMillis = 10_000L) { run ->
+            run.prepareAction(screen = "Order B24")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"rejected\""))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnActionWhoseReadbackFailedIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(clickNumber(2), back, rows = listOf("red")) { run ->
+            // The click runs, and then no window is listed to read back.
+            run.prepareAction(screen = "Order B24", rows = listOf("red")) {
+                shadowOf(run.service).setWindows(emptyList())
+            }
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            tapOverlay(run.service, "Approve action")
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"action_failed\""))
+            assertTrue(run.results[0], run.results[0].contains("\"executed\":true"))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(emptyList<Int>(), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterABackThatLandedOnHomeIsStillHeldToTheScreenTheModelRead() =
+        backAfterARead(back, back) { run ->
+            (shadowOf(run.service) as ServiceConnection).afterBack = { sendTransition(run.service, homeApp, 4) }
+            run.prepareAction(screen = "Order B24")
+            await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+            tapOverlay(run.service, "Approve action")
+            await { run.results.size == 1 }
+            assertTrue(run.results[0], run.results[0].contains("\"acted\""))
+            run.refusedOn("Order D42")
+            await { run.task.state.value.result != null }
+            assertStaleBack(run.results[1])
+            assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), run.globalActions())
+        }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAnInterruptIsStillHeldToTheScreenTheModelRead() = backAfterARead(back) { run ->
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover }
+        run.service.onInterrupt()
+        run.refusedOn("Order D42")
+        await { run.task.state.value.result != null }
+        assertStaleBack(run.results[0])
+    }
+
+    @Test
+    @Config(qualifiers = "w420dp-h820dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun backAfterAHandoffAsksTheUserAboutTheLiveScreen() = backAfterARead(back) { run ->
+        run.prepareAction(screen = "Order B24")
+        await { overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        tapOverlay(run.service, "Stop & pause")
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.UiOperationPaused }
+        shadowOf(run.service).setWindows(emptyList())
+        click("Screen reading paused", "Continue")
+        await { run.service.serviceInfo.eventTypes != 0 }
+        showWindow(run.service, run.target, "Order D42")
+        await { run.task.state.value.pendingHostUi?.kind == HostUiKind.ScreenTakeover }
+        run.prepareAction(screen = "Order D42")
+        await { run.results.size == 1 || overlayWindows().flatMap(::labels).any { it.text == "Approve action" } }
+        assertEquals(emptyList<String>(), run.results)
+        tapOverlay(run.service, "Approve action")
+        await { run.globalActions().isNotEmpty() }
+    }
+
     private val back = """{"action":"back","consequential":false}"""
+
+    private val explainedBack = """{"action":"back","consequential":false,"explanation":"Once more"}"""
 
     private fun clickNumber(number: Int) = """{"action":"click","number":$number,"consequential":false}"""
 
@@ -891,22 +979,28 @@ class ConsentedObservationTest {
         }
 
         /** The User opens [screen] by hand while the next action is waiting for them. */
-        fun prepareAction(screen: String) {
+        fun prepareAction(screen: String, rows: List<String> = emptyList(), onClick: (String) -> Unit = {}) {
             click("Operate Logistics screen", "Prepare action")
             await { service.serviceInfo.eventTypes != 0 }
-            showWindow(service, target, screen)
+            showWindow(service, target, screen, rows = rows, onClick = onClick)
             await { overlayWindows().isNotEmpty() || task.state.value.result != null }
             if (overlayWindows().isNotEmpty()) exposeOverlayWindows(service)
         }
     }
 
     /** The model reads order B24 under a Task Grant and then proposes [actions] in turn. */
-    private fun backAfterARead(vararg actions: String, block: (BackRun) -> Unit) {
+    private fun backAfterARead(
+        vararg actions: String,
+        approvalTimeoutMillis: Long = Long.MAX_VALUE,
+        rows: List<String> = emptyList(),
+        block: (BackRun) -> Unit,
+    ) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val host = controller.get()
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            installHome(host)
             val results = mutableListOf<String>()
             val inquiry = Inquiry(host, mapOf("fixture" to {
                 ToolModelClient { request, emit ->
@@ -925,11 +1019,12 @@ class ConsentedObservationTest {
             inquiry.tools.hostUi.attach(host)
             val task = inquiry.submit(TaskRequest("Check the order", "fixture",
                 integrations = setOf("read_fixture", "operate_fixture"), allowedApps = setOf(target.packageName),
-                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName)))
+                targetApps = mapOf("read_fixture" to target.packageName, "operate_fixture" to target.packageName),
+                approvalTimeoutMillis = approvalTimeoutMillis))
             try {
                 click("Read visible screen", "Prepare read")
                 await { service.serviceInfo.eventTypes != 0 }
-                showWindow(service, target, "Order B24")
+                showWindow(service, target, "Order B24", rows = rows)
                 await { overlayWindows().isNotEmpty() }
                 exposeOverlayWindows(service)
                 tapOverlay(service, "Grant for this task")
@@ -1149,16 +1244,7 @@ class ConsentedObservationTest {
             val target = installSyntheticTarget(host, "dev.inquiry.logistics", "LogisticsActivity")
             val service = Robolectric.setupService(ScreenObservationService::class.java)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-            shadowOf(host.packageManager).addResolveInfoForIntent(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
-                ResolveInfo().apply {
-                    activityInfo = ActivityInfo().apply {
-                        packageName = homeApp.packageName
-                        name = homeApp.className
-                        applicationInfo = ApplicationInfo().apply { packageName = homeApp.packageName }
-                    }
-                },
-            )
+            installHome(host)
             val calls = AtomicInteger()
             val inquiry = Inquiry(host, mapOf("fixture" to {
                 ToolModelClient { request, emit ->
@@ -1226,6 +1312,19 @@ class ConsentedObservationTest {
                 service.onDestroy()
             }
         }
+    }
+
+    private fun installHome(host: Activity) {
+        shadowOf(host.packageManager).addResolveInfoForIntent(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+            ResolveInfo().apply {
+                activityInfo = ActivityInfo().apply {
+                    packageName = homeApp.packageName
+                    name = homeApp.className
+                    applicationInfo = ApplicationInfo().apply { packageName = homeApp.packageName }
+                }
+            },
+        )
     }
 
     private fun windowViews(): List<View> {
